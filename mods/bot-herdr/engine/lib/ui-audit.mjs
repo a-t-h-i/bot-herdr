@@ -257,8 +257,6 @@ export const REPLACES = {
   home: ["tasks"],
   // The thread list is the Tasks and Plans lists merged: one row per task, and per plan not yet a task.
   threads: ["tasks", "plans"],
-  // The Orchestrator's thread is the chat page, moved under its breadcrumb.
-  "thread-chat": ["chat"],
   // A thread's Conversation is the chat and the task board in one feed, with the goal row and composer.
   "thread-conversation": ["chat", "tasks-board"],
   // Plan is the Plans page's plan document; Steps the Tasks page's step cards.

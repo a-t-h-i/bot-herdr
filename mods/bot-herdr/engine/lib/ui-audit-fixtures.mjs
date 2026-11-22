@@ -447,7 +447,6 @@ const RESILIENCE = { config: { autonomy: "guarded", fallbacks: [], guardrails: {
 export const AUDIT_PAGES = [
   { id: "home", props: { view: "home" } },
   { id: "threads", props: { view: "threads" } },
-  { id: "thread-chat", props: { view: "threads" } },
   { id: "thread-conversation", props: { view: "threads" } },
   { id: "thread-plan", props: { view: "threads" } },
   { id: "thread-steps", props: { view: "threads" } },
@@ -482,9 +481,6 @@ const SEEDS = {
   page.failed = false;`,
   threads: `page.data = DATA.threads;
   page.failed = false;`,
-  "thread-chat": `page.data = DATA.threads;
-  page.failed = false;
-  page.opened = "orchestrator";`,
   "thread-conversation": `page.data = DATA.threads;
   page.failed = false;
   page.opened = DATA.threadShow.id;
