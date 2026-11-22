@@ -24,3 +24,16 @@ export function fitTabs(widths, room, openIndex = -1, { gap = 0, more = 0 } = {}
   }
   return { shown, more: all.filter((i) => !shown.includes(i)) };
 }
+
+/**
+ * The roomiest of `styles` ({ padX, icon }) in which every tab fits `room` side by side, so the
+ * top bar shrinks its tabs (icons off, then tighter padding) and never wraps or hides one; the
+ * tightest style when none fits. `labels` are each tab's label (and count) width.
+ */
+export function fitStyle(labels, room, styles, { gap = 0, icon = 0 } = {}) {
+  for (const style of styles) {
+    const widths = labels.map((w) => w + style.padX * 2 + (style.icon ? icon : 0));
+    if (fitTabs(widths, room, -1, { gap }).more.length === 0) return style;
+  }
+  return styles[styles.length - 1];
+}

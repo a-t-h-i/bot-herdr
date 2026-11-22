@@ -3,9 +3,9 @@
 A calm control room for a team of coding agents. The person opens it on **Home**: what needs them
 on top (questions, blockers, approvals, untriaged issues), reviews next, then every running agent
 and Goal with a one-line summary of what it is doing and today's spend. **Threads** holds every
-task and plan as one thread (conversation, plan, steps, changes) plus the Orchestrator's chat,
-pinned. **Agents** is the fleet and herdr's own terminals; **Library** the team's knowledge,
-lessons, scripts and GitHub issues; **Settings** (the gear) the agents, run mode, resilience,
+task and plan as one thread (conversation, plan, steps, board, changes); **Chat** is the
+Orchestrator's conversation. **Agents** is the fleet and **Terminals** herdr's own terminals full
+screen; **Library** the team's knowledge, lessons, scripts and GitHub issues; **Settings** the agents, run mode, resilience,
 harnesses and usage. Space peeks any row in a right-hand drawer without leaving the list.
 
 ![bot-herdr](preview.png)
@@ -15,12 +15,20 @@ harnesses and usage. Space peeks any row in a right-hand drawer without leaving 
 The layout `layouts/bot-herdr.json` is a row: a 268 px sidebar (herdr's `workspace-chrome`,
 `spaces`, `agents` mods; min 44, max 480) and the work column.
 
-- **Top bar** (42 px, `window_drag`): four labelled destinations, **Home, Threads, Agents,
-  Library**, and an icon-only **gear** for Settings at the right. The picked one is primary text
-  on a grey fill — the app's one selection style. Minimize / maximize / close are
-  drawn only where `window().buttons` says the system draws none.
-- **Body**: a `stage` stack holding `pages` (the five destinations; Home active) or `terminals`
-  (a 40 px Fleet | Terminals strip over herdr's own pane stage).
+- **Top bar** (42 px, `window_drag`): seven labelled destinations, one click each and nothing
+  behind a sub-tab: **Home, Chat, Threads, Agents, Terminals, Library, Settings** (Ctrl+1..7).
+  The picked one is primary text on a grey fill — the app's one selection style, no underline,
+  outline or pill. On a narrow window the tabs drop their icons, then their padding
+  (`tabfit.js` `fitStyle`); they never wrap or hide. Home carries its amber needs-you count.
+  Minimize / maximize / close are drawn only where `window().buttons` says the system draws none.
+- **Body**: a `stage` stack holding `pages` (Home, Chat, Threads, Agents, Library, Settings; Home
+  active) or `terminals`, the **Terminals page**: herdr's own pane stage full screen under a 40 px
+  strip with the Tile / Single pane control; the top bar stays above it, so any tab leaves it.
+- **Chat page**: the Orchestrator's conversation and its composer, the whole column; Ctrl+2 or
+  Ctrl+Shift+M opens it with the keyboard in the composer.
+- **Toast**: picking a tab, space or agent in herdr's sidebar never changes the page. Off the
+  Terminals page it shows one "Open its terminal" toast (5 s; a newer one replaces it) whose click
+  opens the Terminals page.
 - **Status bar** (28 px): machine (or "This computer"), branch, "N agents", and the palette key
   ("Ctrl+Shift+P  commands") at the right, in 12 px secondary/muted text on the ground colour with
   a 1 px top edge. Nothing else, no buttons.
@@ -36,12 +44,14 @@ The layout `layouts/bot-herdr.json` is a row: a 268 px sidebar (herdr's `workspa
   tokens · 10m", "Recent output" (last 5 lines, who · when), the open question as a card with
   numbered option rows, and a reply box with a Send button at the foot.
 - **A thread**: a breadcrumb `Threads › <title> › <sub-tab>` (Threads is a link back) and a quiet
-  Files button; the second row `Conversation | Plan | Steps | Changes` (segmented, same grey fill).
+  Files button; one row of tabs `Conversation | Plan | Steps | Board | Changes`, plus
+  `Iterations` for a Goal (segmented, same grey fill); there is no second tab row inside any tab.
   Conversation is a feed of entries — type word muted (reply, comment, contract, done…), author
   semibold, age, first line — with the **goal row** (60 px card, 12 px radius) and the
-  **composer** pinned at the foot. Plan shows the plan document and an "Open plan" button; Steps
-  the task's step cards; Changes "N files · +a −r", the branch as one folded mono line, and a row
-  per file with green +added and red −removed.
+  **composer** pinned at the foot. Plan shows the plan document, an "Open plan" button and the
+  task's comments; Steps only the task's step cards (with Expand all); Board the task board;
+  Iterations the Goal's verification rounds; Changes "N files · +a −r", the branch as one folded
+  mono line, and a row per file with green +added and red −removed.
 - **Composer**: at rest one 50 px input line ("Write a message, run a command, or ask an agent");
   focused, it grows a tools row: attach, the space (repo) and branch chip, the Orchestrator's
   model chip, and the round send key.
@@ -82,17 +92,21 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   Esc closes the peek, then goes back from a thread to the list (not while the composer has the
   keyboard). In the peek, 1–9 pick a question option: it gets a ✓, the others fold away, and it is
   sent as the reply. Enter in the reply box sends with `hc send <address>` and stays on the list.
-- **Threads list**: groups Needs you → Review → Working → Paused → Done → Failed → Idle; the
-  Orchestrator chat pinned first. The search filters title, id, summary and agents; Filter shows
-  one chip per state that has threads (with its count); the active filter is one chip with ✕.
+- **Needs you** (questions, blockers, approvals, issues) is drawn only on Home and answered there
+  or in its peek; an answered item leaves on the next poll.
+- **Threads list**: groups Review → Working → Paused → Done → Failed → Idle; a thread waiting on
+  you sits with Working and keeps its amber ◆ glyph (Home holds the item itself). J / K start at
+  the first thread. The search filters title, id, summary and agents; Filter shows one chip per
+  group that has threads (with its count); the active filter is one chip with ✕.
+- **Home's spend line** ("Today $1.82 · …") is a link to Settings › Usage.
 - **Goal row**: `◎ Gate 2/6 · 11h · 2 retries left` and the judge's last reason; Pause/Resume
   (`bh goal pause|resume`; resume also wakes the Orchestrator), Edit (puts an amendment request
   in the composer), Clear (`bh goal stop`, needs a second click within 5 s).
 - Ctrl+Shift+M (`bot-herdr.focus`), `/settings`, task links and "send from chat" route through
-  `pages.js` `showPage`: "chat" opens the Orchestrator thread with the keyboard in its composer;
-  `tasks`/`plans` open Threads (a task link opens that thread on Steps); `issues`, `knowledge`,
-  `learning`, `scripts` open Library on that sub-tab; `metrics` opens Settings › Usage;
-  `terminals` opens Agents › Terminals.
+  `pages.js` `showPage`, which takes every id in `PAGES` and every old one: "chat" opens the Chat
+  page with the keyboard in its composer; "terminals" the Terminals page; `tasks`/`plans` open
+  Threads (a task link opens that thread on Steps); `issues`, `knowledge`, `learning`, `scripts`
+  open Library on that sub-tab; `metrics` opens Settings › Usage.
 - Pages poll every 10 s only while shown. Reading shows skeleton rows in the final layout, never a
   spinner; an empty page says what will appear and offers the one action that starts it; an error
   says what to do ("Try again, or check that bh is installed").
@@ -182,11 +196,18 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   mods/bot-herdr` pass.
 - `npm test` passes, including `test/render-resilience.test.mjs` (every view model fuzzed with
   corrupt and legacy data through the boundary, never throwing) and `test/threads-view.test.mjs`.
-- `bh ui-audit --json` reports `topLevelDestinations 5`, `renderErrors 0`, `hexOutsideTokens 0`,
+- `bh ui-audit --json` reports `topLevelDestinations 7`, `renderErrors 0`, `hexOutsideTokens 0`,
   `zeroCountChips 0`, `rawMachineText 0`, `selectionStyles 1`, `accentButtonsPerView ≤ 1`, every
   page under its baseline ceiling, and the threads, goal row, peek, Home needs-you and live-summary
   features present.
-- Home opens first; Space on a Home, Threads or Agents row opens the 400 px peek and Esc closes it;
-  a thread shows the breadcrumb and the four sub-tabs; the status bar shows machine, branch,
-  agent count and the palette key.
+- Home opens first; the top bar shows exactly Home, Chat, Threads, Agents, Terminals, Library,
+  Settings, each opened by one click or Ctrl+1..7, without wrapping at the narrowest window.
+- The Chat page is the Orchestrator's conversation and composer; the Terminals page is herdr's
+  panes full screen with the top bar still above; Agents has no Terminals sub-tab.
+- Picking an agent in the sidebar off the Terminals page keeps the page and shows one "Open its
+  terminal" toast that opens it.
+- Space on a Home, Threads or Agents row opens the 400 px peek and Esc closes it; a thread shows
+  the breadcrumb and one row of tabs (Iterations only for a Goal); nothing is named "Full plan";
+  needs-you items appear only on Home; Home's spend line opens Settings › Usage; the status bar
+  shows machine, branch, agent count and the palette key.
 - Installing over an old layout keeps a timestamped `.bak` and the person's theme and sizes.

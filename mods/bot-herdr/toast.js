@@ -28,7 +28,7 @@ export class Toast {
     this.out = false;
     if (activePage() === "threads") {
       this.handed = true;
-      setShared(TOAST_KEY, { title: this.p.title ?? "", body: this.p.body ?? "", level: this.p.level ?? "info", action: this.p.action ?? null, at: Date.now() });
+      setShared(TOAST_KEY, { title: this.p.title ?? "", body: this.p.body ?? "", level: this.p.level ?? "info", action: this.p.action ?? null, timeout: this.p.timeout ?? null, at: Date.now() });
       cx.timer.after(1, () => closeOverlay(this.p.overlay));
       return;
     }

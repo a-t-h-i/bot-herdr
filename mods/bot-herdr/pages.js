@@ -1,21 +1,23 @@
-// The pages of the bot-herdr layout: the top bar's five destinations (Home, Threads, Agents,
-// Library, and Settings behind the gear), the sub-tab open inside a destination, and where a view
+// The pages of the bot-herdr layout: the top bar's seven destinations (Home, Chat, Threads,
+// Agents, Terminals, Library, Settings), the sub-tab open inside a destination, and where a view
 // that used to be its own destination is reached from now. Pure helpers plus the two calls that
 // switch, shared by every view.
 
 import { layout, run, shared, setShared } from "herdr";
 
 export const STACK = "pages";
-/** The outer stack: the five destinations, or herdr's own terminals (Agents › Terminals). */
+/** The outer stack: the destinations, or herdr's own terminals (the Terminals page). */
 export const STAGE = "stage";
 
-/** The top bar's destinations, in order; Settings is the gear after them. */
+/** The top bar's destinations, in order (Ctrl+1..7), every one a labelled tab. */
 export const PAGES = [
   { id: "home", icon: "page-home", label: "Home" },
-  { id: "threads", icon: "page-chat", label: "Threads" },
+  { id: "chat", icon: "page-chat", label: "Chat" },
+  { id: "threads", icon: "page-tasks", label: "Threads" },
   { id: "agents", icon: "users", label: "Agents" },
+  { id: "terminals", icon: "page-terminals", label: "Terminals" },
   { id: "library", icon: "page-library", label: "Library" },
-  { id: "settings", icon: "page-settings", label: "Settings", gear: true },
+  { id: "settings", icon: "page-settings", label: "Settings" },
 ];
 
 /**
@@ -23,11 +25,11 @@ export const PAGES = [
  * sub-tab inside it. `showPage` takes both names, so a link anywhere in the app keeps working.
  */
 const WHERE = {
-  // The Orchestrator chat, a task and a plan are each a thread: Threads lists them and opens one.
+  // The Orchestrator's chat is drawn inside Threads until the layout holds its own "chat" page
+  // (see the task report); a task and a plan are each a thread.
   chat: ["threads"],
   tasks: ["threads"],
   plans: ["threads"],
-  terminals: ["agents", "terminals"],
   knowledge: ["library", "knowledge"],
   learning: ["library", "learning"],
   scripts: ["library", "scripts"],
@@ -70,8 +72,9 @@ export function find(node, id) {
   return null;
 }
 
-/** The destination that is showing, or null when this layout has no pages. */
+/** The destination that is showing ("terminals" while the stage shows herdr's panes), or null when this layout has no pages. */
 export function activePage(root = layout()) {
+  if (activeStage(root) === "terminals") return "terminals";
   const stack = find(root, STACK);
   if (!stack) return null;
   return stack.active ?? stack.children?.[0]?.id ?? null;
@@ -104,30 +107,24 @@ export function viewShown(id, root = layout()) {
 }
 
 /**
- * Shows a destination, or the view that used to be one: "chat" opens the Orchestrator's thread
- * with the keyboard in its composer, "tasks" and "plans" the thread list, "issues" Library ›
- * Issues, "metrics" Settings › Usage.
+ * Shows a destination, or the view that used to be one: "chat" opens the Orchestrator's chat
+ * with the keyboard in its composer, "terminals" herdr's own panes full screen (the stage
+ * switches; the top bar stays), "tasks" and "plans" the thread list, "issues" Library › Issues,
+ * "metrics" Settings › Usage.
  */
 export function showPage(id) {
+  if (id === "terminals") {
+    run("layout.select", { stack: STAGE, child: "terminals" });
+    return;
+  }
   const where = WHERE[id];
   const dest = where ? where[0] : id;
   const sub = where?.[1] ?? null;
   if (sub) setSub(dest, sub);
   if (id === "chat") setShared(OPEN_THREAD, { id: "orchestrator", at: Date.now() });
-  run("layout.select", { stack: STAGE, child: sub === "terminals" ? "terminals" : STACK });
+  run("layout.select", { stack: STAGE, child: STACK });
   run("layout.select", { stack: STACK, child: dest });
   if (id === "chat") setShared(FOCUS, Date.now());
-}
-
-/** Agents › Fleet | Terminals: Terminals is herdr's own pane stage, so the stage switches. */
-export function showAgentsTab(id) {
-  if (id === "terminals") {
-    run("layout.select", { stack: STAGE, child: "terminals" });
-    run("layout.select", { stack: STACK, child: "agents" });
-    return;
-  }
-  run("layout.select", { stack: STAGE, child: STACK });
-  run("layout.select", { stack: STACK, child: "agents" });
 }
 
 /** Settings, on one of its sections ("agents", "general", "usage", "resilience", "harnesses"). */
@@ -142,7 +139,7 @@ export function openThread(id) {
   showPage("threads");
 }
 
-/** Shows an agent's own terminal on Agents › Terminals. */
+/** Shows an agent's own terminal on the Terminals page. */
 export function openTerminal(address) {
   showPage("terminals");
   run("agent.focus", { terminal: address });

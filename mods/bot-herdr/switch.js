@@ -1,23 +1,30 @@
-// The switch in the top bar: Chat (every agent in one place), Terminals (herdr's own panes, to
-// work in an agent's CLI directly) and Settings. Picking a tab or an agent anywhere in herdr
-// shows the Terminals page, so the terminal you asked for is never hidden behind the chat.
+// The switch in the top bar: seven labelled destinations, Home, Chat, Threads, Agents, Terminals,
+// Library and Settings, each one click away. Picking a tab or an agent in herdr's sidebar never
+// changes the page on its own: off the Terminals page it offers "Open its terminal" in a toast.
 //
 // This file also carries the shell pieces every page shares: the segmented control and the one
 // empty/loading state.
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { focused, shared, theme, nextCommand, window as herdrWindow, run, setShared } from "herdr";
-import { SIZE, TYPE, TYPE_SCALE, LINE, SPACE, CONTROL, TARGET, DOT, GLYPH, ICON, MOTION, clickable, looping, reducedMotion } from "./look.js";
+import { focused, shared, theme, nextCommand, window as herdrWindow, run, setShared, settings, notify, closeOverlay } from "herdr";
+import { SIZE, TYPE, TYPE_SCALE, LINE, SPACE, CONTROL, TARGET, DOT, GLYPH, ICON, MOTION, clickable, looping, reducedMotion, textWidth } from "./look.js";
 import { actionButton } from "./button.js";
 import { colors } from "./theme.js";
-import { PAGES, HOLD, activePage, showPage, wakeGoal } from "./pages.js";
+import { PAGES, HOLD, STAGE, activePage, showPage, wakeGoal } from "./pages.js";
+import { fitStyle } from "./tabfit.js";
 import { OPEN_COUNTS, HOME_NEEDS, arrivedIds } from "./signals.js";
 import { alpha, breatheFor } from "./working.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { bh, bhJson, projectDir } from "./bh.js";
 
 const HOLD_MS = 3000;
+/** How long the "Open its terminal" toast stays. */
+const FOLLOW_TOAST_MS = 5000;
+/** The top bar's tab styles, roomiest first: the first one all seven tabs fit in is drawn. */
+const TAB_STYLES = [{ padX: SPACE[4], icon: true }, { padX: SPACE[4], icon: false }, { padX: SPACE[3], icon: false }, { padX: SPACE[2], icon: false }];
+/** The window buttons' room at the bar's end (three 28px buttons and their gaps). */
+const WINDOW_BUTTONS_W = 28 * 3 + SPACE[1] * 3;
 /** herdr's own tabs (mods/tabs) are 29px tall; the page switch's tabs match them. */
 const HERDR_TAB = 29;
 
@@ -238,7 +245,9 @@ export class Switch {
     this.where = null;
     this.seenHomeNeeds = null;
     this.homePulsing = false;
-    // ctrl+shift+m (keys.json: "bot-herdr.focus") opens Threads and puts the keyboard in it;
+    this.width = 1200; // the bar's own width, for fitting the tabs
+    this.toastId = null; // the "Open its terminal" toast on screen, replaced by the next one
+    // ctrl+shift+m (keys.json: "bot-herdr.focus") opens the Orchestrator's chat with the keyboard in it;
     // ctrl+. (keys.json: "bot-herdr.goal") pauses or resumes the current goal.
     cx.spawn(async (cx) => {
       for (;;) {
@@ -265,16 +274,36 @@ export class Switch {
     });
   }
 
-  /** A tab, space or agent was picked outside Threads: show herdr's terminals (Agents › Terminals). */
+  /** A tab, space or agent was picked in herdr off the Terminals page: offer its terminal, never jump. */
   follow(cx) {
     const f = focused();
     const where = f ? `${f.space}:${f.tab}` : null;
     const before = this.where;
     this.where = where;
     if (before === null || where === null || where === before) return;
-    if (activePage() !== "threads") return;
+    if (activePage() === "terminals") return;
     if (Date.now() - Number(shared(HOLD) ?? 0) < HOLD_MS) return;
-    cx.timer.after(1, () => showPage("terminals"));
+    cx.timer.after(1, () => this.offerTerminal());
+  }
+
+  /** The one "Open its terminal" toast: it replaces the last one, and a click shows the Terminals page. */
+  offerTerminal() {
+    if (this.toastId) closeOverlay(this.toastId);
+    // showPage("terminals") is this one layout command, which the toast runs when clicked.
+    this.toastId = notify({
+      title: "Open its terminal",
+      level: "info",
+      timeout: FOLLOW_TOAST_MS,
+      action: { name: "layout.select", args: { stack: STAGE, child: "terminals" } },
+    });
+  }
+
+  /** The roomiest tab style all seven tabs fit in at the bar's width. */
+  tabStyle(countOf) {
+    const size = TYPE_SCALE.metadata;
+    const labels = PAGES.map((p) => textWidth(p.label, size) + (countOf(p.id) != null ? SPACE[2] + textWidth(String(countOf(p.id)), size) : 0));
+    const room = this.width - SPACE[4] - SPACE[1] - (herdrWindow()?.buttons ? WINDOW_BUTTONS_W + SPACE[1] : 0);
+    return fitStyle(labels, room, TAB_STYLES, { gap: SPACE[1], icon: GLYPH.sm + SPACE[2] });
   }
 
   render(cx) {
@@ -306,11 +335,15 @@ export class Switch {
           : Number(counts[id]);
       return Number.isFinite(n) && n > 0 ? n : null;
     };
-    const tabs = PAGES.filter((p) => !p.gear);
-    const gear = PAGES.find((p) => p.gear) ?? PAGES[PAGES.length - 1];
+    const style = this.tabStyle(countOf);
     return h_flex()
       .id("bh-pages")
       .size_full()
+      .on_size_change((size, cx) => {
+        // px with the app's zoom multiplied in; drawn sizes are without it.
+        this.width = size.width / (Number(settings().zoom) || 1);
+        cx.notify();
+      })
       .items_center()
       .p(SPACE[1])
       .gap(SPACE[1])
@@ -320,16 +353,15 @@ export class Switch {
       .border_b(1)
       .border_color(t.border)
       // One bar, not a bar holding a second bar: the tabs sit straight on herdr's top bar, and the
-      // picked one is filled grey (the app's one selection style). The gear ends the row.
+      // picked one is filled grey (the app's one selection style). Every tab is labelled; on a
+      // narrow window they drop their icons and padding rather than wrap.
       .child(h_flex()
         .role("tab_list")
         .flex_1()
         .min_w(0)
         .items_center()
         .gap(SPACE[1])
-        .children(tabs.map((p, i) => pageTab(c, { ...p, i, n: PAGES.length, height: HERDR_TAB, on: p.id === active, count: countOf(p.id), needsBadge: p.id === "home", pulsing: p.id === "home" && this.homePulsing, onClick: () => showPage(p.id) })))
-        .child(div().flex_1())
-        .child(pageTab(c, { ...gear, label: null, i: PAGES.length - 1, n: PAGES.length, height: HERDR_TAB, on: gear.id === active, a11y: gear.label, padX: SPACE[3], onClick: () => showPage(gear.id) })))
+        .children(PAGES.map((p, i) => pageTab(c, { ...p, icon: style.icon ? p.icon : null, padX: style.padX, i, n: PAGES.length, height: HERDR_TAB, on: p.id === active, count: countOf(p.id), needsBadge: p.id === "home", pulsing: p.id === "home" && this.homePulsing, onClick: () => showPage(p.id) }))))
       // The window's own buttons are controls, not destinations: outside the tab list, at the end.
       .when(Boolean(herdrWindow()?.buttons), (el) => el.child(windowButtons(c)));
   }
@@ -355,7 +387,7 @@ function windowButtons(c) {
 }
 
 /**
- * One top-bar destination, filled grey when it is the one showing (Tabs and selection). An icon-only tab — the Settings gear — carries its name as its label.
+ * One top-bar destination, filled grey when it is the one showing (Tabs and selection).
  */
 function pageTab(c, { id, label = null, icon = null, on, count = null, i = 0, n = 1, height = HERDR_TAB, padX = SPACE[4], a11y = null, needsBadge = false, pulsing = false, onClick }) {
   return clickable(

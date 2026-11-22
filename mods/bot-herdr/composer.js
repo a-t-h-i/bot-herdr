@@ -832,9 +832,9 @@ export class Composer {
 
   // ── Toasts ─────────────────────────────────────────────────────────────────────────────────
 
-  /** A toast over the composer. `action`: { label, run } (a button on it). */
-  say(text, cx, level = "info", action = null) {
-    pushToast(this.toasts, level, text, { action });
+  /** A toast over the composer. `action`: { label, run } (a button on it); `duration` in ms, else its kind's. */
+  say(text, cx, level = "info", action = null, duration = null) {
+    pushToast(this.toasts, level, text, { action, duration });
     this.pumpToast(cx);
   }
 
@@ -889,10 +889,12 @@ export class Composer {
 
   /** herdr's notifications, handed over by toast.js while this page shows. */
   takeNotes(cx) {
-    const note = /** @type {{ at?: number, title?: string, body?: string, level?: "info" | "success" | "warning" | "error" } | null} */ (shared(TOAST_KEY));
+    const note = /** @type {{ at?: number, title?: string, body?: string, level?: "info" | "success" | "warning" | "error", timeout?: number, action?: { name?: string, args?: Record<string, unknown> } | null } | null} */ (shared(TOAST_KEY));
     if (!note?.at || note.at <= this.noteAt) return;
     this.noteAt = note.at;
-    cx.timer.after(1, (cx) => this.say(noteText(note), cx, note.level ?? "info"));
+    const action = note.action?.name ? { label: "Open", run: () => run(note.action.name, note.action.args ?? {}) } : null;
+    const duration = Number(note.timeout) > 0 ? Number(note.timeout) : null;
+    cx.timer.after(1, (cx) => this.say(noteText(note), cx, note.level ?? "info", action, duration));
   }
 
   // ── Files ──────────────────────────────────────────────────────────────────────────────────

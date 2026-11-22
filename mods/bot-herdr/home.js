@@ -1,5 +1,5 @@
 // Home: what needs you first, then the fleet (the agents running now and the Goals in flight) and
-// today's spend — read from `bh home --json`. Every row opens its thread (openThread), and Space
+// today's spend (a link to Settings › Usage) — read from `bh home --json`. Every row opens its thread (openThread), and Space
 // peeks it in the shared drawer (peek.js) without leaving Home. Nothing empty is drawn (a quiet line says
 // so instead), a page that is still reading is skeleton rows in the final layout, never a
 // spinner, and an empty project says what will appear here and offers the one thing to do.
@@ -7,7 +7,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { settings, shared, setShared } from "herdr";
-import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, stateTone, clickable, reducedMotion } from "./look.js";
+import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, stateTone, clickable, activates, reducedMotion } from "./look.js";
 import { stateView, avatar } from "./switch.js";
 import { sectionLabel } from "./plandoc.js";
 import { colors } from "./theme.js";
@@ -178,7 +178,7 @@ export class Home {
     return Array.isArray(list) ? list : [];
   }
 
-  /** View-local app keys (Ctrl+1..5, ?), peek keys (Esc, 1–9), then J / K / Home / End / Space / Enter. */
+  /** View-local app keys (Ctrl+1..7, ?), peek keys (Esc, 1–9), then J / K / Home / End / Space / Enter. */
   keys(e, cx) {
     const app = appKeyAction(e, { typing: this.peek.typing });
     if (app?.kind === "page") {
@@ -319,9 +319,20 @@ export class Home {
     const s = this.data?.spendToday;
     if (!s || !(Number(s.turns) > 0 || Number(s.costUsd) > 0)) return null;
     const parts = [price(s.costUsd), `${compact(s.tokens)} tokens`, `${Number(s.turns) || 0} turns`, duration(Number(s.minutes) * 60000)].filter(Boolean);
-    return h_flex().items_center().gap(SPACE[2])
-      .child(div().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child("Today"))
-      .child(div().text_size(TYPE_SCALE.body).text_color(c.textSecondary).child(parts.join(" · ")));
+    // The whole line is a link to Settings › Usage, where the spend is broken down.
+    const open = () => showPage("metrics");
+    return clickable(
+      activates(
+        h_flex().role("link").accessibility_label(`Today: ${parts.join(", ")}. Open Settings, Usage`).tooltip("Open Settings › Usage").self_start().items_center().gap(SPACE[2]).px(SPACE[2]).py(SPACE[1]).rounded(RADIUS.control)
+          .on_click(open)
+          .child(div().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child("Today"))
+          .child(div().text_size(TYPE_SCALE.body).text_color(c.textSecondary).child(parts.join(" · "))),
+        open,
+      ),
+      c,
+      "bh-home-spend",
+      { fill: c.hover },
+    );
   }
 
   /** One list: its rows, or nothing when it has none. */

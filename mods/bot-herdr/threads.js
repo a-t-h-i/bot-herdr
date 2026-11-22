@@ -1,11 +1,12 @@
 // Threads: one task, its plan and its conversation are one thread. The list (bh thread list)
-// groups them by state, what needs you first, under a filter bar (search + one Filter button);
-// the Orchestrator's chat is pinned on top, and plans that are not tasks yet are threads too.
-// Opening one shows a breadcrumb (Threads › title › sub-tab) and the second row Conversation |
-// Plan | Steps | Changes (bh thread show). Conversation is the board and replies, with the goal
-// row and the composer at its foot; Plan is the plan document (the plan sheet opens from it);
-// Steps is the task page's own step cards; Changes is the diff stat. J / K move, Space peeks,
-// Enter opens, Esc closes the peek and then goes back.
+// groups them by state under a filter bar (search + one Filter button); what needs you is on
+// Home, so a thread waiting on you sits with Working and keeps its state glyph. Plans that are
+// not tasks yet are threads too. Opening one shows a breadcrumb (Threads › title › sub-tab) and
+// one row of tabs, Conversation | Plan | Steps | Board | Changes (+ Iterations for a Goal), from
+// bh thread show. Conversation is the board and replies, with the goal row and the composer at
+// its foot; Plan is the plan document (the plan sheet opens from it) and the task's comments;
+// Steps, Board and Iterations are the task page's own cards; Changes is the diff stat. J / K
+// move, Space peeks, Enter opens, Esc closes the peek and then goes back.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -31,7 +32,7 @@ import { renderApprovalCard } from "./approvalcard.js";
 import { renderDiffView } from "./diffreview.js";
 import { renderThreadMap, renderForkOrigin } from "./threadmap.js";
 import {
-  ORCHESTRATOR, SUB_TABS, STATE_ORDER, GROUP_LABELS, VIEW_MODES, threadRows, groupThreads, drawnOrder, stateCounts, subOrDefault, breadcrumb,
+  ORCHESTRATOR, LIST_ORDER, GROUP_LABELS, VIEW_MODES, threadTabs, groupOf, threadRows, groupThreads, drawnOrder, stateCounts, subOrDefault, breadcrumb,
   conversation, planModel, changesModel, goalRowModel, goalRowParts, approvalsForTask, approvalAnswerArgs,
   diffModel, reviewCommentsList, openReviewCount, reviewAddArgs, reviewRemoveArgs, reviewSendArgs,
   viewModeOrDefault, nextViewMode, filterConversation, threadSummary, threadMapModel, forkPrefill, forkArgs,
@@ -240,9 +241,9 @@ export class Threads {
     return groupThreads(this.rows(), { query: this.search.value(), state: this.stateFilter });
   }
 
-  /** The rows J and K walk through: the pinned Orchestrator chat, then the threads as drawn. */
+  /** The rows J and K walk through: the threads as drawn. */
   order() {
-    return [{ id: ORCHESTRATOR, kind: "chat" }, ...drawnOrder(this.groups())];
+    return drawnOrder(this.groups());
   }
 
   /** Opens a thread on a sub-tab (Conversation unless asked), remembering where the list was. */
@@ -304,7 +305,7 @@ export class Threads {
     }
   }
 
-  /** View-local app keys (Ctrl+1..5, ?), peek keys, Esc back, `v` view mode, then list keys. */
+  /** View-local app keys (Ctrl+1..7, ?), peek keys, Esc back, `v` view mode, then list keys. */
   keys(e, cx) {
     const typing = Boolean(
       this.searching
@@ -365,7 +366,7 @@ export class Threads {
     const picked = rows[this.pick];
     if (!picked) return;
     if (opensRow(key)) this.openThread(picked.id, cx);
-    else if (key === "space" && picked.id !== ORCHESTRATOR) this.peek.toggle({ kind: "thread", id: picked.id }, cx);
+    else if (key === "space") this.peek.toggle({ kind: "thread", id: picked.id }, cx);
     else return;
     cx.stop_propagation();
   }
@@ -427,7 +428,7 @@ export class Threads {
 
   /** Search on the left, one Filter button; a chip only for the filter that is on. */
   filterBar(c) {
-    const counts = stateCounts(this.rows());
+    const counts = stateCounts(this.rows().map((r) => ({ state: groupOf(r.state) })));
     const on = this.stateFilter;
     return v_flex().gap(SPACE[2])
       .child(h_flex().gap(SPACE[3]).items_center()
@@ -440,7 +441,7 @@ export class Threads {
         }, { tone: "quiet", tooltip: "Filter by state" }))
         .when(Boolean(on), (el) => el.child(filterChip(c, { id: `bh-threads-filter-on-${on}`, label: `${GROUP_LABELS[on]} ✕`, on: true, onClick: (_e, cx) => this.setFilter(null, cx) }))))
       .when(this.filterOpen, (el) => el.child(h_flex().role("tab_list").flex_wrap().gap(SPACE[2])
-        .children(STATE_ORDER.filter((s) => counts[s] > 0 && s !== on).map((s) => filterChip(c, {
+        .children(LIST_ORDER.filter((s) => counts[s] > 0 && s !== on).map((s) => filterChip(c, {
           id: `bh-threads-filter-${s}`,
           label: GROUP_LABELS[s],
           count: counts[s],
@@ -455,43 +456,27 @@ export class Threads {
     cx.notify();
   }
 
-  /** The pinned chat, then each state's group; skeletons while reading; an empty state that teaches. */
+  /** Each state's group; skeletons while reading; an empty state that teaches. */
   listBody(c) {
-    const pinned = this.chatRow(c);
     if (!this.data && this.failed) {
-      return v_flex().gap(SPACE[4]).child(pinned).child(stateView(c, { id: "bh-threads-list-error", title: "Couldn't read the threads", line: "bh thread list did not answer. Try again, or check that bh is installed.", action: { label: "Try again", on: (_e, cx) => this.load(cx) } }));
+      return v_flex().gap(SPACE[4]).child(stateView(c, { id: "bh-threads-list-error", title: "Couldn't read the threads", line: "bh thread list did not answer. Try again, or check that bh is installed.", action: { label: "Try again", on: (_e, cx) => this.load(cx) } }));
     }
-    if (!this.data) return v_flex().gap(SPACE[2]).child(pinned).child(skeleton(c)).child(skeleton(c));
+    if (!this.data) return v_flex().gap(SPACE[2]).child(skeleton(c)).child(skeleton(c));
     const groups = this.groups();
     if (!groups.length) {
       const filtered = Boolean(this.stateFilter || this.search.value().trim());
-      return v_flex().gap(SPACE[4]).child(pinned).child(stateView(c, filtered
+      return v_flex().gap(SPACE[4]).child(stateView(c, filtered
         ? { id: "bh-threads-none", title: "No thread matches.", line: "Clear the search or the filter to see every thread." }
         : { id: "bh-threads-empty", title: "No threads yet.", line: "Ask the Orchestrator for a plan or a task, and its thread appears here." }));
     }
-    let at = 1; // the pinned chat is row 0
-    return v_flex().role("list").gap(SPACE[4]).child(pinned).children(groups.map((g) => {
+    let at = 0;
+    return v_flex().role("list").gap(SPACE[4]).children(groups.map((g) => {
       const start = at;
       at += g.rows.length;
       return v_flex().id(`bh-threads-group-${g.state}`).gap(SPACE[1])
         .child(sectionLabel(c, g.label))
         .children(g.rows.map((t, i) => this.threadRow(c, t, start + i)));
     }));
-  }
-
-  /** The Orchestrator's chat, pinned: no capability of the old chat page is more than a row away. */
-  chatRow(c) {
-    const picked = this.pick === 0;
-    return clickable(
-      rowShell(c, picked).accessibility_label("Orchestrator: your chat with the team")
-        .on_click((_e, cx) => this.openThread(ORCHESTRATOR, cx))
-        .child(avatar(c, "Orchestrator", mentionTone(c, "Orchestrator"), 20))
-        .child(div().flex_1().min_w(0).truncate().text_size(TYPE_SCALE.body).font_semibold().text_color(c.textPrimary).child("Orchestrator"))
-        .child(div().flex_none().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child("Pinned")),
-      c,
-      "bh-thread-row-orchestrator",
-      { fill: c.hover },
-    );
   }
 
   /** A thread at a glance: state glyph, title, its one-line summary, agents, steps and age. */
@@ -656,10 +641,22 @@ export class Threads {
     return terminals().find((t) => t?.state === "live" && (String(t.address ?? "").toLowerCase() === wanted || String(t.name ?? "").toLowerCase() === wanted)) ?? null;
   }
 
-  /** The breadcrumb, the second row (sub-tabs + view mode), optional thread map, and the sub-tab body. */
+  /** The tabs this thread shows: Iterations only for a Goal. */
+  tabs() {
+    const task = this.work.taskDetailId === this.opened ? this.work.taskDetail : null;
+    return threadTabs(Boolean(this.detail?.goal) || task?.mode === "goal");
+  }
+
+  /** The open tab: the one picked, when this thread shows it, else Conversation. */
+  openTab() {
+    const sub = subOrDefault(this.sub);
+    return this.tabs().some((t) => t.id === sub) ? sub : "conversation";
+  }
+
+  /** The breadcrumb, the one row of tabs (+ view mode), optional thread map, and the tab's body. */
   threadPage(c, cx) {
     const content = this.column();
-    const sub = subOrDefault(this.sub);
+    const sub = this.openTab();
     const mode = this.viewMode();
     const map = this.detail && this.detailId === this.opened ? threadMapModel(this.detail, { rows: this.rows() }) : null;
     const peeking = this.peek.isOpen();
@@ -675,7 +672,7 @@ export class Threads {
           .child(h_flex().gap(SPACE[3]).items_center()
             .child(segmented(c, {
               id: "bh-thread-tabs",
-              items: SUB_TABS.map((t) => ({ id: t.id, label: t.label, on: t.id === sub })),
+              items: this.tabs().map((t) => ({ id: t.id, label: t.label, on: t.id === sub })),
               onPick: (id, cx) => {
                 this.sub = subOrDefault(id);
                 cx.notify();
@@ -704,6 +701,8 @@ export class Threads {
     }
     if (sub === "plan") return scrolled(content, this.planBody(c));
     if (sub === "steps") return scrolled(content, this.stepsBody(c));
+    if (sub === "board") return scrolled(content, this.taskBody(c, "board", (t) => this.work.taskBoardTab(c, t)));
+    if (sub === "iterations") return scrolled(content, this.taskBody(c, "iterations", (t) => this.work.taskIterationsTab(c, t)));
     if (sub === "changes") return scrolled(content, this.changesBody(c));
     return this.conversationBody(c, cx);
   }
@@ -847,8 +846,18 @@ export class Threads {
     cx.notify();
   }
 
-  /** Plan: the plan document as drawn in the plan sheet, which opens for comments and Start. */
+  /** Plan: the plan document (the plan sheet opens for its comments and Start), then the task's comments. */
   planBody(c) {
+    const t = this.detail?.kind !== "plan" && this.work.taskDetailId === this.opened ? this.work.taskDetail : null;
+    return v_flex().gap(SPACE[4])
+      .child(this.planDoc(c))
+      .when(Boolean(t), (el) => el.child(v_flex().id("bh-thread-comments").gap(SPACE[2])
+        .child(sectionLabel(c, "Comments"))
+        .child(this.work.taskCommentsTab(c, t))));
+  }
+
+  /** The plan document as drawn in the plan sheet. */
+  planDoc(c) {
     const p = planModel(this.detail);
     if (!p) return stateView(c, { id: "bh-thread-plan-none", title: "This thread has no plan.", line: "A task started from an agreed plan shows that plan here." });
     return v_flex().gap(SPACE[3])
@@ -862,10 +871,15 @@ export class Threads {
 
   /** Steps: the task page's own step cards, for this task. */
   stepsBody(c) {
-    if (this.detail?.kind === "plan") return stateView(c, { id: "bh-thread-steps-none", title: "No steps yet.", line: "A plan gets its steps when it becomes a task. Open the plan to start it." });
+    return this.taskBody(c, "steps", (t) => this.work.taskStepsTab(c, t));
+  }
+
+  /** A tab drawn by the task page's own cards (Steps, Board, Iterations): skeletons while read; a plan has none yet. */
+  taskBody(c, id, draw) {
+    if (this.detail?.kind === "plan") return stateView(c, { id: `bh-thread-${id}-none`, title: id === "steps" ? "No steps yet." : "Nothing here yet.", line: "A plan gets its steps, board and iterations when it becomes a task. Open the plan to start it." });
     const t = this.work.taskDetailId === this.opened ? this.work.taskDetail : null;
     if (!t) return v_flex().gap(SPACE[2]).child(skeleton(c)).child(skeleton(c));
-    return this.work.taskStepsTab(c, t);
+    return draw(t);
   }
 
   /** Expands or collapses one file's in-place diff (`bh review diff`). */

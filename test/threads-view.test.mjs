@@ -17,10 +17,10 @@ const LIST = {
   ],
 };
 
-test("the thread list groups by state with Needs you first, and J/K walk it in drawn order", () => {
+test("the thread list groups by state (needs-you rows under Working: they are answered on Home), and J/K walk it in drawn order", () => {
   const groups = TV.groupThreads(TV.threadRows(LIST));
-  assert.deepEqual(groups.map((g) => g.label), ["Needs you", "Working", "Done", "Idle"]);
-  assert.deepEqual(TV.drawnOrder(groups).map((r) => r.id), ["t-need", "t-work", "t-done", "p-plan"]);
+  assert.deepEqual(groups.map((g) => g.label), ["Working", "Done", "Idle"]);
+  assert.deepEqual(TV.drawnOrder(groups).map((r) => r.id), ["t-work", "t-need", "t-done", "p-plan"]);
   const plan = TV.threadRows(LIST).find((r) => r.id === "p-plan");
   assert.equal(plan.kind, "plan", "a plan that is not a task is a thread too");
   assert.equal(plan.steps, "", "no 0/0 count is drawn");
@@ -29,16 +29,17 @@ test("the thread list groups by state with Needs you first, and J/K walk it in d
 
 test("search and the one state filter narrow the list; counts leave zeros out", () => {
   const rows = TV.threadRows(LIST);
-  assert.deepEqual(TV.drawnOrder(TV.groupThreads(rows, { query: "qa" })).map((r) => r.id), ["t-need", "t-work"]);
+  assert.deepEqual(TV.drawnOrder(TV.groupThreads(rows, { query: "qa" })).map((r) => r.id), ["t-work", "t-need"]);
   assert.deepEqual(TV.drawnOrder(TV.groupThreads(rows, { state: "done" })).map((r) => r.id), ["t-done"]);
   assert.deepEqual(TV.stateCounts(rows), { done: 1, working: 1, needsYou: 1, idle: 1 });
 });
 
-test("a thread's breadcrumb and sub-tabs: Conversation | Plan | Steps | Changes", () => {
-  assert.deepEqual(TV.SUB_TABS.map((t) => t.label), ["Conversation", "Plan", "Steps", "Changes"]);
+test("a thread's breadcrumb and sub-tabs: one row, Conversation | Plan | Steps | Board | Changes (+ Iterations for a Goal)", () => {
+  assert.deepEqual(TV.threadTabs(false).map((t) => t.label), ["Conversation", "Plan", "Steps", "Board", "Changes"]);
+  assert.deepEqual(TV.threadTabs(true).map((t) => t.label), ["Conversation", "Plan", "Steps", "Board", "Changes", "Iterations"]);
   assert.deepEqual(TV.breadcrumb("Quiet pass", "plan"), ["Threads", "Quiet pass", "Plan"]);
   assert.deepEqual(TV.breadcrumb("Orchestrator", null), ["Threads", "Orchestrator"]);
-  assert.equal(TV.subOrDefault("board"), "conversation");
+  assert.equal(TV.subOrDefault("nope"), "conversation");
 });
 
 test("a board entry shows its type word, author and first line, and knows when it expands", () => {

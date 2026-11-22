@@ -1,17 +1,16 @@
-// Agents: Fleet | Terminals, with herdr's own terminals in the second sub-tab. Fleet is a calm
-// list of the agents running now — avatar, name, state glyph and word, and the one line it is on;
-// its harness and model belong to the peek, not the row. Enter opens the picked agent's terminal
-// (clicking a row does the same). Terminals is herdr's pane stage: this view draws only the
-// sub-tab strip above it, so the same tabs stay in reach while the panes have the screen.
+// Agents: the fleet, a calm list of the agents running now — avatar, name, state glyph and word,
+// and the one line it is on; its harness and model belong to the peek, not the row. Enter opens
+// the picked agent's terminal (clicking a row does the same). On the Terminals page (herdr's pane
+// stage) this view draws only the strip above the panes: the Tile / Single pane control.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents as reported, terminals, layout, run, settings, shared, setShared } from "herdr";
 import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, stateTone, clickable } from "./look.js";
-import { segmented, stateView, avatar } from "./switch.js";
+import { stateView, avatar } from "./switch.js";
 import { actionButton } from "./button.js";
 import { colors } from "./theme.js";
-import { viewShown, openTerminal, showAgentsTab, showPage } from "./pages.js";
+import { viewShown, openTerminal, showPage } from "./pages.js";
 import { bhJson, projectDir } from "./bh.js";
 import { mentionTone, agentStateMark } from "./indicators.js";
 import { count, ago } from "./numbers.js";
@@ -24,15 +23,9 @@ const REFRESH_MS = 10000;
 const MAX = 1140; // the work pages' widest column
 const GAP = SPACE[4];
 
-/** The two sub-tabs, as one segmented control. */
-const SUB_TABS = [
-  { id: "fleet", label: "Fleet" },
-  { id: "terminals", label: "Terminals" },
-];
-
 export class Agents {
   init(given, cx) {
-    // The layout shows the terminals stage itself; this block then draws only the sub-tab strip.
+    // The layout shows the terminals stage itself; this block then draws only the strip above it.
     this.sub = given?.sub === "terminals" ? "terminals" : "fleet";
     this.data = null; // the last answer of bh home: its fleet is the list of agents running now
     this.loading = true;
@@ -75,7 +68,7 @@ export class Agents {
     return Array.isArray(list) ? list : [];
   }
 
-  /** View-local app keys (Ctrl+1..5, ?), peek keys (Esc, 1–9), then J / K / Home / End / Space / Enter. */
+  /** View-local app keys (Ctrl+1..7, ?), peek keys (Esc, 1–9), then J / K / Home / End / Space / Enter. */
   keys(e, cx) {
     const app = appKeyAction(e, { typing: Boolean(this.peek?.typing) });
     if (app?.kind === "page") {
@@ -113,7 +106,7 @@ export class Agents {
     const c = colors();
     const peeking = Boolean(this.peek?.isOpen());
     const content = Math.max(320, Math.min(MAX, this.width - (peeking ? PEEK_WIDTH : 0) - SIZE.gutter * 2));
-    // The terminals stage: the strip only; herdr draws the panes below it.
+    // The Terminals page: the strip only (the top bar stays above it); herdr draws the panes below.
     if (this.sub === "terminals") {
       const tiled = isTiledLayout(layout());
       const addrs = tileAddresses(reported(), terminals());
@@ -126,7 +119,7 @@ export class Agents {
         .bg(c.ground)
         .track_focus(this.handle)
         .on_key_down((e, cx) => this.keys(e, cx))
-        .child(this.tabs(c))
+        .child(div().flex_1())
         .child(actionButton(c, "bh-agents-tile", tiled ? "Single pane" : "Tile", (_e, cx) => this.toggleTile(cx), {
           tone: tiled ? "secondary" : "quiet",
           tooltip: tiled ? "Return to one active pane" : addrs.length >= 2 ? "Show running agents side by side" : "Start two or more agents to tile side by side",
@@ -158,7 +151,6 @@ export class Agents {
         .overflow_y_scroll()
         .items_center()
         .child(v_flex().flex_none().w(content).py(SPACE[5]).gap(GAP)
-          .child(h_flex().items_center().child(this.tabs(c)))
           .child(this.header(c))
           .child(this.body(c, content))))
       .when(peeking, (el) => el.child(this.peek.render(c)));
@@ -177,15 +169,6 @@ export class Agents {
     const next = withTiledPanes(current, addrs);
     if (next) run("layout.set", { layout: next });
     cx.notify();
-  }
-
-  /** Fleet | Terminals: Terminals switches the stage to herdr's own panes. */
-  tabs(c) {
-    return segmented(c, {
-      id: "bh-agents-sub",
-      items: SUB_TABS.map((t) => ({ id: t.id, label: t.label, on: t.id === this.sub })),
-      onPick: (id) => showAgentsTab(id),
-    });
   }
 
   /** "Agents" and how many are running: "3 agents". */

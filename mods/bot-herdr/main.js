@@ -1,9 +1,9 @@
 // bot-herdr: one mod, several views, picked by the layout block's props.
-//   { "view": "switch" }    the top bar: Home, Threads, Agents, Library and the Settings gear (switch.js)
+//   { "view": "switch" }    the top bar: Home, Chat, Threads, Agents, Terminals, Library, Settings (switch.js)
 //   { "view": "home" }      what needs you, then the fleet and today's spend (home.js)
-//   { "view": "threads" }   the thread list, and a thread's Conversation | Plan | Steps | Changes (threads.js)
+//   { "view": "threads" }   the thread list, and a thread's one row of tabs, Conversation to Changes (threads.js)
 //   { "view": "status" }    the status bar: machine, branch, agent count, palette key (statusbar.js)
-//   { "view": "agents" }    Agents › Fleet, or (props.sub "terminals") the strip above herdr's panes (agents.js)
+//   { "view": "agents" }    Agents (the fleet), or (props.sub "terminals") the strip above the Terminals page (agents.js)
 //   { "view": "library" }   Library › Knowledge | Learning | Scripts | Issues (library.js)
 //   { "view": "scripts" }   Library › Scripts on its own
 //   { "view": "chat" }      the Orchestrator's chat used on its own (chat.js)

@@ -5,7 +5,7 @@
 
 import { machineKind } from "./machinefold.js";
 
-/** The seven states, in the order the thread list groups them: what needs you first. */
+/** The seven states, in order: what needs you first (Home lists it; the thread list starts at Review). */
 export const STATE_ORDER = ["needsYou", "review", "working", "paused", "done", "failed", "idle"];
 
 /** Each group's heading in the thread list. */
@@ -19,13 +19,24 @@ export const GROUP_LABELS = {
   idle: "Idle",
 };
 
-/** A thread's second row, in order. */
+/** A thread's one row of tabs, in order; Iterations is drawn only for a Goal (`threadTabs`). */
 export const SUB_TABS = [
   { id: "conversation", label: "Conversation" },
   { id: "plan", label: "Plan" },
   { id: "steps", label: "Steps" },
+  { id: "board", label: "Board" },
   { id: "changes", label: "Changes" },
+  { id: "iterations", label: "Iterations", goal: true },
 ];
+
+/** The tabs a thread shows: every one, Iterations only when it is a Goal. */
+export const threadTabs = (goal) => SUB_TABS.filter((t) => !t.goal || Boolean(goal));
+
+/** The thread list's groups, in order: what needs you is on Home, so the list has no such group. */
+export const LIST_ORDER = STATE_ORDER.filter((s) => s !== "needsYou");
+
+/** The list group a thread sits in: one waiting on you is still in flight, so it sits with Working. */
+export const groupOf = (state) => (stateOf(state) === "needsYou" ? "working" : stateOf(state));
 
 /** The Orchestrator's chat, pinned at the top of the thread list. */
 export const ORCHESTRATOR = "orchestrator";
@@ -141,9 +152,9 @@ export function stateCounts(rows) {
 
 /** The thread list in its groups, needs-you first, after the search and the one state filter. */
 export function groupThreads(rows, { query = "", state = null } = {}) {
-  const shown = list(rows).filter((r) => r && matches(r, query) && (!state || r.state === state));
-  return STATE_ORDER
-    .map((s) => ({ state: s, label: GROUP_LABELS[s], rows: shown.filter((r) => r.state === s) }))
+  const shown = list(rows).filter((r) => r && matches(r, query) && (!state || groupOf(r.state) === state));
+  return LIST_ORDER
+    .map((s) => ({ state: s, label: GROUP_LABELS[s], rows: shown.filter((r) => groupOf(r.state) === s) }))
     .filter((g) => g.rows.length > 0);
 }
 

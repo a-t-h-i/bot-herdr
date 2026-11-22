@@ -51,7 +51,6 @@ import {
   allowedActionsFallback,
   stepActions,
   terminalForStep,
-  detailTabCounts,
   filterBoard,
   nextRefreshAction,
   formatUsd,
@@ -329,7 +328,6 @@ export class Work {
     this.kinds = null; // knowledge files: [{ agent, entries, chars, over }]
     this.archived = false;
     this.taskChip = "active"; // active | blocked | done | archived
-    this.detailTab = "steps"; // steps | board | comments | plan
     this.boardKind = "all";
     this.expandedSteps = new Set(); // expanded step numbers for the opened task
     this.expandedTaskId = null;
@@ -513,7 +511,6 @@ export class Work {
       const firstBlocked = steps.find((s) => s.status === "blocked")?.n;
       this.expandedSteps = new Set(active.length ? active : firstBlocked != null ? [firstBlocked] : []);
     }
-    if (this.detailTab === "plan" && !detail.plan) this.detailTab = "steps";
   }
 
   /** Holds a soft overlay on a newly finished step for 2 s, then fades it over MOTION.highlight. */
@@ -550,7 +547,6 @@ export class Work {
     this.boardKind = "all";
     if (this.taskDetailId !== id) this.taskDetail = null;
     const summary = (this.tasks ?? []).find((t) => t.id === id);
-    if (this.detailTab === "plan" && !summary?.plan) this.detailTab = "steps";
     this.loadTaskDetail(id, this.dir ?? projectDir(), cx);
     cx.notify();
   }
@@ -1334,7 +1330,7 @@ export class Work {
     );
   }
 
-  /** Right detail pane: fixed header + collapsible Goal DONE strip + detail tabs + ONE scrollable tab body + foldable composer. */
+  /** Right detail pane: fixed header + collapsible Goal DONE strip + Expand all + ONE scrollable steps body + foldable composer. */
   taskPane(c, open, { width, height, narrow }) {
     if (!open) return this.pickPrompt(c, width, height);
     const detail = this.taskDetailId === open.id && this.taskDetail ? this.taskDetail : open;
@@ -1354,7 +1350,7 @@ export class Work {
       }))))
       .child(this.taskDetailHead(c, detail))
       .when(detail.mode === "goal" && Boolean(detail.goal), (el) => el.child(this.goalCriteriaStrip(c, detail)))
-      .child(this.taskDetailTabs(c, detail))
+      .child(this.stepsToolbar(c, detail))
       .child(v_flex()
         .id("bh-task-scroll")
         .flex_1()
@@ -1727,19 +1723,8 @@ export class Work {
       ));
   }
 
-  /** Detail tabs (`Steps`, `Iterations` for Goals, `Board`, `Comments`, `Full plan`) + Expand/Collapse all on Steps tab. */
-  taskDetailTabs(c, t) {
-    const counts = detailTabCounts(t);
-    const activeTab = (this.detailTab === "plan" && !counts.hasPlan) || (this.detailTab === "iterations" && !counts.isGoal)
-      ? "steps"
-      : this.detailTab;
-    const items = [
-      { id: "steps", label: "Steps", count: counts.stepsText, on: activeTab === "steps" },
-      ...(counts.isGoal ? [{ id: "iterations", label: "Iterations", count: counts.iterationsCount || null, on: activeTab === "iterations" }] : []),
-      { id: "board", label: "Board", count: counts.boardCount || null, on: activeTab === "board" },
-      { id: "comments", label: "Comments", count: counts.openCommentsCount || counts.commentsCount || null, on: activeTab === "comments" },
-      ...(counts.hasPlan ? [{ id: "plan", label: "Full plan", on: activeTab === "plan" }] : []),
-    ];
+  /** Expand / Collapse all over a task's step cards (Board, Iterations and Comments are the thread's own tabs). */
+  stepsToolbar(c, t) {
     const steps = Array.isArray(t.steps) ? t.steps : [];
     const allOpen = steps.length > 0 && steps.every((s) => this.expandedSteps.has(s.n));
     return h_flex()
@@ -1747,16 +1732,8 @@ export class Work {
       .py(SPACE[3])
       .gap(SPACE[2])
       .items_center()
-      .justify_between()
-      .child(segmented(c, {
-        id: "bh-task-detail-tabs",
-        items,
-        onPick: (id, cx) => {
-          this.detailTab = id;
-          cx.notify();
-        },
-      }))
-      .when(activeTab === "steps" && steps.length > 0, (el) => el.child(
+      .justify_end()
+      .when(steps.length > 0, (el) => el.child(
         actionButton(c, "bh-steps-toggle-all", allOpen ? "Collapse all" : "Expand all", (_e, cx) => {
           this.expandedSteps = allOpen ? new Set() : new Set(steps.map((s) => s.n));
           cx.notify();
@@ -1764,16 +1741,11 @@ export class Work {
       ));
   }
 
-  /** Renders the currently active detail tab inside the single scroll container. */
+  /** The task's step cards inside the single scroll container, once its detail is read. */
   taskTabBody(c, t) {
-    const loadingDetail = this.taskDetailId !== t.id;
-    if (loadingDetail && this.detailTab !== "plan") {
+    if (this.taskDetailId !== t.id) {
       return stateView(c, { id: "bh-task-detail-loading", title: "Loading task details…", loading: true });
     }
-    if (this.detailTab === "iterations" && t.mode === "goal") return this.taskIterationsTab(c, t);
-    if (this.detailTab === "board") return this.taskBoardTab(c, t);
-    if (this.detailTab === "comments") return this.taskCommentsTab(c, t);
-    if (this.detailTab === "plan" && t.plan) return this.taskPlanTab(c, t);
     return this.taskStepsTab(c, t);
   }
 
@@ -2029,49 +2001,11 @@ export class Work {
     return duration(ms);
   }
 
-  /** Full plan tab: displays plan id and quick actions to open the plan sheet or switch to Plans tab. */
-  taskPlanTab(c, t) {
-    return v_flex()
-      .p(SPACE[4])
-      .gap(SPACE[3])
-      .rounded(SIZE.control)
-      .bg(c.fill)
-      .border_1()
-      .border_color(c.edge)
-      .child(h_flex().gap(SPACE[2]).items_center()
-        .child(svg(ICON("page-plans")).flex_none().size(GLYPH.lg).text_color(c.accent))
-        .child(div().text_size(TYPE.md).font_semibold().child(`Plan ${t.plan}`)))
-      .child(mutedLine(c, "This task was created from an agreed plan. Open the full plan sheet to inspect step details or jump to the Plans tab."))
-      .child(h_flex().flex_wrap().gap(SPACE[2]).items_center()
-        .child(actionButton(c, `bh-task-plan-open-${t.id}`, "Open full plan", (_e, cx) => this.openFullPlan(t, cx), { icon: "file", tone: "primary" }))
-        .child(actionButton(c, `bh-task-plan-tab-${t.id}`, "View in Plans tab", (_e, cx) => {
-          this.planId = t.plan;
-          keep("plan", t.plan);
-          if (this.fixed) showPage("plans");
-          else this.show("plans", cx);
-        }, { icon: "page-plans" })));
-  }
-
-  /** Reads the plan the task came from, then opens it in the plan sheet. */
-  openFullPlan(t, cx) {
-    this.run(["plan", "show", t.plan, "--json"], cx, (r) => {
-      let plan = null;
-      try {
-        const got = JSON.parse(r.stdout);
-        if (got && !Array.isArray(got)) plan = got;
-      } catch {
-        // no plan: say why below
-      }
-      if (plan) return openPlan(plan);
-      this.taskComposer.say(firstLine(r) || "Couldn't open that plan.", cx, "error");
-    });
-  }
-
   /** Comments tab: all open and resolved comments with step badges and `--if-updated` actions. */
   taskCommentsTab(c, t) {
     const comments = openFirst(t.comments);
     if (!comments.length) {
-      return mutedLine(c, "No comments yet. Click the bar below to write a comment — Markdown and images work there, and the Orchestrator takes it into account.");
+      return mutedLine(c, "No comments yet. Comments on this task and its steps appear here, and the Orchestrator takes them into account.");
     }
     return v_flex()
       .gap(SPACE[2])

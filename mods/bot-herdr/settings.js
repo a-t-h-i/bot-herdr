@@ -506,7 +506,7 @@ export class Settings {
     return state;
   }
 
-  /** View-local app keys: Ctrl+1..5 switch destinations, `?` opens the keymap when not typing. */
+  /** View-local app keys: Ctrl+1..7 switch destinations, `?` opens the keymap when not typing. */
   keys(e, cx) {
     const app = appKeyAction(e, { typing: this.typingCount > 0 });
     if (app?.kind === "page") {
