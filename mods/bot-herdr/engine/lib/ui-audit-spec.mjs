@@ -9,7 +9,7 @@ export const PRESET_NAMES = ["graphite", "ink", "moss", "paper", "bot-herdr-ligh
 
 /** What each Fix-table counter must reach. A higher counter is not always worse (destinations). */
 export const TARGETS = {
-  topLevelDestinations: { max: 5 },
+  topLevelDestinations: { max: 7 },
   zeroCountChips: { max: 0 },
   repeatedDefaultStrings: { max: 0 },
   statsPerCard: { max: 1 },

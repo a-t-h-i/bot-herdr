@@ -173,6 +173,7 @@ test("the Fix table fires on today's clutter and scores zero on a quiet page", (
   assert.equal(clutter.agentColourFills.detail.filter((d) => d.includes("bh-metrics")).length, 0);
   const quiet = fixCounters({ quiet: QUIET }, { destinations: 5, colors: graphite });
   assert.equal(quiet.topLevelDestinations.value, 5);
+  assert.equal(quiet.topLevelDestinations.target, 7);
   assert.equal(quiet.zeroCountChips.value, 0);
   assert.equal(quiet.repeatedDefaultStrings.value, 0);
   assert.equal(quiet.statsPerCard.value, 0);
