@@ -52,6 +52,26 @@ function report(view, message) {
   }
 }
 
+/** A start request may still open when it is this old; one written since the app started. */
+const START_REQ_MS = 5000;
+
+/**
+ * A start request's cursor at `now`: one written within `START_REQ_MS` is this run's (written
+ * before the page started, so the first `follow` opens it); older ones count as already seen.
+ */
+export function startRequestAt(request, now = Date.now()) {
+  const at = Number(request?.at ?? 0);
+  return now - at <= START_REQ_MS ? at - 1 : at;
+}
+
+/** The live Threads view, or null before its page starts. */
+let liveThreads = null;
+
+/** Whether the Threads view is drawing its composer: a thread is open and on Conversation. */
+export function threadComposerDrawn() {
+  return liveThreads !== null && Boolean(liveThreads.opened) && liveThreads.openTab() === "conversation";
+}
+
 /** Whether a conversation entry is open in the given view mode. */
 export function entryIsOpen(mode, key, expanded, verboseFolded) {
   if (mode === "verbose") return !verboseFolded.has(key);
@@ -68,12 +88,13 @@ export function toggleEntryOpen(mode, key, expanded, verboseFolded) {
 
 export class Threads {
   init(given, cx) {
+    liveThreads = this;
     // Threads' own box; what it sends and answers is handed to the one Chat (the Chat page sends it).
     this.composer = new Composer({ answered: (q, answers, _cx, opts) => this.answerViaChat(q, answers, opts) });
     this.composer.init(given ?? {}, cx);
     this.composer.dispatchContent = (content, files, opts, cx) => this.handToChat(content, files, opts, cx);
     this.answeredIds = new Set(); // question sets answered here that the Chat has not dropped yet
-    this.bouncedAt = /** @type {{ at?: number } | null} */ (shared(BOUNCED))?.at ?? 0;
+    this.bouncedAt = startRequestAt(shared(BOUNCED));
     // The task page's step cards are the Steps sub-tab: its view, kept for its cards and actions.
     this.work = new Work();
     this.work.init({ view: "work", tab: "tasks" }, cx);
@@ -146,8 +167,9 @@ export class Threads {
     this.search.on("blur", (_e, cx) => this.setSearching(false, cx));
     this.peek = new PeekDrawer({ onChanged: (cx) => this.refresh(cx) });
     this.handle = cx.focus_handle();
-    this.openAt = /** @type {{ at?: number } | null} */ (shared(OPEN_THREAD))?.at ?? 0;
-    this.taskAt = /** @type {{ at?: number } | null} */ (shared(OPEN_TASK))?.at ?? 0;
+    const now = Date.now();
+    this.openAt = startRequestAt(shared(OPEN_THREAD), now);
+    this.taskAt = startRequestAt(shared(OPEN_TASK), now);
     this.load(cx);
     cx.timer.every(REFRESH_MS, (cx) => {
       if (viewShown("threads") && activeStage() !== "terminals") this.refresh(cx);

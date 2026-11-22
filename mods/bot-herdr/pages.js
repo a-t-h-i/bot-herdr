@@ -53,16 +53,25 @@ export const QUESTIONS = "bot-herdr.questions";
 export const ANSWERS = "bot-herdr.answers";
 /** Handed-off messages the Chat could not send: { at, items: [{ at, from, content, files, why }] }, for the page that wrote them. */
 export const BOUNCED = "bot-herdr.bounced";
-const HANDOFF_KEPT = 20;
-/** When the one Chat last said it runs (ms): it starts only once its page first shows. */
+const HANDOFF_KEPT = 100;
+/** When the one Chat last said it runs, as { run, at } (ms): it starts only once its page first shows. */
 export const CHAT_ALIVE = "bot-herdr.chat-alive";
 /** How often the Chat says so, and how old a beat may be before it counts as not running. */
 export const CHAT_BEAT_MS = 20000;
 const CHAT_STALE_MS = 45000;
 
+let runId = null;
+
+/** This run's id: one per app start, so a beat written by an earlier run reads as not alive. */
+export function currentRunId() {
+  if (!runId) runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return runId;
+}
+
 /** Whether the Chat page's Chat is running, so what is handed to it goes out now. */
 export function chatAlive(now = Date.now()) {
-  return now - Number(shared(CHAT_ALIVE) ?? 0) < CHAT_STALE_MS;
+  const beat = /** @type {{ run?: string, at?: number } | null} */ (shared(CHAT_ALIVE));
+  return Boolean(beat && beat.run === currentRunId() && now - Number(beat.at ?? 0) < CHAT_STALE_MS);
 }
 
 /** Adds an item to a handoff list in shared state; every item's `at` is newer than the one before. */

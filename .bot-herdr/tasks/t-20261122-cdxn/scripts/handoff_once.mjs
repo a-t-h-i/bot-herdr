@@ -46,6 +46,7 @@ registerHooks({
 
 const pages = await import(pathToFileURL(join(mod, "pages.js")).href);
 const { Chat, handoffCursor } = await import(pathToFileURL(join(mod, "chat.js")).href);
+const { startRequestAt } = await import(pathToFileURL(join(mod, "threads.js")).href);
 
 const sent = [];
 const composer = { sendContent: (content, files, _cx, o) => sent.push({ text: content.text, files, ...o }), sendText: (t) => sent.push({ text: t }) };
@@ -100,10 +101,25 @@ assert.deepEqual(texts().slice(5), ["five", "six"], "a fresh install sends what 
 startChat().drainHandoffs(cx);
 assert.equal(sent.length, 7, "once");
 
-// 6. Heartbeat: a fresh beat reads alive, a stale one does not.
-globalThis.__shared.set(pages.CHAT_ALIVE, Date.now());
+// 6. Heartbeat: a fresh beat reads alive, a stale one does not, and a beat from a previous run does not.
+globalThis.__shared.set(pages.CHAT_ALIVE, { run: pages.currentRunId(), at: Date.now() });
 assert.equal(pages.chatAlive(), true);
 assert.equal(pages.chatAlive(Date.now() + 60000), false, "a Chat that stopped beating counts as not running");
+globalThis.__shared.set(pages.CHAT_ALIVE, { run: "an-earlier-run", at: Date.now() });
+assert.equal(pages.chatAlive(), false, "a beat from a previous run reads as not alive");
+
+// 7. Cold start (item 2): a start request written moments ago is honoured when the page starts.
+const now = Date.now();
+const fresh = { id: "t-cold", at: now };
+assert.equal(startRequestAt(fresh, now), now - 1, "a fresh request is one ahead: the first follow opens it");
+assert.ok(fresh.at > startRequestAt(fresh, now), "a fresh request is still new when followed");
+const edge = { id: "t-edge", at: now - 5000 };
+assert.ok(edge.at > startRequestAt(edge, now), "at the window edge the request is still new");
+const past = { id: "t-past", at: now - 5001 };
+assert.ok(!(past.at > startRequestAt(past, now)), "past the window it counts as already seen");
+const old = { id: "t-old", at: now - 60000 };
+assert.ok(!(old.at > startRequestAt(old, now)), "an old request counts as already seen");
+assert.equal(startRequestAt(null, now), 0, "no request reads as the default");
 
 // The Chat's composer queues handed content behind a send in flight, then sends each once.
 const { Composer } = await import(pathToFileURL(join(mod, "composer.js")).href);

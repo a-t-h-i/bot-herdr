@@ -16,7 +16,7 @@ import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
 import { Composer, outboxDir, liveAgents } from "./composer.js";
 import { isQuiet, quietStatus, findWait, clearWait } from "./live.js";
-import { FOCUS, OUTGOING, ANSWERS, QUESTIONS, OPEN_TASK, CHAT_ALIVE, CHAT_BEAT_MS, activePage, openTerminal, showPage, handedSince } from "./pages.js";
+import { FOCUS, OUTGOING, ANSWERS, QUESTIONS, OPEN_TASK, CHAT_ALIVE, CHAT_BEAT_MS, activePage, openTerminal, showPage, handedSince, currentRunId } from "./pages.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
@@ -253,8 +253,8 @@ export class Chat {
       }
     });
     // Hidden or not, what other pages hand over goes out on the poll (outAt and answerAt keep it to once).
-    setShared(CHAT_ALIVE, Date.now());
-    cx.timer.every(CHAT_BEAT_MS, () => setShared(CHAT_ALIVE, Date.now()));
+    setShared(CHAT_ALIVE, { run: currentRunId(), at: Date.now() });
+    cx.timer.every(CHAT_BEAT_MS, () => setShared(CHAT_ALIVE, { run: currentRunId(), at: Date.now() }));
     cx.timer.every(POLL_MS, (cx) => {
       this.drainHandoffs(cx);
       this.poll(cx);

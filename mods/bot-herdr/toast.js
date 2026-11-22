@@ -10,7 +10,14 @@ import { props, settings, setShared, closeOverlay, run } from "herdr";
 import { ICON, TYPE, LINE, SPACE, GLYPH, MOTION, clickable, timed, springing } from "./look.js";
 import { colors } from "./theme.js";
 import { activePage } from "./pages.js";
+import { threadComposerDrawn } from "./threads.js";
 import { TOAST_KEY, noteText } from "./toasts.js";
+
+/** Whether a page composer can show the toast now: the Chat page, or Threads with a thread open on Conversation. */
+function composerDrawn() {
+  if (activePage() === "chat") return true;
+  return activePage() === "threads" && threadComposerDrawn();
+}
 
 export const TOAST_ICONS = { info: "info", success: "check-circle", warning: "alert-triangle", error: "x-circle" };
 export const toneOf = (c, kind) => (kind === "error" ? c.danger : c[kind] ?? c.info);
@@ -26,7 +33,7 @@ export class Toast {
     this.p = given ?? props() ?? {};
     this.up = false;
     this.out = false;
-    if (activePage() === "threads") {
+    if (composerDrawn()) {
       this.handed = true;
       setShared(TOAST_KEY, { title: this.p.title ?? "", body: this.p.body ?? "", level: this.p.level ?? "info", action: this.p.action ?? null, timeout: this.p.timeout ?? null, at: Date.now() });
       cx.timer.after(1, () => closeOverlay(this.p.overlay));
