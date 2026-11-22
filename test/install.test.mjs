@@ -99,7 +99,7 @@ const oldLayout = {
   ],
 };
 
-/** The redesign's layout: Home, Threads, Agents, Library and Settings, with Usage inside Settings. */
+/** The redesign's layout: Home, Chat, Threads, Agents, Library and Settings, with Usage inside Settings. */
 const newLayout = {
   id: "root",
   type: "row",
@@ -120,6 +120,7 @@ const newLayout = {
               id: "pages", type: "stack", active: "home",
               children: [
                 { id: "home", type: "block", content: { mod: "bot-herdr", props: { view: "home" } } },
+                { id: "chat", type: "block", content: { mod: "bot-herdr", props: { view: "chat" } } },
                 { id: "threads", type: "block", content: { mod: "bot-herdr", props: { view: "threads" } } },
                 { id: "agents", type: "block", content: { mod: "bot-herdr", props: { view: "agents" } } },
                 { id: "library", type: "block", content: { mod: "bot-herdr", props: { view: "library" } } },
@@ -138,10 +139,10 @@ const newLayout = {
 const findNode = (node, id) => (node?.id === id ? node : (node?.children ?? []).map((child) => findNode(child, id)).find(Boolean) ?? null);
 const pageIds = (layout) => findNode(layout, "pages").children.map((child) => child.id);
 
-test("migrateLayout: the eleven destinations become the redesign's five, and a page of the user's own stays", () => {
+test("migrateLayout: the eleven destinations become the redesign's pages, and a page of the user's own stays", () => {
   const migrated = migrateLayout(oldLayout, newLayout);
-  assert.deepEqual(pageIds(migrated), ["home", "threads", "agents", "library", "settings", "my-own-tool"]);
-  for (const gone of ["chat", "tasks", "plans", "issues", "knowledge", "learning", "metrics"]) {
+  assert.deepEqual(pageIds(migrated), ["home", "chat", "threads", "agents", "library", "settings", "my-own-tool"]);
+  for (const gone of ["tasks", "plans", "issues", "knowledge", "learning", "metrics"]) {
     assert.ok(!pageIds(migrated).includes(gone), `${gone} is replaced by the redesign's pages`);
   }
   assert.equal(findNode(migrated, "tabs"), null, "the redesign's own top bar is what ships");
@@ -174,7 +175,7 @@ test("migrateLayout: idempotent, pure, and calm about a layout it cannot read", 
   assert.deepEqual(migrateLayout(migrated, newLayout), migrated, "a second migration changes nothing");
   assert.equal(migrateLayout(oldLayout, "{ not json"), null, "an unreadable target is the caller's to keep");
   assert.deepEqual(migrateLayout("{ not json", newLayout), newLayout, "an unreadable old layout just gets the new one");
-  assert.deepEqual(pageIds(migrateLayout(null, newLayout)), ["home", "threads", "agents", "library", "settings"]);
+  assert.deepEqual(pageIds(migrateLayout(null, newLayout)), ["home", "chat", "threads", "agents", "library", "settings"]);
 });
 
 test("backupLayout keeps the layout beside itself with a timestamp, never twice under one name", () => {
@@ -209,7 +210,7 @@ test("installLayout: an installed layout (with metrics) becomes the shipped one,
 
   const written = JSON.parse(readFileSync(file, "utf8"));
   const shipped = JSON.parse(readFileSync(shippedLayout, "utf8"));
-  assert.deepEqual(pageIds(written), ["home", "threads", "agents", "library", "settings", "my-own-tool"], "the five destinations, plus a page of the user's own");
+  assert.deepEqual(pageIds(written), ["home", "chat", "threads", "agents", "library", "settings", "my-own-tool"], "the destinations, plus a page of the user's own");
   assert.equal(findNode(written, "pages").active, "home", "the old page (metrics) is gone, so Home opens");
   assert.equal(findNode(written, "tabs"), null, "the top-bar tabs strip does not come back");
   assert.deepEqual(findNode(written, "stage").children.map((c) => c.id), ["pages", "terminals"]);

@@ -16,7 +16,7 @@ import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
 import { Composer, outboxDir, liveAgents } from "./composer.js";
 import { isQuiet, quietStatus, findWait, clearWait } from "./live.js";
-import { FOCUS, OUTGOING, OPEN_TASK, activePage, openTerminal, showPage } from "./pages.js";
+import { FOCUS, OUTGOING, ANSWERS, QUESTIONS, OPEN_TASK, activePage, openTerminal, showPage, handedSince } from "./pages.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
@@ -204,6 +204,8 @@ export class Chat {
     this.handle = cx.focus_handle(); // holds the keyboard while the composer is folded
     this.focusAt = shared(FOCUS) ?? 0;
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
+    this.answerAt = /** @type {{ at?: number } | null} */ (shared(ANSWERS))?.at ?? 0; // the last answers another page's cards gave
+    this.questionSig = null; // the question ids last shared with other pages' composers
     this.lastPage = null;
     this.reading = false;
     this.open = new OpenQuestions();
@@ -236,7 +238,11 @@ export class Chat {
         // the brief also tells agents to create it
       }
     });
-    cx.timer.every(POLL_MS, (cx) => this.poll(cx));
+    // Hidden or not, what other pages hand over goes out on the poll (outAt and answerAt keep it to once).
+    cx.timer.every(POLL_MS, (cx) => {
+      this.drainHandoffs(cx);
+      this.poll(cx);
+    });
     // The working line: one agent at a time, the next one's turn every few seconds; and a new
     // word when its 30 to 60 seconds are up.
     cx.timer.every(TURN_MS, (cx) => this.nextTurn(cx));
@@ -638,11 +644,39 @@ export class Chat {
   async readQuestions(cx) {
     if (await this.open.poll()) cx.notify();
     publishCounts(this.open.list);
+    this.shareQuestions();
+  }
+
+  /** The open question sets, for the composers of other pages (Threads) to draw: only when they change. */
+  shareQuestions() {
+    const sig = this.open.list.map((q) => q.id).join(",");
+    if (sig === this.questionSig) return;
+    this.questionSig = sig;
+    setShared(QUESTIONS, this.open.list);
+  }
+
+  /** Whether another page handed over a message or answers not yet taken. */
+  handedNew() {
+    return handedSince(OUTGOING, this.outAt).length > 0 || handedSince(ANSWERS, this.answerAt).length > 0;
+  }
+
+  /** Sends what other pages handed over, each once, and the answers given on their question cards. */
+  drainHandoffs(cx) {
+    for (const out of handedSince(OUTGOING, this.outAt)) {
+      this.outAt = out.at;
+      if (out.content) this.composer.sendContent(out.content, out.files ?? [], cx, { steer: Boolean(out.steer), from: out.from ?? null });
+      else this.composer.sendText(String(out.text ?? ""), cx);
+    }
+    for (const a of handedSince(ANSWERS, this.answerAt)) {
+      this.answerAt = a.at;
+      this.submit(a.q, a.answers, cx, { dismissed: Boolean(a.dismissed) });
+    }
   }
 
   /** Your answers to an agent's questions (from the composer's drawer), sent back with bh answer. */
   submit(q, answers, cx, { dismissed = false } = {}) {
     const file = this.open.drop(q);
+    this.shareQuestions();
     const who = q.fromName ?? this.composer.nameOf(q.from);
     this.add({ kind: "me", text: dismissed ? `Dismissed: ${who} makes the calls.` : summary(q, answers), files: [], to: [who] }, cx);
     cx.spawn(async (cx) => {
@@ -673,15 +707,11 @@ export class Chat {
     // Take the keyboard when asked (ctrl+shift+m, the Chat pill) or when this page comes up.
     const stamp = shared(FOCUS) ?? 0;
     const page = activePage();
-    const returned = page === "threads" && this.lastPage !== "threads" && this.lastPage !== null;
+    const returned = page === "chat" && this.lastPage !== "chat" && this.lastPage !== null;
     if (stamp !== this.focusAt || returned) this.composer.focus();
     this.focusAt = stamp;
     this.lastPage = page;
-    const out = /** @type {{ at?: number, text?: string } | null} */ (shared(OUTGOING));
-    if (out?.at > this.outAt) {
-      this.outAt = out.at;
-      cx.timer.after(1, (cx) => this.composer.sendText(String(out.text ?? ""), cx));
-    }
+    if (this.handedNew()) cx.timer.after(1, (cx) => this.drainHandoffs(cx));
 
     const c = colors();
     const team = this.composer.roster();

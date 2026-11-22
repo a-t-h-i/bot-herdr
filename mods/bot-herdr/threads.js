@@ -12,7 +12,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { terminals, settings, shared, setShared, run } from "herdr";
 import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, stateTone, clickable, activates, reducedMotion } from "./look.js";
-import { Chat } from "./chat.js";
+import { Composer } from "./composer.js";
 import { Work } from "./work.js";
 import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
@@ -23,7 +23,7 @@ import { markdownWithFoldedCode, machineLine, toggleMachine } from "./machinetex
 import { mentionTone } from "./indicators.js";
 import { bh, bhJson, projectDir } from "./bh.js";
 import { ago } from "./numbers.js";
-import { activeStage, showPage, openTerminal, viewShown, wakeGoal, FOCUS, OPEN_TASK, OPEN_THREAD } from "./pages.js";
+import { activeStage, showPage, openTerminal, viewShown, wakeGoal, handOff, handedSince, OUTGOING, ANSWERS, QUESTIONS, BOUNCED, OPEN_TASK, OPEN_THREAD } from "./pages.js";
 import { appKeyAction, isChord, keyName, nextPick, opensRow } from "./rowkeys.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { arrivedIds, newlyDone } from "./signals.js";
@@ -68,15 +68,19 @@ export function toggleEntryOpen(mode, key, expanded, verboseFolded) {
 
 export class Threads {
   init(given, cx) {
-    this.chat = new Chat();
-    this.chat.init({ ...(given ?? {}), view: "chat" }, cx);
+    // Threads' own box; what it sends and answers is handed to the one Chat (the Chat page sends it).
+    this.composer = new Composer({ answered: (q, answers, _cx, opts) => this.answerViaChat(q, answers, opts) });
+    this.composer.init(given ?? {}, cx);
+    this.composer.dispatchContent = (content, files, opts, cx) => this.handToChat(content, files, opts, cx);
+    this.answeredIds = new Set(); // question sets answered here that the Chat has not dropped yet
+    this.bouncedAt = /** @type {{ at?: number } | null} */ (shared(BOUNCED))?.at ?? 0;
     // The task page's step cards are the Steps sub-tab: its view, kept for its cards and actions.
     this.work = new Work();
     this.work.init({ view: "work", tab: "tasks" }, cx);
     this.data = null; // the last bh thread list answer
     this.failed = false;
     this.busy = false;
-    this.opened = null; // the open thread's id, ORCHESTRATOR for the chat, null for the list
+    this.opened = null; // the open thread's id, null for the list
     this.sub = "conversation";
     this.detail = null; // bh thread show for the open thread
     this.detailId = null;
@@ -144,7 +148,6 @@ export class Threads {
     this.handle = cx.focus_handle();
     this.openAt = /** @type {{ at?: number } | null} */ (shared(OPEN_THREAD))?.at ?? 0;
     this.taskAt = /** @type {{ at?: number } | null} */ (shared(OPEN_TASK))?.at ?? 0;
-    this.focusAt = shared(FOCUS) ?? 0;
     this.load(cx);
     cx.timer.every(REFRESH_MS, (cx) => {
       if (viewShown("threads") && activeStage() !== "terminals") this.refresh(cx);
@@ -249,6 +252,7 @@ export class Threads {
   /** Opens a thread on a sub-tab (Conversation unless asked), remembering where the list was. */
   openThread(id, cx, sub = "conversation") {
     if (!id) return;
+    if (id === ORCHESTRATOR) return showPage("chat"); // the Orchestrator's chat is its own page
     if (!this.opened) this.listPick = this.pick;
     this.peek.close(cx);
     this.opened = id;
@@ -267,13 +271,9 @@ export class Threads {
       this.diffs.clear();
       this.diffLoading.clear();
     }
-    if (id !== ORCHESTRATOR) {
-      this.loadDetail(id, cx);
-      this.work.opened = id;
-      this.work.loadTaskDetail(id, projectDir(), cx);
-    } else {
-      cx.timer.after(1, () => this.chat.composer.focus());
-    }
+    this.loadDetail(id, cx);
+    this.work.opened = id;
+    this.work.loadTaskDetail(id, projectDir(), cx);
     cx.notify();
   }
 
@@ -286,11 +286,10 @@ export class Threads {
     cx.notify();
   }
 
-  /** What another view asked for since the last frame: a thread, a task, or the chat's keyboard. */
+  /** What another view asked for since the last frame: a thread or a task; and a send the Chat bounced. */
   follow(cx) {
     const want = /** @type {{ id?: string, at?: number } | null} */ (shared(OPEN_THREAD));
     const task = /** @type {{ id?: string, at?: number } | null} */ (shared(OPEN_TASK));
-    const focus = shared(FOCUS) ?? 0;
     if (want?.at > this.openAt) {
       this.openAt = want.at;
       if (want.id) cx.timer.after(1, (cx) => this.openThread(String(want.id), cx));
@@ -299,10 +298,48 @@ export class Threads {
       this.taskAt = task.at;
       if (task.id) cx.timer.after(1, (cx) => this.openThread(String(task.id), cx, "steps"));
     }
-    if (focus !== this.focusAt) {
-      this.focusAt = focus;
-      if (this.opened !== ORCHESTRATOR) cx.timer.after(1, (cx) => this.openThread(ORCHESTRATOR, cx));
+    if (handedSince(BOUNCED, this.bouncedAt).length) cx.timer.after(1, (cx) => this.takeBounced(cx));
+  }
+
+  /** A send the Chat could not make: back in the box (when it is empty) with the reason. */
+  takeBounced(cx) {
+    for (const b of handedSince(BOUNCED, this.bouncedAt)) {
+      this.bouncedAt = b.at;
+      if (b.from !== "threads") continue;
+      const box = this.composer;
+      if (!box.input.value()) {
+        box.input.set_value(b.content);
+        box.text = box.input.value();
+        box.files = b.files ?? [];
+      }
+      box.say(String(b.why ?? "Couldn't send."), cx, "error");
     }
+  }
+
+  /** What the box would send, handed to the Chat to send (its mentions, attachments and steer kept). */
+  handToChat(content, files, { fromInput = false, steer = false } = {}, cx) {
+    const box = this.composer;
+    handOff(OUTGOING, { text: String(content?.text ?? ""), content, files: [...files], steer, from: "threads" });
+    if (fromInput) box.clearBox();
+    box.sendFx = { n: box.sendFx.n, phase: "launch" };
+    box.landSend(cx);
+    if (fromInput) box.input.focus();
+    cx.notify();
+  }
+
+  /** Answers from this box's question cards, for the Chat to send with bh answer. */
+  answerViaChat(q, answers, opts) {
+    this.answeredIds.add(q.id);
+    handOff(ANSWERS, { q, answers, dismissed: Boolean(opts?.dismissed) });
+  }
+
+  /** The Chat's open question sets, less the ones answered here and not yet dropped there. */
+  chatQuestions() {
+    const shown = /** @type {any[] | null} */ (shared(QUESTIONS));
+    const list = Array.isArray(shown) ? shown : [];
+    const open = new Set(list.map((q) => q.id));
+    for (const id of this.answeredIds) if (!open.has(id)) this.answeredIds.delete(id);
+    return list.filter((q) => !this.answeredIds.has(q.id));
   }
 
   /** View-local app keys (Ctrl+1..7, ?), peek keys, Esc back, `v` view mode, then list keys. */
@@ -312,9 +349,8 @@ export class Threads {
       || this.peek.typing
       || this.reviewTyping
       || this.forkTyping
-      || this.chat.composer.focused
-      || this.chat.composer.typingCount > 0
-      || this.chat.typingCount > 0
+      || this.composer.focused
+      || this.composer.typingCount > 0
       || this.work.typingCount > 0
       || this.work.editing
       || this.work.taskComposer?.focused
@@ -343,7 +379,7 @@ export class Threads {
       cx.stop_propagation();
       return cx.notify();
     }
-    if (key === "escape" && this.opened && !this.chat.composer.focused) {
+    if (key === "escape" && this.opened && !this.composer.focused) {
       this.back(cx);
       return cx.stop_propagation();
     }
@@ -395,9 +431,9 @@ export class Threads {
       .child(this.page(c, cx));
   }
 
-  /** The list, the Orchestrator's chat, or the open thread — each behind its own boundary. */
+  /** The list or the open thread — each behind its own boundary. */
   page(c, cx) {
-    const part = !this.opened ? { render: () => this.listPage(c) } : this.opened === ORCHESTRATOR ? { render: (cx) => this.chatPage(c, cx) } : { render: (cx) => this.threadPage(c, cx) };
+    const part = !this.opened ? { render: () => this.listPage(c) } : { render: (cx) => this.threadPage(c, cx) };
     const { node, error } = safeRender(part, cx, { view: "threads", onError: (rec) => report(rec.view, rec.message) });
     if (!error) return node;
     return v_flex().size_full().items_center().child(stateView(c, {
@@ -539,14 +575,6 @@ export class Threads {
         div().flex_none().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child("›"),
         div().min_w(0).truncate().text_size(TYPE_SCALE.metadata).text_color(i === parts.length - 2 ? c.textPrimary : c.textSecondary).child(p),
       ]));
-  }
-
-  /** The Orchestrator's chat, whole, under its breadcrumb. */
-  chatPage(c, cx) {
-    const { node, error } = safeRender(this.chat, cx, { view: "threads-chat", onError: (rec) => report(rec.view, rec.message) });
-    return v_flex().size_full()
-      .child(h_flex().flex_none().h(CONTROL + SPACE[4]).px(SIZE.gutter).items_center().child(this.crumbs(c, null)))
-      .child(div().flex_1().min_h(0).relative().child(error ? stateView(c, { id: "bh-threads-chat-error", title: "The chat could not be drawn", line: error.detail }) : node));
   }
 
   /** Active conversation density mode for the open thread (Normal by default). */
@@ -739,7 +767,8 @@ export class Threads {
 
   // Conversation: pending approvals, then the board and replies (in Summary/Normal/Verbose), the goal row and composer.
   conversationBody(c, cx) {
-    const composer = this.chat.composer;
+    const composer = this.composer;
+    composer.questions = this.chatQuestions();
     const availW = this.width - (this.peek.isOpen() ? PEEK_WIDTH : 0);
     const pageW = Math.max(320, Math.min(SIZE.maxWidth, availW - SIZE.gutter * 2));
     const goal = goalRowModel(this.progress);
@@ -839,7 +868,7 @@ export class Threads {
 
   /** Edit: the composer takes a request to the Orchestrator for an amendment, for you to finish. */
   editGoal(g, cx) {
-    const composer = this.chat.composer;
+    const composer = this.composer;
     composer.input.set_value(`Change goal ${g.task} ("${g.title}"): propose an amendment (bh goal propose-amend) to `);
     composer.text = composer.input.value();
     composer.focus();

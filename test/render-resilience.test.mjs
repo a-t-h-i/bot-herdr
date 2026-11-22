@@ -411,7 +411,7 @@ test("the M4b views draw through their render-safe boundary and read data only t
   const src = (name) => readFileSync(join(ROOT, "mods", "bot-herdr", name), "utf8");
   const threads = src("threads.js");
   assert.match(threads, /safeRender\(part, cx/, "threads.js draws its list, chat and thread pages inside safeRender");
-  assert.match(threads, /safeRender\(this\.chat, cx/, "the Orchestrator's chat draws inside its own boundary");
+  assert.doesNotMatch(threads, /new Chat\(/, "the one Chat is the Chat page's; Threads hands its sends over");
   assert.match(threads, /from "\.\/threadview\.js"/);
   assert.match(src("peek.js"), /peekModel\(/, "the peek reads bh thread peek through peekModel");
   assert.match(src("statusbar.js"), /statusModel\(/, "the status bar reads herdr through statusModel");

@@ -35,19 +35,27 @@ export function resolveHerdrAppBin() {
   return existsSync(local) ? local : "herdr-app";
 }
 
-const hasHomePage = (text) => String(text ?? "").includes('"id": "home"');
+/** The newest page ids a current layout's pages stack holds: one missing marks an old layout. */
+const NEWEST_PAGES = ["home", "chat"];
 
-// Layouts written before the redesign (a "home" page is what marks one): these helpers merged the
+/** Whether a layout's pages stack holds every one of NEWEST_PAGES. */
+function hasNewestPages(text) {
+  const pages = findNode(parseLayout(text), "pages");
+  const ids = new Set((pages?.children ?? []).map((child) => child?.id));
+  return NEWEST_PAGES.every((id) => ids.has(id));
+}
+
+// Layouts written before the redesign (a missing "home" or "chat" page is what marks one): these helpers merged the
 // pages the redesign added into an installed layout, and a layout from that era may still be on a
 // machine. `runInstall` now ships the whole structure through `installLayout`/`migrateLayout`, so
 // they stay exported for those older layouts (and the tests that pin their behaviour).
 
 /**
- * Whether an installed layout predates the redesign: the repo layout has a "home" page and the
- * installed one does not. Its own layout is kept before the repo's replaces it.
+ * Whether an installed layout is older than the repo's: the repo's pages stack holds the newest
+ * pages ("home", "chat") and the installed one lacks one. Its own layout is kept before the repo's replaces it.
  */
 export function shouldMigrateRedesignLayout(repoLayoutText, installedLayoutText) {
-  return hasHomePage(repoLayoutText) && !hasHomePage(installedLayoutText);
+  return hasNewestPages(repoLayoutText) && !hasNewestPages(installedLayoutText);
 }
 
 /** Finds a layout node by id anywhere in the layout tree. */

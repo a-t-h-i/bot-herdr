@@ -25,9 +25,7 @@ export const PAGES = [
  * sub-tab inside it. `showPage` takes both names, so a link anywhere in the app keeps working.
  */
 const WHERE = {
-  // The Orchestrator's chat is drawn inside Threads until the layout holds its own "chat" page
-  // (see the task report); a task and a plan are each a thread.
-  chat: ["threads"],
+  // A task and a plan are each a thread.
   tasks: ["threads"],
   plans: ["threads"],
   knowledge: ["library", "knowledge"],
@@ -43,11 +41,35 @@ export const SUB = "bot-herdr.sub";
 export const FOCUS = "bot-herdr.focus";
 /** Set (to the time) when we change herdr's focus ourselves, so the switch stays on Threads. */
 export const HOLD = "bot-herdr.hold";
-/** A message another page wants sent the chat's way ({ text, at }): the composer sends it. */
+/**
+ * Messages other pages want sent the chat's way: { at, items: [{ at, text, content?, files?, steer?, from? }] },
+ * the newest few; the one Chat sends each once (handOff, handedSince).
+ */
 export const OUTGOING = "bot-herdr.outgoing";
+/** The one Chat's open question sets, oldest first, for another page's composer to draw. */
+export const QUESTIONS = "bot-herdr.questions";
+/** Answers given on another page's question cards: { at, items: [{ at, q, answers, dismissed }] }; the Chat sends them. */
+export const ANSWERS = "bot-herdr.answers";
+/** Handed-off messages the Chat could not send: { at, items: [{ at, from, content, files, why }] }, for the page that wrote them. */
+export const BOUNCED = "bot-herdr.bounced";
+const HANDOFF_KEPT = 20;
+
+/** Adds an item to a handoff list in shared state; every item's `at` is newer than the one before. */
+export function handOff(key, item) {
+  const prev = /** @type {{ at?: number, items?: any[] } | null} */ (shared(key));
+  const items = Array.isArray(prev?.items) ? prev.items : [];
+  const at = Math.max(Date.now(), (prev?.at ?? 0) + 1);
+  setShared(key, { at, items: [...items, { ...item, at }].slice(-HANDOFF_KEPT) });
+}
+
+/** A handoff list's items newer than `since`, oldest first. */
+export function handedSince(key, since) {
+  const value = /** @type {{ items?: any[] } | null} */ (shared(key));
+  return (Array.isArray(value?.items) ? value.items : []).filter((item) => item?.at > since);
+}
 /** A task to show open on its thread: { id, at } (the chat's task widget sets it). */
 export const OPEN_TASK = "bot-herdr.open-task";
-/** The thread Threads should open: { id, at }; the id "orchestrator" is the Orchestrator's chat. */
+/** The thread Threads should open: { id, at }; the id "orchestrator" opens the Chat page. */
 export const OPEN_THREAD = "bot-herdr.open-thread";
 
 /** The sub-tab `dest` is showing, or null when it does not remember one. */
@@ -121,7 +143,6 @@ export function showPage(id) {
   const dest = where ? where[0] : id;
   const sub = where?.[1] ?? null;
   if (sub) setSub(dest, sub);
-  if (id === "chat") setShared(OPEN_THREAD, { id: "orchestrator", at: Date.now() });
   run("layout.select", { stack: STAGE, child: STACK });
   run("layout.select", { stack: STACK, child: dest });
   if (id === "chat") setShared(FOCUS, Date.now());
@@ -147,7 +168,7 @@ export function openTerminal(address) {
 
 /** Sends a message as if typed in the chat (to the Orchestrator, unless it @s someone), and shows the chat. */
 export function sendFromChat(text) {
-  setShared(OUTGOING, { text, at: Date.now() });
+  handOff(OUTGOING, { text });
   showPage("chat");
 }
 

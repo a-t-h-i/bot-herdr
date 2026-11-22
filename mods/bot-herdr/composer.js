@@ -27,7 +27,7 @@ import {
   agents as reported, panes, terminals, spaces, focused, settings, run, hc, knownAgents, pickFolder, exec, window as herdrWindow,
   shared, setShared, appHome,
 } from "herdr";
-import { showSettings, hold } from "./pages.js";
+import { showSettings, hold, handOff, BOUNCED } from "./pages.js";
 import { SIZE, MOTION, ICON, TYPE, TYPE_SCALE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, RADIUS, MARK, DOT, PIP, HAIR, GLYPH, CLEAR, tint, readable, textWidth, rowsFor, baseName, upFrom, filterEntries, togglePick, sizeText, clickable, pressable, focusable, spinning, springing, timed } from "./look.js";
 import { composerSendMode, composerPlaceholder } from "./signals.js";
 import { actionButton } from "./button.js";
@@ -1237,11 +1237,23 @@ export class Composer {
     if (!this.sending) this.flushOutbox(cx);
   }
 
+  /**
+   * Sends what another page's composer wrote (its text and mention chips, attachments, Ctrl+Enter
+   * steer), queued like sendText; `from` names that page, which gets the message back if it fails.
+   */
+  sendContent(content, files, cx, { steer = false, from = null } = {}) {
+    if (!String(content?.text ?? "").trim() && !files.length) return;
+    this.outboxQueue.push({ content, files, steer, from });
+    if (!this.sending) this.flushOutbox(cx);
+  }
+
   /** Dispatches the next queued cross-page message once the composer is idle. */
   flushOutbox(cx) {
-    const text = nextOutbox(this.outboxQueue, this.sending);
-    if (text === null) return;
-    this.dispatchContent({ text, tokens: [] }, [], { fromInput: false }, cx);
+    const next = nextOutbox(this.outboxQueue, this.sending);
+    if (next === null) return;
+    if (typeof next === "string") return this.dispatchContent({ text: next, tokens: [] }, [], { fromInput: false }, cx);
+    const bounce = next.from ? (why) => handOff(BOUNCED, { from: next.from, content: next.content, files: next.files, why }) : null;
+    this.dispatchContent(next.content, next.files, { fromInput: false, steer: next.steer, bounce }, cx);
   }
 
   send(cx) {
@@ -1295,6 +1307,17 @@ export class Composer {
     this.dispatchContent(content, this.files, { fromInput: true, steer: mode === "steer" }, cx);
   }
 
+  /** Empties the box after a send: text, attachments, any pane and the @ list's state. */
+  clearBox() {
+    this.files = [];
+    this.input.set_value("");
+    this.text = "";
+    this.pane = null;
+    this.trigger = null;
+    this.mode = null;
+    this.dismissed = null;
+  }
+
   /** Removes a queued message before it is delivered. */
   removeQueued(n, cx) {
     this.queuedMessages = this.queuedMessages.filter((item) => item.n !== n);
@@ -1313,7 +1336,7 @@ export class Composer {
   }
 
   /** Plans and dispatches one message (`fromInput: false` for queued sends; `steer: true` interrupts first). */
-  dispatchContent(content, keptFiles, { fromInput = false, steer = false } = {}, cx) {
+  dispatchContent(content, keptFiles, { fromInput = false, steer = false, bounce = null } = {}, cx) {
     const all = agents();
     const target = this.target();
     const result = plan(content, {
@@ -1327,6 +1350,7 @@ export class Composer {
     });
     if (result.error) {
       this.say(result.error, cx, "warning");
+      bounce?.(result.error);
       if (!fromInput) this.flushOutbox(cx);
       return;
     }
@@ -1350,15 +1374,7 @@ export class Composer {
       return;
     }
     const sentText = result.steps.find((s) => s.text !== undefined)?.text;
-    if (fromInput) {
-      this.files = [];
-      this.input.set_value("");
-      this.text = "";
-      this.pane = null;
-      this.trigger = null;
-      this.mode = null;
-      this.dismissed = null;
-    }
+    if (fromInput) this.clearBox();
     this.sending = true;
     // The arrow shoots up out of the key as the message goes.
     this.sendFx = { n: this.sendFx.n, phase: "launch" };
@@ -1414,6 +1430,7 @@ export class Composer {
           this.files = keptFiles;
         }
         this.say(failed[0], cx, "error");
+        bounce?.(failed[0]);
       }
       if (fromInput) this.input.focus();
       cx.notify();

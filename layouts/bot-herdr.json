@@ -137,6 +137,16 @@
                       }
                     },
                     {
+                      "id": "chat",
+                      "type": "block",
+                      "content": {
+                        "mod": "bot-herdr",
+                        "props": {
+                          "view": "chat"
+                        }
+                      }
+                    },
+                    {
                       "id": "threads",
                       "type": "block",
                       "content": {

@@ -25,7 +25,9 @@ The layout `layouts/bot-herdr.json` is a row: a 268 px sidebar (herdr's `workspa
   active) or `terminals`, the **Terminals page**: herdr's own pane stage full screen under a 40 px
   strip with the Tile / Single pane control; the top bar stays above it, so any tab leaves it.
 - **Chat page**: the Orchestrator's conversation and its composer, the whole column; Ctrl+2 or
-  Ctrl+Shift+M opens it with the keyboard in the composer.
+  Ctrl+Shift+M opens it with the keyboard in the composer. It is the one Chat (feed, questions,
+  persistence): Threads' own composer hands its sends and answers over (`pages.js` `handOff`), and
+  the Chat sends each once from its poll, even while hidden.
 - **Toast**: picking a tab, space or agent in herdr's sidebar never changes the page. Off the
   Terminals page it shows one "Open its terminal" toast (5 s; a newer one replaces it) whose click
   opens the Terminals page.
