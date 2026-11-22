@@ -42,7 +42,8 @@ export const FOCUS = "bot-herdr.focus";
 /** Set (to the time) when we change herdr's focus ourselves, so the switch stays on Threads. */
 export const HOLD = "bot-herdr.hold";
 /**
- * Messages other pages want sent the chat's way: { at, items: [{ at, text, content?, files?, steer?, from? }] },
+ * Messages other pages want sent the chat's way: { at, items: [{ at, text, content?, files?, steer?, from?, early? }] }
+ * (`early`: handed over while no Chat ran),
  * the newest few; the one Chat sends each once (handOff, handedSince).
  */
 export const OUTGOING = "bot-herdr.outgoing";
@@ -53,6 +54,16 @@ export const ANSWERS = "bot-herdr.answers";
 /** Handed-off messages the Chat could not send: { at, items: [{ at, from, content, files, why }] }, for the page that wrote them. */
 export const BOUNCED = "bot-herdr.bounced";
 const HANDOFF_KEPT = 20;
+/** When the one Chat last said it runs (ms): it starts only once its page first shows. */
+export const CHAT_ALIVE = "bot-herdr.chat-alive";
+/** How often the Chat says so, and how old a beat may be before it counts as not running. */
+export const CHAT_BEAT_MS = 20000;
+const CHAT_STALE_MS = 45000;
+
+/** Whether the Chat page's Chat is running, so what is handed to it goes out now. */
+export function chatAlive(now = Date.now()) {
+  return now - Number(shared(CHAT_ALIVE) ?? 0) < CHAT_STALE_MS;
+}
 
 /** Adds an item to a handoff list in shared state; every item's `at` is newer than the one before. */
 export function handOff(key, item) {
@@ -168,7 +179,7 @@ export function openTerminal(address) {
 
 /** Sends a message as if typed in the chat (to the Orchestrator, unless it @s someone), and shows the chat. */
 export function sendFromChat(text) {
-  handOff(OUTGOING, { text });
+  handOff(OUTGOING, { text, early: !chatAlive() });
   showPage("chat");
 }
 

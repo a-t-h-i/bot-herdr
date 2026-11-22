@@ -16,7 +16,7 @@ import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
 import { Composer, outboxDir, liveAgents } from "./composer.js";
 import { isQuiet, quietStatus, findWait, clearWait } from "./live.js";
-import { FOCUS, OUTGOING, ANSWERS, QUESTIONS, OPEN_TASK, activePage, openTerminal, showPage, handedSince } from "./pages.js";
+import { FOCUS, OUTGOING, ANSWERS, QUESTIONS, OPEN_TASK, CHAT_ALIVE, CHAT_BEAT_MS, activePage, openTerminal, showPage, handedSince } from "./pages.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
@@ -70,6 +70,18 @@ const save = (key, value) => {
     // the feed still works for this session
   }
 };
+
+/**
+ * A handoff cursor saved by an earlier run, saved either way. The first run starts at the shared list's
+ * newest `at` (no history replayed), but before any item handed over while no Chat ran (`early`).
+ */
+export function handoffCursor(key, list) {
+  const value = /** @type {{ at?: number, items?: any[] } | null} */ (shared(list));
+  const early = (Array.isArray(value?.items) ? value.items : []).filter((i) => i?.early).map((i) => i.at - 1);
+  const at = load(key, null) ?? (early.length ? Math.min(...early) : value?.at ?? 0);
+  save(key, at);
+  return at;
+}
 
 /** The id of the newest entry, or null: the feed's cache changes with it. */
 /** A feed link: a task id opens that task on the Tasks page; any other link opens as before. */
@@ -203,8 +215,10 @@ export class Chat {
     this.feedCache = null; // the last items(space) built: reused while the feed and who runs where hold
     this.handle = cx.focus_handle(); // holds the keyboard while the composer is folded
     this.focusAt = shared(FOCUS) ?? 0;
-    this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
-    this.answerAt = /** @type {{ at?: number } | null} */ (shared(ANSWERS))?.at ?? 0; // the last answers another page's cards gave
+    // The last message and answers other pages handed over that went out: kept across starts, so what
+    // Threads handed over before this page first showed still goes; the first run starts from now.
+    this.outAt = handoffCursor("outAt", OUTGOING);
+    this.answerAt = handoffCursor("answerAt", ANSWERS);
     this.questionSig = null; // the question ids last shared with other pages' composers
     this.lastPage = null;
     this.reading = false;
@@ -239,6 +253,8 @@ export class Chat {
       }
     });
     // Hidden or not, what other pages hand over goes out on the poll (outAt and answerAt keep it to once).
+    setShared(CHAT_ALIVE, Date.now());
+    cx.timer.every(CHAT_BEAT_MS, () => setShared(CHAT_ALIVE, Date.now()));
     cx.timer.every(POLL_MS, (cx) => {
       this.drainHandoffs(cx);
       this.poll(cx);
@@ -664,11 +680,13 @@ export class Chat {
   drainHandoffs(cx) {
     for (const out of handedSince(OUTGOING, this.outAt)) {
       this.outAt = out.at;
+      save("outAt", out.at);
       if (out.content) this.composer.sendContent(out.content, out.files ?? [], cx, { steer: Boolean(out.steer), from: out.from ?? null });
       else this.composer.sendText(String(out.text ?? ""), cx);
     }
     for (const a of handedSince(ANSWERS, this.answerAt)) {
       this.answerAt = a.at;
+      save("answerAt", a.at);
       this.submit(a.q, a.answers, cx, { dismissed: Boolean(a.dismissed) });
     }
   }

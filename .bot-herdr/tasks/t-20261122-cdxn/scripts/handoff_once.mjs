@@ -1,6 +1,8 @@
 // purpose: proves a Threads send handed to the Chat goes out exactly once, from the poll timer
-//          alone (Chat page hidden) and when poll and render both drain, using the real
-//          pages.js handOff/handedSince and chat.js Chat.prototype.drainHandoffs.
+//          alone (Chat page hidden) and when poll and render both drain; that a Chat started
+//          after two Threads sends sends both once; and that a restart with a saved cursor
+//          resends nothing — using the real pages.js handOff/handedSince/chatAlive and chat.js
+//          handoffCursor and Chat.prototype.drainHandoffs.
 // usage: node .bot-herdr/tasks/t-20261122-cdxn/scripts/handoff_once.mjs <worktree>
 import { registerHooks } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
@@ -33,40 +35,76 @@ const stub = (host) => {
   return lines.join("\n");
 };
 
+// The Chat copy's localStorage: its handoff cursor survives a restart through it.
+const store = new Map();
+Object.defineProperty(globalThis, "localStorage", { value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) }, configurable: true });
+
 registerHooks({
   resolve: (spec, ctx, next) => (HOSTS.includes(spec) ? { url: `stub:${spec}`, shortCircuit: true } : next(spec, ctx)),
   load: (url, ctx, next) => (url.startsWith("stub:") ? { format: "module", source: stub(url.slice(5)), shortCircuit: true } : next(url, ctx)),
 });
 
 const pages = await import(pathToFileURL(join(mod, "pages.js")).href);
-const { Chat } = await import(pathToFileURL(join(mod, "chat.js")).href);
+const { Chat, handoffCursor } = await import(pathToFileURL(join(mod, "chat.js")).href);
 
 const sent = [];
-const chat = Object.assign(Object.create(Chat.prototype), {
-  outAt: 0,
-  answerAt: 0,
-  composer: { sendContent: (content, files, _cx, o) => sent.push({ text: content.text, files, ...o }), sendText: (t) => sent.push({ text: t }) },
-  submit: (q) => sent.push({ answer: q.id }),
-});
+const composer = { sendContent: (content, files, _cx, o) => sent.push({ text: content.text, files, ...o }), sendText: (t) => sent.push({ text: t }) };
+const submit = (q) => sent.push({ answer: q.id });
+/** A Chat as its init makes it: cursors from handoffCursor (saved by an earlier run, else seeded). */
+const startChat = () => Object.assign(Object.create(Chat.prototype), { outAt: handoffCursor("outAt", pages.OUTGOING), answerAt: handoffCursor("answerAt", pages.ANSWERS), composer, submit });
+const texts = () => sent.map((s) => s.text ?? s.answer);
 const cx = {};
 
-// Threads hands two messages over before the Chat's next poll (the Chat page is hidden).
+// 1. First ever run: what was handed over while a Chat ran before (not early) is not replayed.
+pages.handOff(pages.OUTGOING, { text: "old history", from: "threads" });
+assert.equal(pages.chatAlive(), false, "no Chat has said it runs");
+const first = startChat();
+first.drainHandoffs(cx);
+assert.deepEqual(texts(), [], "a fresh install does not replay history");
+
+// 2. Hidden Chat: two messages and an answer handed over before its next poll.
 pages.handOff(pages.OUTGOING, { text: "one @dev", content: { text: "one @dev", tokens: [] }, files: [{ name: "a.png", path: "/a.png" }], steer: true, from: "threads" });
 pages.handOff(pages.OUTGOING, { text: "two", content: { text: "two", tokens: [] }, files: [], steer: false, from: "threads" });
 pages.handOff(pages.ANSWERS, { q: { id: "q1" }, answers: [], dismissed: false });
-chat.drainHandoffs(cx); // the poll timer
-chat.drainHandoffs(cx); // the next poll
-assert.equal(chat.handedNew(), false, "render schedules nothing more once drained");
-chat.drainHandoffs(cx); // a render-scheduled drain after the poll took them
-assert.deepEqual(sent.map((s) => s.text ?? s.answer), ["one @dev", "two", "q1"], "each handed message and answer goes out once, in order");
+first.drainHandoffs(cx); // the poll timer
+first.drainHandoffs(cx); // the next poll
+assert.equal(first.handedNew(), false, "render schedules nothing more once drained");
+first.drainHandoffs(cx); // a render-scheduled drain after the poll took them
+assert.deepEqual(texts(), ["one @dev", "two", "q1"], "each handed message and answer goes out once, in order");
 assert.equal(sent[0].steer, true);
 assert.equal(sent[0].files[0].path, "/a.png");
 assert.equal(sent[0].from, "threads");
 
-// A Chat made later starts from the last `at`: nothing old goes out again.
-const later = Object.assign(Object.create(Chat.prototype), { outAt: globalThis.__shared.get(pages.OUTGOING).at, answerAt: globalThis.__shared.get(pages.ANSWERS).at, composer: chat.composer, submit: chat.submit });
-later.drainHandoffs(cx);
-assert.equal(sent.length, 3, "a reloaded Chat sends nothing twice");
+// 3. Restart with a saved cursor: nothing resent.
+startChat().drainHandoffs(cx);
+assert.equal(sent.length, 3, "a restarted Chat sends nothing twice");
+
+// 4. Chat not running (the app opened on Home): two Threads sends, then the Chat starts.
+pages.handOff(pages.OUTGOING, { text: "three", content: { text: "three", tokens: [] }, files: [], from: "threads", early: !pages.chatAlive() });
+pages.handOff(pages.OUTGOING, { text: "four", content: { text: "four", tokens: [] }, files: [], from: "threads", early: !pages.chatAlive() });
+const late = startChat();
+late.drainHandoffs(cx);
+late.drainHandoffs(cx);
+assert.deepEqual(texts().slice(3), ["three", "four"], "both sends made before the Chat started go out once");
+startChat().drainHandoffs(cx);
+assert.equal(sent.length, 5, "and a restart after that resends neither");
+
+// 5. Fresh install, Chat never opened: the early sends go out once, the history before them does not.
+store.clear();
+globalThis.__shared.clear();
+pages.handOff(pages.OUTGOING, { text: "history", from: "threads" });
+pages.handOff(pages.OUTGOING, { text: "five", from: "threads", early: true });
+pages.handOff(pages.OUTGOING, { text: "six", from: "threads", early: true });
+startChat().drainHandoffs(cx);
+assert.deepEqual(texts().slice(5), ["five", "six"], "a fresh install sends what Threads handed over before Chat first showed");
+startChat().drainHandoffs(cx);
+assert.equal(sent.length, 7, "once");
+
+// 6. Heartbeat: a fresh beat reads alive, a stale one does not.
+globalThis.__shared.set(pages.CHAT_ALIVE, Date.now());
+assert.equal(pages.chatAlive(), true);
+assert.equal(pages.chatAlive(Date.now() + 60000), false, "a Chat that stopped beating counts as not running");
+
 // The Chat's composer queues handed content behind a send in flight, then sends each once.
 const { Composer } = await import(pathToFileURL(join(mod, "composer.js")).href);
 const out = [];
@@ -79,4 +117,4 @@ box.flushOutbox(cx);
 box.flushOutbox(cx);
 box.flushOutbox(cx);
 assert.deepEqual(out, [["one", 1, true, "function"], ["two", 0, undefined, "undefined"]]);
-console.log("handoff_once: ok —", sent.length, "items, each once");
+console.log("handoff_once: ok —", sent.length, "items, each once (hidden, late start, restart, fresh install)");

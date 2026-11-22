@@ -23,7 +23,7 @@ import { markdownWithFoldedCode, machineLine, toggleMachine } from "./machinetex
 import { mentionTone } from "./indicators.js";
 import { bh, bhJson, projectDir } from "./bh.js";
 import { ago } from "./numbers.js";
-import { activeStage, showPage, openTerminal, viewShown, wakeGoal, handOff, handedSince, OUTGOING, ANSWERS, QUESTIONS, BOUNCED, OPEN_TASK, OPEN_THREAD } from "./pages.js";
+import { activeStage, showPage, openTerminal, viewShown, wakeGoal, chatAlive, handOff, handedSince, OUTGOING, ANSWERS, QUESTIONS, BOUNCED, OPEN_TASK, OPEN_THREAD } from "./pages.js";
 import { appKeyAction, isChord, keyName, nextPick, opensRow } from "./rowkeys.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { arrivedIds, newlyDone } from "./signals.js";
@@ -319,11 +319,13 @@ export class Threads {
   /** What the box would send, handed to the Chat to send (its mentions, attachments and steer kept). */
   handToChat(content, files, { fromInput = false, steer = false } = {}, cx) {
     const box = this.composer;
-    handOff(OUTGOING, { text: String(content?.text ?? ""), content, files: [...files], steer, from: "threads" });
+    const early = !chatAlive();
+    handOff(OUTGOING, { text: String(content?.text ?? ""), content, files: [...files], steer, from: "threads", early });
     if (fromInput) box.clearBox();
     box.sendFx = { n: box.sendFx.n, phase: "launch" };
     box.landSend(cx);
     if (fromInput) box.input.focus();
+    if (early) box.say("Sent when Chat opens", cx, "info", { label: "Open Chat", run: () => showPage("chat") });
     cx.notify();
   }
 
