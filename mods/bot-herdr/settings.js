@@ -753,7 +753,7 @@ export class Settings {
     const tabs = h_flex().flex_1().min_w(0).flex_wrap().items_center().gap(SPACE[3])
       .child(this.tabs(c, section))
       .child(div().flex_1())
-      .child(actionButton(c, "bh-settings-app", "Herdr settings", () => run("app.settings"), { tone: "quiet", tooltip: "herdr's own settings: look, machines, alerts, updates, privacy" }));
+      .child(actionButton(c, "bh-settings-app", "Herdr settings", () => run("app.settings"), { icon: "page-settings", lead: true, tone: "quiet", tooltip: "herdr's own settings: look, machines, alerts, updates, privacy" }));
     // Usage is the Metrics view: a page of its own under the tabs, not a card in the column.
     const body = section === "usage"
       ? v_flex().size_full().items_center()
