@@ -251,9 +251,9 @@ export function resumeState(saved, { harness, root }) {
 }
 
 /** The harness's question tool as a card, as bh ask makes it, with its mockups drawn now. */
-function askCard(e, { address, who, cwd, say }) {
+function askCard(e, { address, who, cwd, thread, say }) {
   try {
-    const q = Q.ask({ title: e.title ?? "Questions", questions: e.questions, from: address, fromName: who, cwd });
+    const q = Q.ask({ title: e.title ?? "Questions", questions: e.questions, from: address, fromName: who, cwd, thread });
     const { failed } = Q.drawMockups(q);
     say(`${DIM}  · Asked the user (${q.questions.length} question${q.questions.length === 1 ? "" : "s"}); the answers come as the next message.${OFF}`);
     for (const f of failed) say(`${DIM}  · ${stripUnsafeEscapes(`Couldn't draw question ${f.question}, option "${f.option}": ${f.error}`)}${OFF}`);
@@ -403,6 +403,12 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     if (effectiveRole !== "main") return "";
     const ready = readyShipItems(root);
     return ready.length ? `Ship queue: ${ready.length} ready: ${ready.map((x) => x.thread).join(", ")}` : "";
+  }
+
+  /** A first turn has no cursor to diff from, but Main still hears the ship queue. */
+  function firstUpdate() {
+    const ship = shipLine();
+    return ship ? `## Brief update\n\n${ship}` : "";
   }
 
   /** The file a finished task leaves for this lead's next turn: Main's per project, a thread lead's per thread. */
@@ -578,7 +584,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
         usage = { ...usage, ...rest };
       } else if (e.kind === "ask" && address) {
         // The harness's own question tool: the same card as bh ask; the answers come back as a message.
-        askCard(e, { address, who, cwd, say });
+        askCard(e, { address, who, cwd, thread: effectiveThread, say });
       } else if (e.kind === "text" && e.text.trim() && e.text !== shown) {
         shown = e.text;
         say(`\n${stripUnsafeEscapes(e.text.trim())}\n`);
@@ -606,7 +612,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     // The brief on disk is refreshed for every turn that starts a conversation, but the cursor the
     // updates are counted from only moves on a turn that ended well (below).
     if (!state.session && !acp.current) writeBrief();
-    const update = state.seen ? briefUpdate(state.seen) : "";
+    const update = state.seen ? briefUpdate(state.seen) : firstUpdate();
     let prompt = [carried, update, text].filter(Boolean).join("\n\n");
     const notes = [];
     const config = resilienceConfig();

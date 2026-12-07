@@ -185,6 +185,28 @@ test("with a remote, ship pushes main; a remote that moved ahead fails it before
   assert.equal(gitOut(dir, "rev-parse", "main"), r.head);
 });
 
+test("a failed push keeps the local merge, rollback ref and thread branch, stops the lead, and marks the entry failed", () => {
+  const remote = mkdtempSync(join(tmp, "remote-"));
+  git(remote, "init", "-q", "--bare", "-b", "main");
+  const dir = repo();
+  git(dir, "remote", "add", "origin", remote);
+  git(dir, "push", "-q", "origin", "main");
+  writeFileSync(join(remote, "hooks", "pre-receive"), "#!/bin/sh\necho refused >&2\nexit 1\n", { mode: 0o755 });
+  const t = resolvedThread(dir);
+  const { hc, calls } = fakeHc([{ address: "t-lead", name: "lead", state: "running", labels: { "bot-herdr.thread": t.id, "bot-herdr.role": "sub" } }]);
+  const r = SHIP.shipThread(dir, t.id, { hc, runCheck: green, push: true });
+  assert.equal(r.state, "failed");
+  assert.match(r.reason, /git push origin main failed/);
+  assert.equal(r.localMerged, true);
+  assert.equal(gitOut(dir, "rev-parse", "main"), r.head, "the merge is kept locally");
+  assert.equal(gitOut(dir, "rev-parse", r.rollback), r.head);
+  assert.ok(gitOut(dir, "branch", "--list", t.branch), "the thread branch stays for a retry");
+  assert.equal(existsSync(t.wt), true, "the thread worktree stays too");
+  assert.equal(existsSync(join(dir, ".bot-herdr", "worktrees", `ship-${t.id}`)), false, "the integration worktree goes");
+  assert.ok(calls.some((a) => a[0] === "kill" && a[1] === "t-lead"), "no lead is left behind");
+  assert.equal(queueOf(dir, t.id).state, "failed");
+});
+
 test("bh ship: refused for a lead or a worker, lists the queue, reopens with a reason, and fails cleanly without a resolution", () => {
   const dir = mkdtempSync(join(tmp, "cli-"));
   const task = JSON.parse(run(["task", "new", "Plain", "--no-git", "--json"], dir).out);

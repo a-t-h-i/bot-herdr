@@ -362,6 +362,21 @@ test("bh task resolve is refused for a child and from another thread; its own le
   assert.equal(run(["task", "resolve", task.id, "--comment", "c1"], dir, { BH_ROLE: "child" }).code, 1, "a missing comment still fails on its own");
 });
 
+test("a review or panel agent may not ship, commit or resolve, even on its own thread", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config();
+  const task = T.newTask(dir, { request: "Reviewer guard", steps: ["One"] });
+  for (const role of ["review", "panel"]) {
+    const env = { BH_ROLE: role, BH_THREAD: task.id };
+    for (const args of [["ship", task.id], ["task", "commit", task.id, "-m", "x"], ["task", "resolve", task.id], ["task", "resolve", task.id, "--all-comments"]]) {
+      const r = run(args, dir, env);
+      assert.equal(r.code, 1, `${role}: ${args.join(" ")}`);
+      assert.match(r.err, new RegExp(`not for a ${role} agent`), `${role}: ${args.join(" ")}`);
+    }
+  }
+});
+
 test("bh spawn --task and bh board post are refused from another thread; Main and the thread itself may", async () => {
   const T = await lib("lib/tasks.mjs");
   const dir = repo();

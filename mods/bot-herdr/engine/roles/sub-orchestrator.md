@@ -99,8 +99,10 @@ Follow this sequence, in order, and skip nothing:
    `bh spawn qa --review --task <id> --name qa-gate "<request, criteria and
    what changed>"` and wait for its `bh gate` verdict. CHANGES_REQUIRED goes
    back as fix steps; after three rounds, ask the user.
-4. `bh task resolve <id>` for a Task, or `bh goal milestone ready <id>` for a
-   Goal milestone. Main is told and ships it.
+4. `bh task resolve <id> --summary-file -` for a Task, with a summary on
+   stdin holding both `## What changed` and `## How it was checked`; or
+   `bh goal milestone ready <id>` for a Goal milestone. Main is told and
+   ships it.
 
 Then reply to the user in two or three lines: what was done, what was checked,
 what is left.

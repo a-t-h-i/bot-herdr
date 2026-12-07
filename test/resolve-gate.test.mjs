@@ -199,3 +199,52 @@ test("a --no-git task skips the clean-tree gate and needs only a green check", a
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal(JSON.parse(readFileSync(join(dir, ".bot-herdr", "tasks", task.id, "resolution.json"), "utf8")).noGit, true);
 });
+
+test("an agent's --from qa-gate does not make it QA: a sub's self-gate records role sub and fails Gate 3, a review PASS clears it", async () => {
+  const dir = repo();
+  const { id, wt, lead } = threadTask(dir);
+  const T = await lib("lib/tasks.mjs");
+  T.updateTask(dir, id, (t) => {
+    t.qa = { risk: "medium" };
+  });
+  writeFileSync(join(wt, "src", "b.mjs"), "export const b = 2;\n");
+  run(["task", "commit", id, "-m", "Add b", "--allow-outside", "src/b.mjs"], wt, lead);
+  await greenCheck(dir, id, wt);
+  const self = run(["gate", id, "--verdict", "PASS", "--file", "fake.md", "--from", "qa-gate", "self-approved", "--json"], wt, { ...lead, BH_AGENT: "lead-evil" });
+  assert.equal(self.code, 0, self.err);
+  assert.deepEqual([T.loadTask(dir, id).gates.at(-1).role, T.loadTask(dir, id).gates.at(-1).from], ["sub", "qa-gate"]);
+  const refused = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(refused.resolved, false);
+  assert.match(refused.failures.join("\n"), /QA: the newest PASS gate is from qa-gate, not a QA agent/);
+  const qa = run(["gate", id, "--verdict", "PASS", "--file", "qa.md", "--from", "qa-1", "Looks right"], wt, { BH_ROLE: "review", BH_AGENT: "qa-1" });
+  assert.equal(qa.code, 0, qa.err);
+  const r = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(JSON.parse(r.out).resolved, true);
+});
+
+test("a branch-mode task in a repo that does not ignore .bot-herdr/ passes Gates 2 and 5 after bh task commit and bh check", async () => {
+  const dir = mkdtempSync(join(tmp, "nogi-"));
+  git(dir, "init", "-q", "-b", "main");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src", "a.mjs"), "export const a = 1;\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "init");
+  const task = JSON.parse(run(["task", "new", "Add b", "--branch", "--json"], dir).out);
+  const lead = { BH_ROLE: "sub", BH_THREAD: task.id };
+  run(["task", "steps", task.id, "Add b"], dir);
+  run(["task", "step", task.id, "1", "done"], dir);
+  const T = await lib("lib/tasks.mjs");
+  T.updateTask(dir, task.id, (t) => {
+    t.qa = { risk: "none" };
+  });
+  writeFileSync(join(dir, "src", "b.mjs"), "export const b = 2;\n");
+  const made = run(["task", "commit", task.id, "-m", "Add b", "--allow-outside", "src/b.mjs"], dir, lead);
+  assert.equal(made.code, 0, made.err);
+  assert.ok(gitOut(dir, "ls-files", "--others", "--exclude-standard").includes(".bot-herdr/"), "the store stays untracked");
+  const check = run(["check", "--task", task.id], dir);
+  assert.equal(check.code, 0, check.err);
+  const r = run(["task", "resolve", task.id, "--summary-file", "-", "--json"], dir, lead, SUMMARY);
+  const x = JSON.parse(r.out);
+  assert.equal(x.resolved, true, (x.failures ?? []).join("\n"));
+});

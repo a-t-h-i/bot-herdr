@@ -437,7 +437,9 @@ function runSuite(cwd, command) {
 /** The tree a check saw: HEAD's sha, its diff from HEAD, and every untracked file's path and content. */
 function changeHash(cwd) {
   const parts = [git(cwd, ["rev-parse", "HEAD"]).out.trim(), git(cwd, ["diff", "HEAD", "--binary"]).out];
-  for (const file of git(cwd, ["ls-files", "--others", "--exclude-standard"]).out.split("\n").filter(Boolean)) parts.push(file, readText(join(cwd, file)));
+  const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard"]).out.split("\n").filter(Boolean);
+  // bot-herdr's own store is not the project's change (bh task commit and the ship queue skip it too).
+  for (const file of untracked.filter((f) => f !== ".bot-herdr" && !f.startsWith(".bot-herdr/"))) parts.push(file, readText(join(cwd, file)));
   return createHash("sha1").update(parts.join("\n")).digest("hex");
 }
 
@@ -749,7 +751,8 @@ function qaGate(level, head, gate) {
   if (level === "none" || level === "low") return "";
   if (!gate) return `QA: qa-risk is ${level}, so a QA agent's PASS gate on HEAD is needed (bh gate).`;
   if (gate.verdict !== "PASS") return `QA: the newest gate is ${gate.verdict}, not PASS.`;
-  if (gate.role !== "qa" && !G.isIndependentQaName(gate.from)) return `QA: the newest PASS gate is from ${gate.from ?? "someone"}, not a QA agent.`;
+  const byQa = gate.role != null ? gate.role === "qa" : G.isIndependentQaName(gate.from); // a legacy gate has no role
+  if (!byQa) return `QA: the newest PASS gate is from ${gate.from ?? "someone"}, not a QA agent.`;
   return !head || gate.head === head ? "" : `QA: the PASS gate is on ${short(gate.head)}, not HEAD ${short(head)}; QA reviews HEAD again.`;
 }
 
@@ -918,7 +921,7 @@ async function main(argv) {
         return out(flags, x, () => `Comment ${x.id} resolved.`);
       }
       if (sub === "resolve" && flags["all-comments"]) {
-        refuseFor(["child"], "bh task resolve");
+        refuseFor(["child", "panel", "review"], "bh task resolve");
         refuseWrongThread(id, "bh task resolve");
         const task = T.updateTask(root, id, (t) => {
           t.comments = (t.comments ?? []).map((x) => ({ ...x, open: false }));
@@ -927,7 +930,7 @@ async function main(argv) {
         return out(flags, task, () => "Comments marked addressed.");
       }
       if (sub === "resolve") {
-        refuseFor(["child"], "bh task resolve");
+        refuseFor(["child", "panel", "review"], "bh task resolve");
         refuseWrongThread(id, "bh task resolve");
         const task = T.loadTask(root, id);
         const gates = await resolveGates(root, task, flags);
@@ -938,7 +941,7 @@ async function main(argv) {
         return out(flags, recordResolution(root, task, gates), resolvedText);
       }
       if (sub === "commit") {
-        refuseFor(["child"], "bh task commit");
+        refuseFor(["child", "panel", "review"], "bh task commit");
         refuseWrongThread(id, "bh task commit");
         return out(flags, commitThread(root, id, flags), (x) => `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`);
       }
@@ -1002,7 +1005,10 @@ async function main(argv) {
       const tree = task.mode === "goal" ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
       // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
       const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
-      const gateRole = named ?? (process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) || G.isIndependentQaName(from) ? "qa" : process.env.BH_ROLE || null);
+      // An agent's role comes from its environment only: its --from is self-declared.
+      const agentRun = Boolean(process.env.BH_AGENT || process.env.BH_ROLE);
+      const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
+      const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
       const gate = T.recordGate(root, id, { verdict, round: flags.round ? Number(flags.round) : null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
@@ -1949,7 +1955,7 @@ async function main(argv) {
 
     case "ship": {
       if (sub === "list") return out(flags, SHIP.readShipQueue(root), (l) => l.map(shipLine).join("\n") || "The ship queue is empty.");
-      refuseFor(["sub", "child"], "bh ship");
+      refuseFor(["sub", "child", "panel", "review"], "bh ship");
       if (sub === "reopen") {
         const usage = 'bh ship reopen <thread> --reason "<why>"';
         const id = T.loadTask(root, need(args[0], usage)).id;

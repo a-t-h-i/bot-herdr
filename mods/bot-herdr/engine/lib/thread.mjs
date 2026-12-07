@@ -631,6 +631,7 @@ export const leadName = (id) => `lead-${String(id).split("-").pop()}`;
 export function startLead(root, task, prompt, { hc = team.hc } = {}) {
   const name = leadName(task.id);
   const argv = team.agentArgv(team.findMember("sub-orchestrator"), { mode: "sub", task: task.id, thread: task.id });
+  dropFinished(name, hc);
   const r = hc(["run", "--bg", "--name", name, "--cwd", taskCwd(task, root), "--", ...argv, "--", prompt]);
   if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
   const address = String(r.out ?? "").trim().split("\n").pop().trim() || null;
@@ -640,6 +641,16 @@ export function startLead(root, task, prompt, { hc = team.hc } = {}) {
     t.lead = lead;
   });
   return lead;
+}
+
+/** Removes a finished or exited terminal named `name`, so a new lead can take the name (best effort). */
+function dropFinished(name, hc) {
+  const done = liveTerminals(hc).filter((t) => t.name === name && (t.state === "finished" || t.state === "exited"));
+  for (const t of done) {
+    try {
+      hc(["rm", t.address]);
+    } catch {}
+  }
 }
 
 /** The thread's live lead terminal: labelled with the thread and role `sub`, or the one the task recorded. */

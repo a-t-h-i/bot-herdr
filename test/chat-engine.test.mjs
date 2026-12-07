@@ -131,6 +131,30 @@ out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1
   assert.equal(readFileSync(join(DATA, "replies", "q1.md"), "utf8"), shown); // no turn's words to show
 });
 
+test("a harness's own question tool records the agent's thread on the question", () => {
+  const fake = join(tmp, "native-ask-claude.mjs");
+  writeFileSync(fake, `import { readFileSync } from "node:fs";
+readFileSync(0, "utf8");
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "AskUserQuestion", input: { questions: [{ question: "Which way?", header: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }] } });
+`);
+  mkdirSync(DATA, { recursive: true });
+  writeFileSync(join(DATA, "agents.json"), JSON.stringify({
+    agents: [{ role: "dev", harness: "claude", model: "", effort: "" }],
+    known: [{ key: "claude", name: "claude", run: [process.execPath, fake], installed: true }],
+  }));
+  const thread = "t-20261207-thrd";
+  const r = spawnSync(process.execPath, [BH, "agent", "dev", "--thread", thread, "--", "please ask"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 20000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "q2", BH_THREAD: "", BH_ROLE: "", BH_TASK: "", BH_AGENT: "", PATH: "" },
+  });
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+  const qdir = join(DATA, "questions");
+  const asked = readdirSync(qdir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(qdir, f), "utf8"))).filter((q) => q.from === "q2");
+  assert.equal(asked.length, 1, r.stdout);
+  assert.equal(asked[0].thread, thread);
+});
+
 test("a throwing turn listener neither ends the turn nor drops its reply", async () => {
   const { turn } = await lib("lib/runner.mjs");
   const fake = join(tmp, "boom-claude.mjs");

@@ -206,9 +206,14 @@ function shipGit(root, task, resolution, { hc, runCheck, push }) {
     dropWorktree(root, merged.path);
     return failed(root, id, refused);
   }
-  cleanup(root, task, merged.path);
+  dropWorktree(root, merged.path);
   const pushError = remote ? pushMain(root, remote, main) : "";
-  if (pushError) return failed(root, id, pushError, { localMerged: true, head: merged.head, rollback: rollbackRef(id) });
+  if (pushError) {
+    // The local merge, rollback ref and thread branch stay for a retry; no lead is left behind.
+    stopLead(task, hc);
+    return failed(root, id, pushError, { localMerged: true, head: merged.head, rollback: rollbackRef(id) });
+  }
+  dropThread(root, task);
   return shipped(root, task, main, merged, hc);
 }
 
@@ -296,9 +301,8 @@ function dropWorktree(root, path) {
   if (exists(path)) rmSync(path, { recursive: true, force: true });
 }
 
-/** The integration and thread worktrees go, and the thread branch (the rollback ref keeps its work). */
-function cleanup(root, task, path) {
-  dropWorktree(root, path);
+/** The thread worktree goes, and the thread branch (the rollback ref keeps its work). */
+function dropThread(root, task) {
   if (task.git.mode === "worktree" && task.git.path) dropWorktree(root, task.git.path);
   git(root, ["branch", "-D", task.git.branch]);
 }
