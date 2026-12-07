@@ -18,3 +18,13 @@ You implement an approved task inside the domain you own.
 - Push back instead of implementing something wrong: `**Request:**`, `**Reason:**` with evidence, `**Alternative:**`; keep working on the rest meanwhile.
 - Run the shared scripts (`bh scripts`, `bh scripts pick "<step>"`, `bh scripts run <name>`) rather than doing their work by hand: your brief suggests the ones that fit, and they work the same on Windows and Unix. Never edit the library or a Goal's frozen verification scripts; draft any repeating procedure under `.bot-herdr/tasks/<task>/scripts/` (snake_case, `purpose:` and `usage:` lines) to propose under `## Script Proposals`.
 - Do not write knowledge: list each fact worth keeping under `## Knowledge Proposals`.
+
+## Your Work Order
+
+Your first message carries a `## Work Order`: it is your brief's authority.
+
+- Do its `steps` in order, exactly as written; change only files its `write_scope` names. `bh merge` refuses any other file.
+- Never touch a `do_not_touch` path, and never take a shortcut `wrong_looks_like` lists.
+- Check every `done_when` line, running each command it names, and report each one met or not under `## Brief Check`.
+- On any `stop_if` trigger, or a file outside your scope you cannot do without, post a `blocker` to your lead and stop that part: never widen the scope yourself.
+- Use the `context_refs` first; search only for what they do not answer.

@@ -279,3 +279,27 @@ test("bh thread list --json and bh thread summary answer through the command lin
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, new RegExp(`◆ needsYou.*Thread model`));
 });
+
+test("two parallel tasks that both run a dev never see each other's replies", () => {
+  const a = T.newTask(PROJECT, { request: "Task A", title: "Task A", steps: ["One"] });
+  const b = T.newTask(PROJECT, { request: "Task B", title: "Task B", steps: ["One"] });
+  writeFileSync(join(APP, "data", "bot-herdr", "replies", "t21.jsonl"), [
+    JSON.stringify({ id: "a1", at: later(7), kind: "reply", name: "dev", text: "Reply on A", thread: a.id }),
+    JSON.stringify({ id: "b1", at: later(7), kind: "reply", name: "dev", text: "Reply on B", thread: b.id }),
+  ].join("\n"));
+  const textsOf = (task) => Th.conversation(PROJECT, task, ["dev"]).entries.map((e) => e.text);
+  assert.ok(textsOf(a).includes("Reply on A"));
+  assert.ok(!textsOf(a).includes("Reply on B"), "B's reply never leaks into A");
+  assert.ok(textsOf(b).includes("Reply on B"));
+  assert.ok(!textsOf(b).includes("Reply on A"), "A's reply never leaks into B");
+});
+
+test("a thread with a conversation log reads its turns, not the agents' replies", async () => {
+  const convo = await lib("lib/convo.mjs");
+  const task = T.newTask(PROJECT, { request: "Logged", title: "Logged", steps: ["One"] });
+  convo.appendTurn(PROJECT, task.id, { role: "user", from: "You", text: "Make it work" });
+  convo.appendTurn(PROJECT, task.id, { role: "lead", from: "sub-orchestrator", text: "Planned two steps", tools: ["Read a.mjs"] });
+  const entries = Th.conversation(PROJECT, task, ["dev-old"]).entries;
+  assert.deepEqual(entries.filter((e) => e.n).map((e) => [e.kind, e.role, e.text]), [["user", "user", "Make it work"], ["reply", "lead", "Planned two steps"]]);
+  assert.ok(!entries.some((e) => e.text === "Step one is done"), "the legacy name match is a fallback only");
+});

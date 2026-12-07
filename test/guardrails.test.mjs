@@ -25,6 +25,9 @@ const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.
 const LOG = join(tmp, "hc.jsonl");
 const STAND = join(tmp, "fake-hc.mjs");
 writeFileSync(STAND, "import { appendFileSync } from \"node:fs\";\nappendFileSync(process.env.BH_HC_LOG, JSON.stringify({ argv: process.argv.slice(2), depth: process.env.BH_SPAWN_DEPTH ?? null }) + \"\\n\");\n");
+// A valid Work Order: every editing spawn needs one (bh spawn --order).
+const ORDER = join(tmp, "order.json");
+writeFileSync(ORDER, JSON.stringify({ objective: "Change src.", context_refs: ["src/a.mjs"], write_scope: ["src/**"], do_not_touch: ["package.json"], steps: ["Edit src/a.mjs."], done_when: ["`node --test` passes"], wrong_looks_like: ["Editing outside src/"], stop_if: ["src/a.mjs is missing"] }));
 const hcCalls = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 const ENV = (extra = {}) => ({ ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_HC: STAND, BH_HC_LOG: LOG, ...extra });
@@ -110,7 +113,7 @@ test("a task over its spend ceiling is paused and refuses to spawn", async () =>
   const task = T.newTask(dir, { request: "Spend ceiling", steps: ["One"] });
   T.recordUsage(dir, task.id, { at: at(), agent: "Dev", costUsd: 6 });
   const before = hcCalls().length;
-  const r = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir);
+  const r = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
   assert.equal(r.code, 1);
   assert.match(r.err, /over its \$5 ceiling/);
   assert.equal(T.loadTask(dir, task.id).status, "paused");
@@ -134,7 +137,7 @@ test("the thrash breaker catches identical failed checks and a pass clears it", 
   assert.equal(tripped.tripped, "thrash");
   assert.match(tripped.reason, /thrashing/);
   // the spawn that would re-run the same failing work is refused
-  const r = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir);
+  const r = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
   assert.equal(r.code, 1);
   assert.match(r.err, /thrashing/);
   // a green check ends the run: it was not thrashing any more
@@ -157,7 +160,7 @@ test("the spawn concurrency limit refuses one child too many", async () => {
     return t;
   });
   const before = hcCalls().length;
-  const r = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir);
+  const r = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
   assert.equal(r.code, 1);
   assert.match(r.err, /2 child agents are already working \(the limit is 2\)/);
   assert.equal(hcCalls().length, before);
@@ -166,7 +169,7 @@ test("the spawn concurrency limit refuses one child too many", async () => {
     t.children[0].state = "merged";
     return t;
   });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir).code, 0);
 });
 
 test("spawn depth is capped and carried into the child as BH_SPAWN_DEPTH and --depth", async () => {
@@ -176,11 +179,11 @@ test("spawn depth is capped and carried into the child as BH_SPAWN_DEPTH and --d
   config({ guardrails: { maxSpawnDepth: 2 } });
   const task = T.newTask(dir, { request: "Depth", steps: ["One"] });
   const before = hcCalls().length;
-  const tooDeep = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir, { BH_SPAWN_DEPTH: "2" });
+  const tooDeep = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir, { BH_SPAWN_DEPTH: "2" });
   assert.equal(tooDeep.code, 1);
   assert.match(tooDeep.err, /past the limit of 2/);
   assert.equal(hcCalls().length, before, "a refused spawn starts nothing");
-  const ok = run(["spawn", "dev", "--task", task.id, "--name", "dev-2", "go"], dir, { BH_SPAWN_DEPTH: "1" });
+  const ok = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-2", "go"], dir, { BH_SPAWN_DEPTH: "1" });
   assert.equal(ok.code, 0, ok.err);
   assert.equal(hcCalls().at(-1).depth, "2"); // the child's own spawns are one level deeper
   const argv = hcCalls().at(-1).argv;
@@ -195,7 +198,7 @@ test("a non-numeric or negative BH_SPAWN_DEPTH is no depth, not NaN past the lim
   const dir = repo();
   config({ guardrails: { maxSpawnDepth: 1 } });
   const task = T.newTask(dir, { request: "Depth hygiene", steps: ["One"] });
-  const spawned = (name, depth) => run(["spawn", "dev", "--task", task.id, "--shared", "--name", name, "go"], dir, { BH_SPAWN_DEPTH: depth });
+  const spawned = (name, depth) => run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--shared", "--name", name, "go"], dir, { BH_SPAWN_DEPTH: depth });
   for (const junk of ["abc", "-4", ""]) {
     const r = spawned("dev-junk", junk);
     assert.equal(r.code, 0, `${JSON.stringify(junk)}: ${r.err}`);
@@ -236,12 +239,12 @@ test("a paused task refuses spawns until it is resumed", async () => {
   assert.equal(paused.code, 0, paused.err);
   assert.equal(T.loadTask(dir, task.id).status, "paused");
   const before = hcCalls().length;
-  const refused = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir);
+  const refused = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
   assert.equal(refused.code, 1);
   assert.match(refused.err, /is paused: resume it with bh task status/);
   assert.equal(hcCalls().length, before, "a paused task starts nothing");
   assert.equal(run(["task", "status", task.id, "active"], dir).code, 0);
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-2", "go"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-2", "go"], dir).code, 0);
 });
 
 test("autonomous mode without git isolation refuses to spawn", async () => {
@@ -250,7 +253,7 @@ test("autonomous mode without git isolation refuses to spawn", async () => {
   config({ autonomy: "autonomous", guardrails: { requireGitIsolationInAutonomous: true } });
   const task = T.newTask(dir, { request: "Autonomy", steps: ["One"] });
   const before = hcCalls().length;
-  const r = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir);
+  const r = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
   assert.equal(r.code, 1);
   assert.match(r.err, /autonomous mode needs git isolation/);
   assert.equal(hcCalls().length, before, "a refused spawn starts nothing");
@@ -259,11 +262,11 @@ test("autonomous mode without git isolation refuses to spawn", async () => {
     t.git = { mode: "branch", branch: "bh/autonomous" };
     return t;
   });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "go"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir).code, 0);
   // guarded mode needs no isolation
   config({ autonomy: "guarded" });
   const plain = T.newTask(dir, { request: "Guarded", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", plain.id, "--name", "dev-2", "go"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", plain.id, "--name", "dev-2", "go"], dir).code, 0);
 });
 
 test("a step is not done while the latest check failed", async () => {
@@ -316,7 +319,7 @@ test("bh merge keeps the child's tip as a rollback ref before removing its branc
   const dir = repo();
   config();
   const task = T.newTask(dir, { request: "Rollback", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--step", "1", "--name", "dev-1", "build"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--step", "1", "--name", "dev-1", "build"], dir).code, 0);
   const child = T.loadTask(dir, task.id).children[0];
   writeFileSync(join(child.path, "src", "a.mjs"), "export const a = 2;\n");
   const m = run(["merge", "dev-1", "--task", task.id], dir);
@@ -327,9 +330,102 @@ test("bh merge keeps the child's tip as a rollback ref before removing its branc
   assert.equal(gitOut(dir, "branch", "--list", child.branch), "", "the branch is gone");
   assert.equal(T.loadTask(dir, task.id).children[0].rollback, ref);
   // dropping work keeps the same safety net
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-2", "more"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-2", "more"], dir).code, 0);
   writeFileSync(join(dir, ".bot-herdr", "keep"), "");
   const dropped = run(["merge", "dev-2", "--task", task.id, "--drop"], dir);
   assert.equal(dropped.code, 0, dropped.err);
   assert.match(gitOut(dir, "rev-parse", `refs/bot-herdr/rollback/${task.id}-dev-2`), /^[0-9a-f]{40}$/);
+});
+
+// ── Role guards: a thread's agents stay in their thread ─────────────────────────────────
+
+test("bh ship is refused for a thread lead and a child", () => {
+  const dir = repo();
+  for (const role of ["sub", "child"]) {
+    const r = run(["ship"], dir, { BH_ROLE: role });
+    assert.equal(r.code, 1);
+    assert.match(r.err, new RegExp(`not for a ${role} agent`));
+  }
+});
+
+test("bh task resolve is refused for a child and from another thread; its own lead may", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config();
+  const task = T.newTask(dir, { request: "Resolve guard", steps: ["One"] });
+  assert.match(run(["task", "resolve", task.id], dir, { BH_ROLE: "child", BH_THREAD: task.id }).err, /not for a child agent/);
+  const wrong = run(["task", "resolve", task.id], dir, { BH_ROLE: "sub", BH_THREAD: "t-20260101-else" });
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.err, /you work on thread t-20260101-else/);
+  assert.equal(run(["task", "resolve", task.id], dir, { BH_ROLE: "sub", BH_THREAD: task.id }).code, 0);
+  assert.equal(run(["task", "resolve", task.id, "--comment", "c1"], dir, { BH_ROLE: "child" }).code, 1, "a missing comment still fails on its own");
+});
+
+test("bh spawn --task and bh board post are refused from another thread; Main and the thread itself may", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config();
+  const task = T.newTask(dir, { request: "Thread guard", steps: ["One"] });
+  const spawned = run(["spawn", "scout", "--task", task.id, "--name", "scout-x", "read"], dir, { BH_THREAD: "t-20260101-else" });
+  assert.equal(spawned.code, 1);
+  assert.match(spawned.err, /bh spawn --task .* is refused/);
+  const posted = run(["board", "post", task.id, "note", "hello"], dir, { BH_THREAD: "t-20260101-else" });
+  assert.equal(posted.code, 1);
+  assert.equal(run(["board", "post", task.id, "note", "from main"], dir, { BH_THREAD: "main" }).code, 0);
+  assert.equal(run(["board", "post", task.id, "rejected", "tried X"], dir, { BH_THREAD: task.id }).code, 0);
+  assert.deepEqual(T.board(dir, task.id).map((e) => e.kind), ["note", "rejected"]);
+});
+
+// ── Thread leads ────────────────────────────────────────────────────────────────────────
+
+test("bh task new under Main starts the task's lead from a kickoff handover; --no-lead does not", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const convo = await lib("lib/convo.mjs");
+  const dir = repo();
+  config();
+  rmSync(LOG, { force: true });
+  const r = run(["task", "new", "Make the export work on Safari", "--json"], dir, { BH_ROLE: "main", BH_THREAD: "main" });
+  assert.equal(r.code, 0, r.err);
+  const id = JSON.parse(r.out).id;
+  const kickoff = readFileSync(join(dir, ".bot-herdr", "threads", id, "kickoff.md"), "utf8");
+  assert.match(kickoff, new RegExp(`^## Handover: .* \\(${id}, kickoff\\)\nMake the export work on Safari`));
+  const calls = hcCalls().map((c) => c.argv);
+  const started = calls.find((a) => a[0] === "run");
+  assert.deepEqual(started.slice(0, 4), ["run", "--bg", "--name", `lead-${id.split("-").pop()}`]);
+  const tail = started.slice(started.indexOf("agent"));
+  assert.deepEqual(tail.slice(0, 8), ["agent", "sub-orchestrator", "--mode", "sub", "--task", id, "--thread", id]);
+  assert.equal(started.at(-1), kickoff, "the kickoff is the boot prompt");
+  assert.ok(calls.some((a) => a[0] === "label" && a.includes(`bot-herdr.thread=${id}`) && a.includes("bot-herdr.role=sub")));
+  assert.equal(T.loadTask(dir, id).lead.name, `lead-${id.split("-").pop()}`);
+  assert.ok(convo.readTurns(dir, "main").some((t) => t.role === "system" && t.ref === id));
+  rmSync(LOG, { force: true });
+  assert.equal(run(["task", "new", "Another one", "--no-lead"], dir, { BH_ROLE: "main" }).code, 0);
+  assert.equal(hcCalls().length, 0, "--no-lead starts nothing");
+});
+
+test("bh thread wake sends to a live lead, and restarts a gone one from a handover in one boot", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config();
+  const task = T.newTask(dir, { request: "Wake me", title: "Wake", steps: ["One"] });
+  T.updateTask(dir, task.id, (t) => {
+    t.lead = { name: "lead-x", address: "t42", startedAt: at() };
+  });
+  const stand = join(tmp, "wake-hc.mjs");
+  writeFileSync(stand, "import { appendFileSync } from \"node:fs\";\nappendFileSync(process.env.BH_HC_LOG, JSON.stringify({ argv: process.argv.slice(2) }) + \"\\n\");\nif (process.argv[2] === \"ls\") console.log(process.env.WAKE_LS);\n");
+  const ls = (terminals) => JSON.stringify({ terminals });
+  rmSync(LOG, { force: true });
+  const live = run(["thread", "wake", task.id, "--message", "Use the polyfill", "--json"], dir, { BH_HC: stand, WAKE_LS: ls([{ address: "t42", name: "lead-x", state: "live" }]) });
+  assert.equal(live.code, 0, live.err);
+  assert.equal(JSON.parse(live.out).woke, false);
+  assert.deepEqual(hcCalls().map((c) => c.argv).find((a) => a[0] === "send"), ["send", "t42", "Use the polyfill"]);
+  rmSync(LOG, { force: true });
+  const gone = run(["task", "wake", task.id, "--message", "Use the polyfill", "--json"], dir, { BH_HC: stand, WAKE_LS: ls([{ address: "t42", name: "lead-x", state: "finished" }]) });
+  assert.equal(gone.code, 0, gone.err);
+  assert.equal(JSON.parse(gone.out).woke, true);
+  const calls = hcCalls().map((c) => c.argv);
+  assert.equal(calls.filter((a) => a[0] === "send").length, 0, "no boot-time send");
+  const boot = calls.find((a) => a[0] === "run").at(-1);
+  assert.match(boot, new RegExp(`^## Handover: Wake \\(${task.id}, rotation\\)`));
+  assert.ok(boot.endsWith("## Message\nUse the polyfill"));
 });

@@ -237,3 +237,53 @@ test("nothing in the repository mentions the old name", () => {
 });
 
 writeFileSync(join(tmp, ".done"), "");
+
+test("briefs: a thread lead gets its own role, the team without leads, and finishes its thread", async () => {
+  const team = await lib("lib/team.mjs");
+  const sub = team.brief({ id: "sub-orchestrator", role: "sub-orchestrator", name: "Sub-Orchestrator", harness: "claude" }, { mode: "sub", root: PROJECT, task: "t-20261207-abcd", headless: true });
+  assert.match(sub, /# Sub-Orchestrator/);
+  assert.doesNotMatch(sub, /# Worker Role/);
+  assert.match(sub, /## Child agents/);
+  assert.doesNotMatch(sub, /bh spawn (orchestrator|sub-orchestrator)\b/);
+  assert.match(sub, /bh ask --thread t-20261207-abcd/);
+  assert.match(sub, /bh task resolve t-20261207-abcd/);
+  assert.match(sub, /bh goal milestone ready t-20261207-abcd/);
+  assert.doesNotMatch(sub, /## Reporting/);
+  const lead = team.brief({ id: "orchestrator", role: "orchestrator", name: "Orchestrator", harness: "claude", lead: true }, { mode: "lead", root: PROJECT });
+  assert.doesNotMatch(lead, /bh spawn sub-orchestrator/, "Main starts leads with bh task new, never bh spawn");
+});
+
+test("briefs: a worker's stop_if triggers are mirrored into its Reporting section", async () => {
+  const team = await lib("lib/team.mjs");
+  const text = team.brief({ id: "dev", role: "dev", name: "Dev", harness: "claude" }, { mode: "child", root: PROJECT, parent: "t9", task: "t-20261207-abcd", stopIf: ["The API is missing"] });
+  assert.match(text, /## Reporting[\s\S]*- The API is missing\nOn any stop_if trigger, post a blocker on bh board with --to t9 and stop immediately\./);
+  assert.doesNotMatch(team.brief({ id: "dev", role: "dev", name: "Dev", harness: "claude" }, { mode: "child", root: PROJECT }), /On any stop_if trigger/);
+});
+
+test("team: the Sub-Orchestrator inherits the Orchestrator's harness, model, effort and args unless set apart", async () => {
+  const team = await lib("lib/team.mjs");
+  const file = join(APP, "data", "bot-herdr", "agents.json");
+  const before = existsSync(file) ? readFileSync(file, "utf8") : null;
+  const save = (sub) => writeFileSync(file, JSON.stringify({ agents: [{ role: "orchestrator", harness: "codex", model: "big", effort: "high", args: "--x" }, { role: "sub-orchestrator", harness: "claude", model: "", effort: "", args: "", ...sub }], known: [] }));
+  try {
+    mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+    save({});
+    const inherited = team.findMember("sub");
+    assert.deepEqual([inherited.harness, inherited.model, inherited.effort, inherited.args], ["codex", "big", "high", "--x"]);
+    save({ inherit: false, harness: "claude", model: "small" });
+    const apart = team.findMember("thread-lead");
+    assert.deepEqual([apart.harness, apart.model, apart.effort], ["claude", "small", ""], "another harness keeps its own empty fields");
+    save({ inherit: false, harness: "", model: "own" });
+    const filled = team.findMember("sub-orchestrator");
+    assert.deepEqual([filled.harness, filled.model, filled.effort, filled.args], ["codex", "own", "high", "--x"], "only empty fields are filled");
+  } finally {
+    if (before === null) writeFileSync(file, JSON.stringify({ agents: [], known: [] }));
+    else writeFileSync(file, before);
+  }
+});
+
+test("bh spawn: an editing child without a Work Order exits 2 before anything starts", () => {
+  const r = run(["spawn", "dev", "--name", "dev-x", "do it"], { BH_HC: join(tmp, "no-such-hc.mjs") });
+  assert.equal(r.code, 2);
+  assert.match(r.err, /Work Order refused[\s\S]*order: missing/);
+});

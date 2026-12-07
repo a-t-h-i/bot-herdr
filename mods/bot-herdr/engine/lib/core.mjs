@@ -5,7 +5,7 @@
 // belongs to a project (tasks, plans, knowledge, scripts) is kept in the project, in .bot-herdr/.
 
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -46,6 +46,17 @@ export function accessOf() {
     // Settings → Repo history: .bot-herdr/ committed and pushed with the project, unless turned off.
     repoHistory: saved.repoHistory !== false,
   };
+}
+
+/**
+ * The compaction marker one lead consumes: a task or goal thread's own, or a project's Main
+ * (`main-<12 hex of the project folder>`), so concurrent leads never overwrite each other's.
+ */
+export function compactMarkerPath(root, thread = null) {
+  const key = thread && thread !== "main"
+    ? String(thread).replace(/[\\/]/g, "_")
+    : `main-${createHash("sha1").update(String(root).replace(/\\/g, "/").toLowerCase()).digest("hex").slice(0, 12)}`;
+  return join(DATA, "sessions", "compact-pending", `${key}.json`);
 }
 
 /** The command an agent types to run bh. */

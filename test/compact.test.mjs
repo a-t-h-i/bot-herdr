@@ -21,8 +21,10 @@ process.env.XDG_CONFIG_HOME = join(tmp, "xdg");
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const T = await lib("lib/tasks.mjs");
+const { compactMarkerPath } = await lib("lib/core.mjs");
 
-const MARKER = join(APP, "data", "bot-herdr", "sessions", "compact-pending.json");
+// Main's own marker for this project: each lead has its own file, so concurrent leads never collide.
+const MARKER = compactMarkerPath(PROJECT, "main");
 const LOG = join(tmp, "calls.jsonl");
 const FAIL = join(tmp, "compact-fails");
 const FAKE = join(tmp, "claude.mjs");
@@ -125,7 +127,10 @@ test("a failed compaction starts a new session from a handoff that lists the ste
   assert.equal(lead("", "--task", task.id, "--", "two").status, 0);
   const [compact, fresh] = calls();
   assert.equal(compact.prompt, "/compact");
-  assert.equal(fresh.prompt, "## Handoff\nHandoff work: done.\n1. First — todo\n2. Second — todo\nKnowledge and boards hold the rest.\n\ntwo");
+  assert.match(fresh.prompt, new RegExp(`^## Handover: Handoff work \\(${task.id}, rotation\\)\nHandoff work: done\\.`));
+  assert.match(fresh.prompt, /## Where things are\n[\s\S]*1\. First — todo\n2\. Second — todo/);
+  assert.match(fresh.prompt, /## Recent Conversation Tail\n/);
+  assert.ok(fresh.prompt.endsWith("\n\ntwo"));
   rmSync(FAIL, { force: true });
 });
 
@@ -166,6 +171,8 @@ test("a plan that became a task hands off as starting now, not as done", async (
   rmSync(LOG, { force: true });
   assert.equal(lead("", "--", "two").status, 0);
   const [, fresh] = calls();
-  assert.equal(fresh.prompt, "## Handoff\nPrevious plan Build feature became task Build feature; it starts now.\n1. Build it — todo\n2. Test it — todo\nKnowledge and boards hold the rest.\n\ntwo");
+  assert.match(fresh.prompt, /^## Handover: Build feature \(t-\d{8}-\w+, rotation\)\nPrevious plan Build feature became task Build feature; it starts now\./);
+  assert.match(fresh.prompt, /1\. Build it — todo\n2\. Test it — todo/);
+  assert.ok(fresh.prompt.endsWith("\n\ntwo"));
   rmSync(FAIL, { force: true });
 });

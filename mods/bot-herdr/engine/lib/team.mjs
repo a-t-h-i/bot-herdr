@@ -41,7 +41,25 @@ export function findMember(word) {
   const { agents } = team();
   const a = findAgent(agents, word);
   if (!a) throw new Error(`No agent called ${word}. The team: ${agents.map((x) => slug(x.name)).join(", ")}.`);
-  return a;
+  return a.role === "sub-orchestrator" ? inheritOrchestrator(a, agents) : a;
+}
+
+const INHERITED = ["harness", "model", "effort", "args"];
+
+/** The fields a Sub-Orchestrator takes from the Orchestrator: all of them while it inherits, else only the empty ones (model, effort and args only on the same harness). */
+function inheritedFields(a, orch) {
+  if (a.inherit !== false) return INHERITED;
+  const fields = a.harness ? [] : ["harness"];
+  if ((a.harness || orch.harness) === orch.harness) fields.push(...INHERITED.slice(1).filter((k) => !a[k]));
+  return fields;
+}
+
+/** A Sub-Orchestrator runs as the Orchestrator does unless the user set it apart (`inherit: false`). */
+function inheritOrchestrator(a, agents) {
+  const orch = agents.find((x) => x.role === "orchestrator");
+  if (!orch) return a;
+  const merged = { ...a, ...Object.fromEntries(inheritedFields(a, orch).map((k) => [k, orch[k]])) };
+  return merged.harness === a.harness ? merged : withInstalled({ ...merged, installed: undefined });
 }
 
 /** The knowledge file an agent reads and the Orchestrator writes for it. */
@@ -68,7 +86,7 @@ const role = (name) => readText(join(ENGINE, "roles", `${name}.md`)).trim();
 const doesOf = (a) => roleOf(a.role)?.does ?? String(a.does ?? "").trim();
 
 /** The report a child writes, records on the task with `bh report`, and sends its parent. */
-function reportSection({ parent, task, name, step = null }) {
+function reportSection({ parent, task, name, step = null, stopIf = null }) {
   const who = name ?? "you";
   const file = task ? `.bot-herdr/tasks/${task}/reports/${who}.md` : `.bot-herdr/reports/${who}.md`;
   const lines = [
@@ -78,7 +96,21 @@ function reportSection({ parent, task, name, step = null }) {
   if (task) lines.push(`Then record it on the task, which is the record \`bh inbox\` reads: \`bh report ${task}${step ? ` --step ${step}` : ""}${parent ? ` --to ${parent}` : ""} --file ${file} "<one-line summary>"\`.`);
   lines.push(`Then send its path with a one-line summary to ${parent ? `\`${parent}\`` : "the agent that started you"}: \`hc send ${parent ?? "<its address>"} "<summary> — ${file}"\`. Report once, when done or stuck.`);
   lines.push("The user follows every agent in the bot-herdr chat: run headless, your last message of each turn shows there; otherwise save a short plain summary with `bh reply \"<text>\"`.");
+  if (stopIf?.length) {
+    lines.push("Your Work Order's stop_if triggers:", ...stopIf.map((s) => `- ${s}`));
+    lines.push(`On any stop_if trigger, post a blocker on bh board with --to ${parent || "<lead>"} and stop immediately.`);
+  }
   return lines.join("\n");
+}
+
+/** How a thread's lead finishes: its thread's own completion, never a worker's report. */
+function threadFinish(task) {
+  const id = task ?? "<task>";
+  return [
+    "## Finishing your thread",
+    `You own thread \`${id}\` only. When its work is verified, finish with \`bh task resolve ${id}\` (a Goal: \`bh goal milestone ready ${id}\`); Main ships it. Never merge to main, push, or touch another thread.`,
+    "The user follows every agent in the bot-herdr chat: your last message of each turn is your reply there.",
+  ].join("\n");
 }
 
 /**
@@ -105,20 +137,22 @@ export function toolsSection(agent) {
  * Everything an agent is told when it starts. `mode`: "lead" (the Orchestrator, or an agent the
  * user talks to in its own tab), "child" (started by another agent), "panel" or "review".
  */
-export function brief(agent, { mode = "child", parent = null, task = null, plan = null, step = null, worktree = null, root = process.cwd(), name = null, headless = false } = {}) {
+export function brief(agent, { mode = "child", parent = null, task = null, plan = null, step = null, worktree = null, root = process.cwd(), name = null, headless = false, stopIf = null } = {}) {
   const { agents } = team();
   const r = roleOf(agent.role);
   const lead = agent.role === "orchestrator";
+  const sub = !lead && (mode === "sub" || agent.role === "sub-orchestrator");
   const bh = bhCommand();
   const parts = [
     `[bot-herdr brief: you are ${agent.name}${r ? `, ${r.does}` : ""} Read once; it applies to every later message.]`,
     role("global"),
   ];
   if (lead) parts.push(role("orchestrator"));
+  else if (sub) parts.push(role("sub-orchestrator"));
   else if (r) parts.push(role(agent.role));
   if (mode === "panel") parts.push(role("panel"));
   else if (mode === "review") parts.push(role("reviewer"));
-  else if ((r?.edits || agent.role === "custom") && !lead) parts.push(role("worker"));
+  else if ((r?.edits || agent.role === "custom") && !lead && !sub) parts.push(role("worker"));
   parts.push(toolsSection(agent));
 
   const tools = [
@@ -133,15 +167,18 @@ export function brief(agent, { mode = "child", parent = null, task = null, plan 
     tools.push("- Ask the user with `bh ask --file <questions.md>` (numbered questions, `- Label — meaning` options, optional fenced `mockup` blocks) and end your turn: the answers reach you as a message. Ask whenever a choice is theirs (scope, look, behaviour, trade-offs) instead of guessing, never in your reply text; your harness's own question tool becomes the same card.");
     tools.push("- A mockup goes in a ```mockup fence directly under the option it shows, indented like the option's text: an HTML fragment (one <style> block and markup, no scripts, links, web fonts or remote images), drawn by a headless browser at 1200x825. Only `bh ask --file` carries mockups; `--option` doesn't. bh ask refuses a file with a misplaced block and says what to fix, and tells you which mockups it couldn't draw.");
   }
+  if (sub) tools.push(`- Ask the user with \`bh ask --thread ${task ?? "<task>"} --file <questions.md>\` when a decision is theirs, and end your turn: the answers reach you as a message.`);
   if (headless) tools.push("- You run headless: nobody can approve a prompt mid-turn, so a refused command means saying what you need and why, for the user to allow in Settings → Agent access (`bh check` is always allowed). Use literal addresses in commands (no `$HC_TERMINAL_ID`, `;`, `&`, `|`, `<`, `>`), and write files with tools.");
   parts.push(tools.join("\n"));
 
-  if (mode === "lead") {
-    const members = agents.filter((a) => a.id !== agent.id && !a.lead).map((a) => `- ${a.name} (\`bh spawn ${slug(a.name)}\`): ${doesOf(a) || "an agent the user added."}`);
-    parts.push(childAgents({ lead, members }));
+  if (mode === "lead" || sub) {
+    const members = agents.filter((a) => a.id !== agent.id && !a.lead && a.role !== "sub-orchestrator").map((a) => `- ${a.name} (\`bh spawn ${slug(a.name)}\`): ${doesOf(a) || "an agent the user added."}`);
+    parts.push(childAgents({ lead: lead || sub, members }));
   }
 
-  if (mode === "lead" && headless) {
+  if (sub) {
+    parts.push(threadFinish(task));
+  } else if (mode === "lead" && headless) {
     parts.push([
       "## Replying to the user",
       "Your last message of each turn is your reply: the bot-herdr chat shows it. Write it for the user, in Markdown, short and plain: what you did or found, and anything they need to decide. You don't need `bh reply`.",
@@ -152,7 +189,7 @@ export function brief(agent, { mode = "child", parent = null, task = null, plan 
       "At the end of every turn, save what you want to tell the user (Markdown, short and plain) with `bh reply --file <reply.md>` (or `bh reply \"<text>\"`). The bot-herdr chat shows it as your reply; without it the user sees nothing unless they open your terminal.",
     ].join("\n"));
   } else {
-    parts.push(reportSection({ parent, task, name: name ?? slug(agent.name), step }));
+    parts.push(reportSection({ parent, task, name: name ?? slug(agent.name), step, stopIf }));
   }
 
   if (worktree?.path) parts.push([
@@ -203,10 +240,11 @@ const MARK = "managed: bot-herdr";
 export const runsHeadless = (agent) => headless(agent.harness) && accessOf().headless;
 
 /** `bh agent …`: the agent terminal that runs a headless harness (agent.mjs). */
-export function agentArgv(agent, { mode = "child", name = null, parent = null, task = null, step = null, plan = null, effort = null, model = null, depth = null } = {}) {
+export function agentArgv(agent, { mode = "child", name = null, parent = null, task = null, step = null, plan = null, effort = null, model = null, depth = null, thread = null } = {}) {
   return [
     "node", BH.replace(/\\/g, "/"), "agent", slug(agent.name), "--mode", mode,
     ...(name ? ["--name", name] : []), ...(parent ? ["--parent", parent] : []), ...(task ? ["--task", task] : []),
+    ...(thread ? ["--thread", thread] : []),
     ...(step ? ["--step", String(step)] : []), ...(plan ? ["--plan", plan] : []),
     ...(depth !== null && depth !== undefined ? ["--depth", String(depth)] : []),
     ...(effort && effort !== agent.effort ? ["--effort", effort] : []), ...(model ? ["--model", model] : []),

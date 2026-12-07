@@ -9,9 +9,9 @@ import { join } from "node:path";
 import { appendJsonl, listDir, newId, now, readJson, readJsonl, store, titleFrom, withLock, writeJson } from "./core.mjs";
 import { runGit } from "./workspace.mjs";
 
-export const STATUSES = ["backlog", "active", "paused", "done", "abandoned"];
+export const STATUSES = ["backlog", "active", "paused", "resolved", "done", "abandoned"];
 export const STEP_STATUSES = ["todo", "active", "done", "blocked", "skipped"];
-export const BOARD_KINDS = ["contract", "decision", "blocker", "question", "done", "note"];
+export const BOARD_KINDS = ["contract", "decision", "blocker", "question", "done", "note", "rejected"];
 
 const dir = (root, id) => store(root, "tasks", id);
 const file = (root, id) => join(dir(root, id), "task.json");
@@ -222,8 +222,13 @@ export const allowedActions = (task) => ({
   delete: task.status !== "active",
 });
 
-/** The task a bare `bh task …` means: the newest active one, else the newest. */
+/**
+ * The task a bare `bh task …` means: the one this agent is pinned to (BH_TASK, else BH_THREAD,
+ * when it names a task), else the newest active one, else the newest.
+ */
 export function currentTask(root) {
+  const pinned = process.env.BH_TASK || process.env.BH_THREAD || "";
+  if (pinned && pinned !== "main" && /^[\w-]+$/.test(pinned) && existsSync(file(root, pinned))) return loadTask(root, pinned);
   const tasks = listTasks(root);
   return tasks.find((t) => t.status === "active") ?? tasks[0] ?? null;
 }

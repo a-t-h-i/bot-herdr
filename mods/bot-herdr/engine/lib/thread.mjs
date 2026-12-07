@@ -8,7 +8,9 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { fileKey } from "./agent.mjs";
-import { DATA, UsageError, appendJsonl, bodyText, listDir, myAddress, need, now, readJson, readJsonl, readText, store } from "./core.mjs";
+import { DATA, UsageError, appendJsonl, bodyText, exists, listDir, myAddress, need, now, readJson, readJsonl, readText, store } from "./core.mjs";
+import { convoFile, readTurns } from "./convo.mjs";
+import { buildHandover } from "./handover.mjs";
 import * as Q from "./ask.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
@@ -402,8 +404,12 @@ function common(row, sub) {
   };
 }
 
-/** The agents' chat replies (`DATA/replies/*.jsonl`) since the thread began, matched by name. */
-function replyEntries(agents, since) {
+/**
+ * The agents' chat replies (`DATA/replies/*.jsonl`) since the thread began, matched by name: the
+ * read fallback for a legacy task without a conversation log. A reply stamped with another
+ * thread is never this one's, so two tasks that both run a `dev` never share replies.
+ */
+function replyEntries(agents, since, threadId = null) {
   const wanted = new Set(agents.map((n) => n.toLowerCase()));
   if (!wanted.size) return [];
   const dir = join(DATA, "replies");
@@ -416,14 +422,27 @@ function replyEntries(agents, since) {
     }
     return readJsonl(file)
       .filter((e) => e && wanted.has(String(e.name ?? "").toLowerCase()) && atMs(e.at) >= since)
+      .filter((e) => e.thread === undefined || e.thread === null || e.thread === threadId)
       .map((e) => ({ at: e.at ?? null, kind: "reply", from: e.name ?? null, text: String(e.text ?? "") }));
   });
 }
 
-/** The thread's conversation: the agents' chat replies, the user's comments and its board, oldest first. */
+const TURN_KIND = { user: "user", system: "system" };
+
+/** The thread's own conversation log (`conversation.jsonl`) as entries, or null for a legacy task without one. */
+function turnEntries(root, id, since) {
+  if (!exists(convoFile(root, id))) return null;
+  const turns = readTurns(root, id);
+  if (!turns.length) return null;
+  return turns
+    .filter((t) => atMs(t.at) >= since)
+    .map((t) => ({ at: t.at ?? null, kind: TURN_KIND[t.role] ?? "reply", role: t.role, from: t.from ?? null, text: String(t.text ?? ""), tools: asList(t.tools), ref: t.ref ?? null, n: t.n }));
+}
+
+/** The thread's conversation: its turns (or, for a legacy task, the agents' chat replies), the user's comments and its board, oldest first. */
 export function conversation(root, task, agents, { since = 0 } = {}) {
   const entries = [
-    ...replyEntries(agents, since),
+    ...(turnEntries(root, task.id, since) ?? replyEntries(agents, since, task.id)),
     ...asList(task.comments).map((c) => ({ at: c.at ?? null, kind: "comment", from: "You", text: String(c.text ?? ""), ref: c.id })),
     ...boardEntries(root, task.id).map((e) => ({ at: e.at ?? null, kind: "board", boardKind: e.kind ?? null, from: e.from ?? null, to: e.to ?? null, text: String(e.text ?? ""), ref: `#${e.n}` })),
   ].filter((e) => e.text);
@@ -600,6 +619,54 @@ export function threadSummary(root, id = null, { at = Date.now(), terminals = nu
   return entry(row);
 }
 
+// ── Thread leads ─────────────────────────────────────────────────────────────────────────
+
+/** A thread lead's terminal name: `lead-` and the task id's random tail. */
+export const leadName = (id) => `lead-${String(id).split("-").pop()}`;
+
+/**
+ * Starts a thread's Sub-Orchestrator with its whole boot prompt in one `hc run` (nothing is sent
+ * to it while it boots), labels its terminal with the thread and role, and records it on the task.
+ */
+export function startLead(root, task, prompt, { hc = team.hc } = {}) {
+  const name = leadName(task.id);
+  const argv = team.agentArgv(team.findMember("sub-orchestrator"), { mode: "sub", task: task.id, thread: task.id });
+  const r = hc(["run", "--bg", "--name", name, "--cwd", taskCwd(task, root), "--", ...argv, "--", prompt]);
+  if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
+  const address = String(r.out ?? "").trim().split("\n").pop().trim() || null;
+  hc(["label", name, `bot-herdr.thread=${task.id}`, "bot-herdr.role=sub"]);
+  const lead = { name, address, startedAt: now() };
+  T.updateTask(root, task.id, (t) => {
+    t.lead = lead;
+  });
+  return lead;
+}
+
+/** The thread's live lead terminal: labelled with the thread and role `sub`, or the one the task recorded. */
+function liveLead(task, terminals) {
+  const lead = task.lead ?? {};
+  const labelled = (t) => t.labels?.["bot-herdr.thread"] === task.id && t.labels?.["bot-herdr.role"] === "sub";
+  const recorded = (t) => (lead.address && t.address === lead.address) || (lead.name && t.name === lead.name);
+  return terminals.find((t) => t.state !== "finished" && (labelled(t) || recorded(t))) ?? null;
+}
+
+/**
+ * `bh thread wake`: a live lead gets `message` (when given) by `hc send`; a lead that is gone is
+ * started afresh from a rotation handover (a cycle for a Goal) with `message` at its end.
+ */
+export function wakeThread(root, id, { message = "", kind = null, hc = team.hc } = {}) {
+  const task = T.loadTask(root, id);
+  const live = liveLead(task, liveTerminals(hc));
+  if (live) {
+    const r = message ? hc(["send", live.address, message]) : { code: 0 };
+    if (r.code !== 0) throw new Error(`hc send failed: ${(r.err || r.out).trim()}`);
+    return { id, woke: false, sent: Boolean(message), lead: { name: terminalName(live), address: live.address } };
+  }
+  const handover = buildHandover(root, { threadId: id, kind: kind ?? (task.mode === "goal" ? "cycle" : "rotation") });
+  const prompt = message ? `${handover}\n\n## Message\n${message}` : handover;
+  return { id, woke: true, sent: Boolean(message), lead: startLead(root, task, prompt, { hc }) };
+}
+
 // ── Text ─────────────────────────────────────────────────────────────────────────────────
 
 /** One row of `bh thread list`: id, state, title, steps, age, agents. */
@@ -647,9 +714,15 @@ export function runThreadCli({ root, sub, args, flags, out }) {
     const forked = forkThread(root, id, { carry, title });
     return out(flags, forked, (x) => `Forked ${x.forkOf} into ${x.id}.`);
   }
+  if (command === "wake") {
+    const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--json]');
+    const message = typeof flags.message === "string" ? flags.message : "";
+    const woke = wakeThread(root, id, { message });
+    return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
+  }
   if (command === "show" || command === "peek") {
     const id = need(args[0], `bh thread ${command} <id> [--json]`);
     return command === "show" ? out(flags, showThread(root, id), showText) : out(flags, peekThread(root, id), peekText);
   }
-  throw new UsageError("bh thread list|show|peek|summary|fork [<id>] [--json]");
+  throw new UsageError("bh thread list|show|peek|summary|fork|wake [<id>] [--json]");
 }

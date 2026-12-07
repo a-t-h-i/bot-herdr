@@ -7,9 +7,10 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { argvOf, effortsOf, roleOf, slug, withPrompt } from "../roster.js";
-import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, bodyText, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
+import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, bodyText, compactMarkerPath, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
 import * as K from "./lib/knowledge.mjs";
@@ -24,6 +25,9 @@ import * as RZ from "./lib/resilience.mjs";
 import * as IM from "./lib/improve.mjs";
 import * as G from "./lib/goal.mjs";
 import * as GH from "./lib/github.mjs";
+import * as convo from "./lib/convo.mjs";
+import * as WO from "./lib/workorder.mjs";
+import { buildHandover } from "./lib/handover.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
 import { tail, testCommand, testCounts, listProjectFiles } from "./scripts/lib/common.mjs";
@@ -40,7 +44,9 @@ Tasks
   bh task status <id> active|paused|done|abandoned     bh task archive <id>   bh task delete <id>  (not while active; its worktree goes, its branch stays)
   bh task comment <id> [--step N] "<text>"  [--edit <cid> "<text>" | --delete <cid>]
   bh task resolve <id> [--comment <cid>]       (the user's comments; all of them without --comment)
-  bh board post <task> contract|decision|blocker|question|done|note "<text>" [--from A] [--to B]
+  bh task new … [--lead|--no-lead] [--since-turn N]   start the task's own lead (Sub-Orchestrator) from a kickoff handover
+  bh task wake <id> [--message "<text>"]   (also bh goal wake, bh thread wake) message the thread's lead, or restart it from a handover
+  bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
   bh board read <task> [--kinds a,b] [--since N]
   bh report <task> [--step N] --file <path> "<summary>"   record a report on the task (the board entry is the record)
   bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] --file <report> "<summary>"   record the QA gate's verdict
@@ -80,6 +86,9 @@ Redesign foundation (nav and Threads are real; approvals and review land with M6
                                   plan, changes, and the one-line live summary (peek: output,
                                   question, reply target)
   bh thread fork <id> "<what to carry>" [--title T] [--json]
+  bh thread wake <id> [--message "<text>"] [--json]   message the thread's live lead, or start a fresh one from a handover
+  bh say <thread> "<text>" [--json]         log the user's message in a thread's conversation (prints its turn number)
+  bh handover <thread> [--kind kickoff|rotation|cycle] [--source <thread>] [--since-turn N] [--next "<text>"] [--json]
                                   fork a thread into a new task carrying the given context
   bh approvals list|answer <id> once|project|deny [--json]
                                   list pending approval cards or answer one (project adds to allowlist)
@@ -131,14 +140,15 @@ Resilience
   bh resilience pause [--task <id>]          pause a task where it stands
 
 The user
-  bh ask --file questions.md [--title T] [--plan <id>]      (or: bh ask "<question>" --option "A — meaning" --option "B")
+  bh ask --file questions.md [--title T] [--plan <id>] [--thread <id>]      (or: bh ask "<question>" --option "A — meaning" --option "B")
   bh reply "<markdown>"  |  bh reply --file reply.md       your reply in the bot-herdr chat
 
 The team
   bh team                         who is set up, with harness, model and effort
-  bh spawn <agent> --name <short> [--task T --step N] [--skill <name>]… [--effort auto|<level>] [--panel P] [--review] [--shared] "<brief>"
-  bh merge <name> --task <id> [--drop]    bring a child's worktree work into the task's tree (staged, uncommitted); --drop discards it
-  bh agent <agent> [--mode lead|child] [--name N] [-- "<first message>"]   run an agent headless in this terminal
+  bh spawn <agent> --name <short> [--task T --step N] [--order <file>|-] [--allow-empty-guards] [--thread T] [--skill <name>]… [--effort auto|<level>] [--panel P] [--review] [--shared] "<brief>"
+      an editing worker needs a Work Order (--order; - reads stdin); read-only spawns may use --objective "<text>" --done-when "<text>"
+  bh merge <name> --task <id> [--drop] [--allow-outside <file>]…   bring a child's worktree work into the task's tree (staged, uncommitted); files outside its write_scope are refused
+  bh agent <agent> [--mode lead|sub|child] [--name N] [--thread T] [-- "<first message>"]   run an agent headless in this terminal
   bh classify route|triage|effort|qa-risk "<text>" [--task T]
   bh brief <agent> [--mode lead|child|panel|review]        bh sync   (write the hc templates)
 
@@ -159,6 +169,18 @@ Used by the bot-herdr chat and Settings (--data takes URI-encoded JSON; agents c
  */
 function personOnly(what) {
   if (process.env.BH_AGENT) throw new Error(`${what} is the user's to change, in bot-herdr's Settings. Ask them if you need it.`);
+}
+
+/** Refused for the agent roles named (BH_ROLE: main, sub, child, panel, review). */
+function refuseFor(roles, what) {
+  const role = process.env.BH_ROLE || "";
+  if (roles.includes(role)) throw new Error(`${what} is not for a ${role} agent: its lead or Main does it.`);
+}
+
+/** Refused for an agent pinned to another thread (BH_THREAD set, not main, and not `id`). */
+function refuseWrongThread(id, what) {
+  const thread = process.env.BH_THREAD || "";
+  if (thread && thread !== "main" && thread !== String(id)) throw new Error(`${what} ${id} is refused: you work on thread ${thread}, not ${id}.`);
 }
 
 const out = (flags, value, text) => console.log(flags.json ? JSON.stringify(value, null, 2) : typeof text === "function" ? text(value) : text ?? value);
@@ -240,7 +262,56 @@ const actor = () => process.env.BH_AGENT || myAddress() || null;
  * takes it, and what happened, so the handoff can say it right.
  */
 function compactPending(root, marker) {
-  writeJson(join(DATA, "sessions", "compact-pending.json"), { at: now(), project: root, ...marker });
+  const thread = marker.thread ?? (process.env.BH_THREAD || "main");
+  writeJson(compactMarkerPath(root, thread), { at: now(), project: root, ...marker });
+}
+
+/** The Work Order `--order <file>` (or `-`: stdin) gives, validated; null when none is given and none is needed. A bad or missing one exits 2 listing every problem. */
+function workOrder(flags, { required }) {
+  if (typeof flags.order !== "string") return required ? refuseOrder(["order: missing (an editing worker needs --order <file>, or --order - to read it from stdin)"]) : null;
+  let raw;
+  try {
+    raw = readFileSync(flags.order === "-" ? 0 : flags.order, "utf8");
+  } catch (e) {
+    return refuseOrder([`order: can't read ${flags.order}: ${e.message}`]);
+  }
+  const v = WO.validateOrder(WO.parseOrder(raw), { allowEmptyGuards: Boolean(flags["allow-empty-guards"]) });
+  return v.ok ? v.order : refuseOrder(v.errors);
+}
+
+function refuseOrder(errors) {
+  console.error(["bh: Work Order refused; fix every line below and spawn again:", ...errors.map((e) => `- ${e}`)].join("\n"));
+  process.exit(2);
+}
+
+/** A read-only spawn's free-text brief, with `--objective` and `--done-when` as their own sections. */
+function freeBrief(flags, text) {
+  const objective = typeof flags.objective === "string" ? `## Objective\n${flags.objective}` : "";
+  const doneWhen = typeof flags["done-when"] === "string" ? `## Done when\n${flags["done-when"]}` : "";
+  return [objective, doneWhen, text].filter(Boolean).join("\n\n");
+}
+
+/** `bh task wake` / `bh goal wake`: the same as `bh thread wake <id>`. */
+async function wakeCli(root, id, flags) {
+  const { wakeThread } = await import("./lib/thread.mjs");
+  const woke = wakeThread(root, id, { message: typeof flags.message === "string" ? flags.message : "" });
+  return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
+}
+
+/**
+ * A new task's own lead: its kickoff handover kept at .bot-herdr/threads/<id>/kickoff.md, a
+ * launch line in Main's conversation, and the Sub-Orchestrator started there from it.
+ */
+async function launchLead(root, task, flags) {
+  const kickoff = buildHandover(root, { threadId: task.id, kind: "kickoff", sourceThread: "main", sinceTurn: Number(flags["since-turn"] ?? 0) || 0 });
+  writeText(store(root, "threads", task.id, "kickoff.md"), kickoff);
+  convo.appendTurn(root, "main", { role: "system", from: "bot-herdr", text: `Started task ${task.id}: ${task.title}. Its lead takes it from here.`, tools: [], ref: task.id });
+  const { startLead } = await import("./lib/thread.mjs");
+  try {
+    return startLead(root, task, kickoff);
+  } catch (e) {
+    return { error: e.message };
+  }
 }
 
 /** One inbox line: the task and entry, whose step, who reported, and where the report is. */
@@ -585,8 +656,8 @@ async function main(argv) {
   const c = C.makeClassifier();
   const { flags, rest } = parseArgs(
     argv.slice(1),
-    ["option", "kinds", "skill", "issue", "source"],
-    [...BOOLEANS, "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync"]
+    ["option", "kinds", "skill", "issue", "source", "allow-outside"],
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync"]
   );
   const args = rest.slice(1);
 
@@ -608,12 +679,16 @@ async function main(argv) {
         task.base = git(root, ["rev-parse", "HEAD"]).out.trim() || null;
         const isolation = isolate(root, task, flags);
         T.saveTask(root, task);
-        return out(flags, { ...task, isolation }, (t) => [
+        const leadOn = Boolean(flags.lead) || (process.env.BH_ROLE === "main" && !flags["no-lead"]);
+        const lead = leadOn ? await launchLead(root, task, flags) : null;
+        if (lead && !lead.error) task.lead = lead;
+        return out(flags, { ...task, isolation, ...(lead?.error ? { leadError: lead.error } : {}) }, (t) => [
           `${t.id}: ${t.title}`,
           `Track: ${t.track} (suggested from the triage)`,
           `Triage (${triage.by}): size ${triage.size}, ${triage.kind ?? "kind unknown"}; domains ${Object.entries(triage.domains).map(([d, p]) => `${d} ${p}`).join(", ")}; research ${triage.research}; ambiguous ${triage.ambiguous}`,
           pickedLine(t.skills),
           W.gitLine(t.git) || isolation,
+          lead ? (lead.error ? `Its lead did not start: ${lead.error}` : `Its lead ${lead.name} started from .bot-herdr/threads/${t.id}/kickoff.md.`) : "",
         ].filter(Boolean).join("\n"));
       }
       if (sub === "list") {
@@ -624,6 +699,7 @@ async function main(argv) {
       const id = /^t-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
       need(id, `bh task ${sub} <id>`);
       const rest2 = args[0] === id ? args.slice(1) : args;
+      if (sub === "wake") return wakeCli(root, id, flags);
       if (sub === "show" || sub === undefined) {
         const task = T.loadTask(root, id);
         const where = [W.gitLine(task.git), W.missingWorktree(task)].filter(Boolean).join("\n");
@@ -677,6 +753,8 @@ async function main(argv) {
         return out(flags, x, () => `Comment ${x.id} resolved.`);
       }
       if (sub === "resolve") {
+        refuseFor(["child"], "bh task resolve");
+        refuseWrongThread(id, "bh task resolve");
         const task = T.updateTask(root, id, (t) => {
           t.comments = (t.comments ?? []).map((x) => ({ ...x, open: false }));
           return t;
@@ -694,12 +772,13 @@ async function main(argv) {
         const gone = T.deleteTask(root, id, ifUpdated(flags));
         return out(flags, gone, (g) => `Deleted ${g.deleted}.${g.branch ? ` Its branch ${g.branch} is kept.` : ""}`);
       }
-      throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|archive|delete");
+      throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|wake|archive|delete");
     }
 
     case "board": {
       const id = need(args[0], "bh board post|read <task> …");
       if (sub === "post") {
+        refuseWrongThread(id, "bh board post");
         const [kind, ...words] = args.slice(1);
         const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null });
         return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}.`);
@@ -894,6 +973,7 @@ async function main(argv) {
 
     case "goal": {
       const taskArg = /^t-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
+      if (sub === "wake") return wakeCli(root, need(taskArg, 'bh goal wake [<task>] [--message "<text>"]'), flags);
       if (sub === "progress") {
         const { runGoalProgressCli } = await import("./lib/goal-progress.mjs");
         return runGoalProgressCli({ root, task: args[0] ?? taskArg, flags, out });
@@ -1251,7 +1331,8 @@ async function main(argv) {
       if (parsed.warnings.length) return refuseAsk(flags, parsed.warnings);
       const from = flags.as ?? myAddress();
       if (!from) throw new Error("bh ask needs to know who is asking: run it in a herdr terminal (HC_TERMINAL_ID), or pass --as <address>.");
-      const q = Q.ask({ title: flags.title ?? null, intro: parsed.intro, questions: parsed.questions, from, fromName: flags.from ?? null, cwd: root, plan: typeof flags.plan === "string" ? flags.plan : null });
+      const thread = typeof flags.thread === "string" ? flags.thread : (process.env.BH_THREAD || null);
+      const q = Q.ask({ title: flags.title ?? null, intro: parsed.intro, questions: parsed.questions, from, fromName: flags.from ?? null, cwd: root, plan: typeof flags.plan === "string" ? flags.plan : null, thread });
       const { drawn, failed } = Q.drawMockups(q);
       return out(flags, { ...q, drawn, failed }, askedText);
     }
@@ -1262,6 +1343,10 @@ async function main(argv) {
       const answers = JSON.parse(bodyText(flags, []));
       const q = Q.answer(id, answers);
       const text = Q.answersText(q);
+      // The thread's conversation keeps the Q&A verbatim; a log that can't be written never loses the answers.
+      try {
+        convo.appendTurn(q.cwd || root, q.thread ?? "main", { role: "system", from: "Questions", text, tools: [], ref: q.id });
+      } catch {}
       const r = team.hc(["send", q.from, text]);
       return out(flags, { ok: r.code === 0, error: r.code === 0 ? null : (r.err || r.out).trim() }, (x) => (x.ok ? "Sent." : `Saved, but couldn't send: ${x.error}`));
     }
@@ -1276,7 +1361,7 @@ async function main(argv) {
       const key = fileKey(who);
       // The log is the chat's source of truth and is written first: a reply typed by hand is never
       // shadowed by an older log, and the `.md` stays as the display copy it has always been.
-      logReply(join(DATA, "replies", `${key}.jsonl`), { at: now(), kind: "reply", name: flags.from ?? flags.name ?? null, text: text.trim() });
+      logReply(join(DATA, "replies", `${key}.jsonl`), { at: now(), kind: "reply", name: flags.from ?? flags.name ?? null, text: text.trim(), thread: typeof flags.thread === "string" ? flags.thread : (process.env.BH_THREAD || null) });
       const file = join(DATA, "replies", `${key}.md`);
       writeText(file, replyText(text));
       return out(flags, { file }, "Saved: the chat shows it as your reply.");
@@ -1309,15 +1394,23 @@ async function main(argv) {
       const { known } = team.team();
       const name = slug(flags.name ?? `${slug(a.name)}-${Math.random().toString(36).slice(2, 5)}`);
       const task = flags.task ?? null;
-      const text = need(bodyText(flags, args), 'bh spawn <agent> --name <short> "<brief>"');
+      if (task) refuseWrongThread(task, "bh spawn --task");
       const mode = flags.panel ? "panel" : flags.review ? "review" : "child";
       const plan = typeof flags.panel === "string" ? flags.panel : flags.plan ?? null;
+      // An editing worker starts only from a valid Work Order: checked before any limit, worktree or hc.
+      const order = workOrder(flags, { required: mode === "child" && (Boolean(roleOf(a.role)?.edits) || a.role === "custom") });
+      const typed = flags.order === "-" && !args.length ? "" : bodyText(flags, args);
+      const text = order ? typed : need(freeBrief(flags, typed), 'bh spawn <agent> --name <short> "<brief>"');
+      const thread = typeof flags.thread === "string" ? flags.thread : task ?? (process.env.BH_THREAD || null);
+      // What the classifier reads: the typed brief, and the order's objective and steps.
+      const spec = order ? [text, order.objective, ...order.steps].filter(Boolean).join("\n") : text;
       // The engine's own limits, checked before any work is started (and before a worktree is made).
       // Read-only panel/review/scout spawns do not edit the main tree, so they do not require git isolation.
       const readOnly = mode !== "child" || (!roleOf(a.role)?.edits && a.role !== "custom");
       const guard = guardSpawn(root, task, undefined, { readOnly });
       if (!guard.ok) throw new Error(guard.reason);
       process.env.BH_SPAWN_DEPTH = String(guard.depth); // every child it starts sees one level deeper
+      if (order && task) WO.saveOrder(root, task, name, order);
       const id = team.knowledgeName(a);
       // `--skill` is for a skill the agent reported missing (a blocker): it joins the picks.
       const added = Array.isArray(flags.skill) ? flags.skill : typeof flags.skill === "string" ? [flags.skill] : [];
@@ -1334,11 +1427,11 @@ async function main(argv) {
       const context = task ? T.loadTask(root, task).request : "";
       if (mode === "child") {
         const allScripts = S.scripts(root);
-        const result = await C.scoreEffortAndScripts(c, text, { context, candidates: allScripts, wantEffort: flags.effort === "auto", wantScripts: true });
+        const result = await C.scoreEffortAndScripts(c, spec, { context, candidates: allScripts, wantEffort: flags.effort === "auto", wantScripts: true });
         if (flags.effort === "auto") ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
-        pickedScripts = result.scripts ?? S.keywordPick(allScripts, text, 3);
+        pickedScripts = result.scripts ?? S.keywordPick(allScripts, spec, 3);
       } else if (flags.effort === "auto") {
-        const result = await C.scoreEffortAndScripts(c, text, { context, wantScripts: false });
+        const result = await C.scoreEffortAndScripts(c, spec, { context, wantScripts: false });
         ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
       }
       if (typeof flags.effort === "string" && flags.effort !== "auto") effort = flags.effort;
@@ -1352,7 +1445,7 @@ async function main(argv) {
       const made = editing ? W.createChildWorktree({ task: current, name, cwd: W.taskCwd(current, root), root }) : "";
       const worktree = made && typeof made === "object" ? made : null;
       if (worktree) T.updateTask(root, task, (t) => {
-        t.children = [...(t.children ?? []), { name, agent: a.name, step: flags.step ? Number(flags.step) : null, branch: worktree.branch, path: worktree.path, base: worktree.base, state: "open", at: now() }];
+        t.children = [...(t.children ?? []), { name, agent: a.name, step: flags.step ? Number(flags.step) : null, branch: worktree.branch, path: worktree.path, base: worktree.base, state: "open", at: now(), writeScope: order?.write_scope ?? null }];
       });
       // A task with a worktree: its agents run there; one of them, in its own.
       const cwd = worktree ? worktree.path : flags.cwd ?? (current ? W.taskCwd(current, root) : root);
@@ -1374,17 +1467,17 @@ async function main(argv) {
       const suggested = pickedScripts.length
         ? ["## Suggested scripts", ...pickedScripts.slice(0, 3).map(scriptLine)].join("\n")
         : "";
-      const first = [text, `(${about})`, review, suggested].filter(Boolean).join("\n\n");
+      const first = [text, order ? WO.renderOrder(order) : "", `(${about})`, review, suggested].filter(Boolean).join("\n\n");
       let r;
       if (team.runsHeadless(agent)) {
         // The agent terminal: it runs the harness headless, writes its own brief, and reports
         // its status, so hc wait sees each turn end.
-        const argv = team.agentArgv(agent, { mode, name, parent, task, step: flags.step ?? null, plan, effort, model: flags.model ?? null, depth: guard.depth });
+        const argv = team.agentArgv(agent, { mode, name, parent, task, step: flags.step ?? null, plan, effort, model: flags.model ?? null, depth: guard.depth, thread });
         r = team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...argv, "--", first]);
       } else {
         // The template carries the generic brief (role, team, knowledge); this run's specifics go
         // with the task, so one template per agent and mode serves every spawn.
-        const body = team.brief(agent, { mode, root, parent, task, plan, step: flags.step ?? null, name, worktree });
+        const body = team.brief(agent, { mode, root, parent, task, plan, step: flags.step ?? null, name, worktree, stopIf: order?.stop_if ?? null });
         const variant = [slug(a.name), mode !== "child" ? mode : "", flags.model ? slug(flags.model) : "", effort !== a.effort ? effort : ""].filter(Boolean).join("-");
         // hc runs a template's `command:` through `sh -c`, which Windows doesn't have: there the
         // command goes to hc run as argv instead.
@@ -1402,7 +1495,7 @@ async function main(argv) {
     }
 
     case "merge": {
-      const name = need(sub, "bh merge <name> --task <id> [--drop]");
+      const name = need(sub, "bh merge <name> --task <id> [--drop] [--allow-outside <file>]…");
       const id = need(flags.task, "bh merge <name> --task <id> [--drop]");
       const task = T.loadTask(root, id);
       const child = (task.children ?? []).find((c) => c.name === name);
@@ -1418,7 +1511,8 @@ async function main(argv) {
         });
         return out(flags, { ...child, state: "dropped", rollback: kept.ref ?? null, error: gone || null }, (x) => (gone ? `${x.error}: ${name} is dropped${x.rollback ? ` (its tip is kept at ${x.rollback})` : ""}.` : `Dropped ${name}: its worktree and branch are gone${x.rollback ? `; its tip is kept at ${x.rollback}` : ""}.`));
       }
-      const merged = W.mergeChild({ child, cwd });
+      const writeScope = WO.loadOrder(root, id, name)?.write_scope ?? child.writeScope ?? null;
+      const merged = W.mergeChild({ child, cwd, writeScope, allowOutside: (flags["allow-outside"] ?? []).map(String) });
       if (merged.refused) throw new Error(`Not merged: ${merged.refused}. The task's tree is unchanged.`);
       if (merged.message) return out(flags, { ...child, message: merged.message }, () => merged.message);
       // Keep the child's tip before its branch goes, so a bad merge can always be undone.
@@ -1644,7 +1738,30 @@ async function main(argv) {
     case "agent": {
       const { runAgent } = await import("./lib/agent.mjs");
       const word = need(sub, 'bh agent <agent> [--mode lead|child|panel|review] [--name N] [--parent T] [--task T] [--step N] [--plan P] [--model M] [--effort E] [--depth N] [-- "<first message>"]');
-      return runAgent({ word, mode: flags.mode ?? "lead", name: flags.name ?? null, parent: flags.parent ?? null, task: flags.task ?? null, step: flags.step ?? null, plan: flags.plan ?? null, model: flags.model ?? null, effort: flags.effort ?? null, depth: flags.depth ?? null, first: args.join(" ") });
+      return runAgent({ word, mode: flags.mode ?? "lead", name: flags.name ?? null, parent: flags.parent ?? null, task: flags.task ?? null, step: flags.step ?? null, plan: flags.plan ?? null, model: flags.model ?? null, effort: flags.effort ?? null, depth: flags.depth ?? null, first: args.join(" "), thread: typeof flags.thread === "string" ? flags.thread : null });
+    }
+
+    case "say": {
+      personOnly("bh say");
+      const threadId = need(sub, 'bh say <threadId> "<text>" [--json]');
+      const text = need(bodyText(flags, args), 'bh say <threadId> "<text>" [--json]');
+      const turn = convo.appendTurn(root, threadId, { role: "user", from: "You", text, tools: [], ref: null });
+      return out(flags, { n: turn.n }, (x) => `Turn ${x.n}.`);
+    }
+
+    case "handover": {
+      const usage = "bh handover <threadId> [--kind kickoff|rotation|cycle] [--source <thread>] [--since-turn <n>] [--next \"<text>\"] [--json]";
+      const threadId = need(sub, usage);
+      const kind = typeof flags.kind === "string" ? flags.kind : "rotation";
+      const source = [flags.source ?? []].flat().find((s) => typeof s === "string") ?? null;
+      const text = buildHandover(root, { threadId, kind, sourceThread: source, sinceTurn: Number(flags["since-turn"] ?? 0) || 0, next: typeof flags.next === "string" ? flags.next : null });
+      return out(flags, { threadId, kind, text }, (x) => x.text);
+    }
+
+    case "ship": {
+      // Main's merge-and-push queue lands with the next step; the role guard holds already.
+      refuseFor(["sub", "child"], "bh ship");
+      throw new Error("bh ship is not available yet.");
     }
 
     case "access": {
@@ -1703,4 +1820,4 @@ main(process.argv.slice(2)).catch((e) => {
   process.exit(e instanceof UsageError ? 2 : 1);
 });
 
-export { ensureDir, readJson, writeJson, store, spawnSync };
+export { ensureDir, readJson, writeJson, store, spawnSync, refuseFor, refuseWrongThread };

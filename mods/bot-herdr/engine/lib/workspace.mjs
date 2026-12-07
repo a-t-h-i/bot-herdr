@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSy
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { store } from "./core.mjs";
+import { checkWriteScope } from "./workorder.mjs";
 
 export const ISOLATIONS = ["off", "branch", "worktree"];
 
@@ -368,10 +369,11 @@ function statOf(text) {
 /**
  * Commits a child's work in its worktree, then stages it into the task's tree (`git merge
  * --squash`, uncommitted). Returns { stat } once staged; { refused } when the task's tree holds
- * changes to the same files or the merge conflicts (nothing in it changed); or { message } when
+ * changes to the same files, the merge conflicts, or the child changed files outside its
+ * `writeScope` that `allowOutside` does not name (nothing in it changed); or { message } when
  * there was nothing to merge or git failed. The caller removes the worktree.
  */
-export function mergeChild({ child, cwd, git = runGit }) {
+export function mergeChild({ child, cwd, git = runGit, writeScope = null, allowOutside = [] }) {
   try {
     if (git(child.path, ["status", "--porcelain"])) {
       git(child.path, ["add", "-A"]);
@@ -379,6 +381,8 @@ export function mergeChild({ child, cwd, git = runGit }) {
     }
     const changed = git(child.path, ["diff", "--name-only", `${child.base}..${child.branch}`]).split("\n").filter(Boolean);
     if (!changed.length) return { message: `${child.name} has no changes to merge` };
+    const scope = Array.isArray(writeScope) && writeScope.length ? checkWriteScope(changed, writeScope, allowOutside) : { ok: true };
+    if (!scope.ok) return { refused: `${child.name} changed files outside its write_scope: ${scope.outside.join(", ")} (the lead may pass --allow-outside <file> for each one it accepts)` };
     // Changed in the task's tree already: tracked against HEAD (staged or not) and new files.
     const local = new Set([...git(cwd, ["diff", "--name-only", "HEAD"]).split("\n"), ...git(cwd, ["ls-files", "--others", "--exclude-standard"]).split("\n")].filter(Boolean));
     const clash = changed.filter((file) => local.has(file));

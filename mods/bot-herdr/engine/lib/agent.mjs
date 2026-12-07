@@ -14,7 +14,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { slug } from "../../roster.js";
-import { DATA, accessOf, appendJsonl, ensureDir, exists, now, projectRoot, readJson, readText, store, writeJson, writeText } from "./core.mjs";
+import { DATA, accessOf, appendJsonl, compactMarkerPath, ensureDir, exists, now, projectRoot, readJson, readText, store, writeJson, writeText } from "./core.mjs";
+import * as convo from "./convo.mjs";
+import { buildHandover } from "./handover.mjs";
+import { loadOrder } from "./workorder.mjs";
 import * as team from "./team.mjs";
 import * as T from "./tasks.mjs";
 import * as P from "./plans.mjs";
@@ -80,6 +83,7 @@ export function logReply(file, entry) {
     name: entry.name ?? null,
     space: entry.space ?? (process.env.HERDR_SPACE || null),
     text: String(entry.text ?? ""),
+    thread: entry.thread !== undefined ? entry.thread : (process.env.BH_THREAD || null),
   });
   trimLog(file);
 }
@@ -257,8 +261,17 @@ function askCard(e, { address, who, cwd, say }) {
   }
 }
 
+/** What an agent run is: `main` (the Orchestrator), `sub` (a thread's lead), `panel`, `review` or `child`. */
+export function roleFor(mode, agent) {
+  if (mode === "sub" || mode === "panel" || mode === "review") return mode;
+  return mode === "lead" && agent.lead ? "main" : "child";
+}
+
+// Input that is not the user's own words: a child's report, a brief update, Main's notices, answers (logged by bh answer).
+const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake |The user answered your questions)/;
+
 /** Runs the agent until the user quits. `first`: a message to start with. */
-export async function runAgent({ word, mode = "lead", name = null, parent = null, task = null, step = null, plan = null, model = null, effort = null, depth = null, first = "" }) {
+export async function runAgent({ word, mode = "lead", name = null, parent = null, task = null, step = null, plan = null, model = null, effort = null, depth = null, first = "", thread = null }) {
   const root = projectRoot();
   const cwd = process.cwd();
   const address = process.env.HC_TERMINAL_ID || null;
@@ -278,6 +291,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     return { agent: last, known: team.team().known };
   };
   let { agent, known } = current();
+  const effectiveRole = roleFor(mode, agent);
+  const effectiveThread = thread ?? (effectiveRole === "main" ? "main" : task ?? null);
   const who = name ?? (mode === "lead" ? agent.name : slug(agent.name));
   const key = `${slug(who)}${address ? `-${fileKey(address)}` : ""}`;
   const stateFile = join(DATA, "sessions", `${key}.json`);
@@ -291,6 +306,25 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   let running = null;
   const queue = [];
   let brief = "";
+  // This turn's tool calls as one-line refs (the newest 20), and queued input that is not the user's.
+  let turnTools = [];
+  const machine = new Set();
+
+  /** One turn in this thread's conversation log; best effort, it never fails a turn. */
+  function logTurn(entry) {
+    if (!effectiveThread) return;
+    try {
+      convo.appendTurn(root, effectiveThread, { tools: [], ref: null, ...entry });
+    } catch {}
+  }
+
+  /** The input as the harness gets it: a `[bh-turn:<n>]` prefix (already logged by bh say) is taken off; the user's own words are logged once. */
+  function intake(text) {
+    const { n, text: clean } = convo.stripTurnPrefix(text);
+    const internal = machine.delete(text);
+    if (n === null && !internal && clean.trim() && !MACHINE_INPUT.test(clean)) logTurn({ role: "user", from: "You", text: clean });
+    return clean;
+  }
 
   const save = () => writeJson(stateFile, state);
   const activity = (line) => address && writeJson(join(DATA, "activity", `${fileKey(address)}.json`), { line, at: now() });
@@ -361,39 +395,24 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     return lines.length ? `## Brief update\n\n${lines.join("\n")}` : "";
   }
 
-  /** The file a finished task leaves for the Orchestrator's next turn (`bh task status done`, `bh plan task`). */
-  const pendingCompact = join(DATA, "sessions", "compact-pending.json");
+  /** The file a finished task leaves for this lead's next turn: Main's per project, a thread lead's per thread. */
+  const pendingCompact = compactMarkerPath(root, effectiveThread);
 
-  /**
-   * What a fresh conversation starts from: a task that finished ("done"), or a plan that just
-   * became a task ("planned", which starts now), followed by its steps, one line each.
-   */
+  /** What a fresh conversation starts from: the thread's handover (a Goal's next round is a cycle). */
   function handoff(marker) {
-    if (marker.kind === "goal" && marker.task) {
-      const gh = G.goalHandoff(root, marker.task);
-      if (gh) return gh;
-    }
-    const t = marker.task ? load(T.loadTask, marker.task) : null;
-    const p = marker.kind === "planned" && marker.plan ? load(P.loadPlan, marker.plan) : null;
-    const first = marker.kind === "planned"
-      ? `Previous plan ${p?.title ?? marker.plan} became task ${t?.title ?? marker.task}; it starts now.`
-      : `${t?.title ?? marker.task}: done.`;
-    return [
-      "## Handoff",
-      first,
-      ...(t?.steps ?? []).map((s) => `${s.n}. ${s.title} — ${s.status}`),
-      "Knowledge and boards hold the rest.",
-    ].join("\n");
+    const threadId = marker.task ?? effectiveThread;
+    if (!threadId) return "";
+    return buildHandover(root, { threadId, kind: marker.kind === "goal" ? "cycle" : "rotation", marker });
   }
 
   /**
    * Between tasks, before the next message: Claude Code compacts its own saved conversation
-   * headless; any other harness, or a failed compaction, starts over with a short handoff instead.
-   * Only this project's Orchestrator takes the marker: another agent the user talks to directly
-   * (`--mode lead`), or another project's Orchestrator, leaves it for its owner.
+   * headless; any other harness, or a failed compaction, starts over with a handover instead.
+   * Only a lead (Main, or a thread's Sub-Orchestrator) takes its own marker for this project: an
+   * agent the user talks to directly (`--mode lead`), a child, or another project's lead leaves it.
    */
   async function compactIfPending() {
-    if (mode !== "lead" || !agent.lead) return "";
+    if (effectiveRole !== "main" && effectiveRole !== "sub") return "";
     const marker = readJson(pendingCompact, null);
     if (!marker || marker.project !== root) return "";
     rmSync(pendingCompact, { force: true });
@@ -431,6 +450,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       project: root,
       plan: plan ?? null,
       task: task ?? null,
+      thread: effectiveThread ?? process.env.BH_THREAD ?? null,
       step: step === null ? null : Number(step),
       ...usage,
       // Only what the harness gave this turn: metrics estimates the rest and marks it estimated.
@@ -462,7 +482,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   /** The role brief, written afresh: a new conversation on this harness gets it as its prompt. */
   function writeBrief() {
     const child = task ? (load(T.loadTask, task)?.children ?? []).find((c) => c.state === "open" && c.name === who) : null;
-    brief = team.brief(agent, { mode, root, parent, task, plan, step, name: name ?? null, headless: true, worktree: child ? { path: child.path, branch: child.branch } : null });
+    const order = mode === "child" && task && name ? loadOrder(root, task, name) : null;
+    brief = team.brief(agent, { mode, root, parent, task, plan, step, name: name ?? null, headless: true, worktree: child ? { path: child.path, branch: child.branch } : null, stopIf: order?.stop_if ?? null });
     writeText(briefFile, brief);
   }
 
@@ -538,6 +559,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     const started = Date.now();
     const on = (e) => {
       if (e.kind === "tool") {
+        turnTools = [...turnTools, String(e.line ?? "")].slice(-convo.TOOLS_LIMIT);
         say(`${DIM}  · ${stripUnsafeEscapes(e.line)}${OFF}`);
         status("working", e.line);
         activity(e.line);
@@ -563,6 +585,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   }
 
   async function runTurn(text) {
+    turnTools = [];
     ({ agent, known } = current());
     agent = team.withAllowlist(agent, skillEntry());
     if (!headless(agent.harness)) {
@@ -645,6 +668,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     // Every agent's answer reaches the chat, a child's too (it also reports to its parent); toChat
     // says when a turn leaves nothing there.
     const chat = toChat(input, reply, { asked: r.asked });
+    if (chat && reply) logTurn({ role: effectiveRole === "main" || effectiveRole === "sub" ? "lead" : "worker", from: who, text: reply, tools: turnTools });
     if (address) {
       // The log first, the display copy after: a reader of the log never misses the turn the
       // `.md` already shows. A turn that ended on a question card logs that, so the chat stops
@@ -696,7 +720,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       makeBrief();
       return runTurn(`${brief}\n\nThat is your brief again (the team or what you know may have changed). Reply with one line once you have read it.`);
     }
-    return runTurn(text);
+    return runTurn(intake(text));
   }
 
   let busy = false;
@@ -741,6 +765,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
           try {
             writeJson(pendingCompact, { at: now(), project: root, kind: "goal", task: taskId, iteration: check.iteration, reason: `goal ${taskId} resumed after wait` });
           } catch {}
+          machine.add(check.prompt.replace(/^\s*\n/, "").trimEnd());
           enqueue(check.prompt);
         }
       } catch {}
@@ -795,6 +820,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     try {
       writeJson(pendingCompact, { at: now(), project: root, kind: "goal", task: stepPlan.task, iteration: stepPlan.iteration, reason: `goal ${stepPlan.task} round ${stepPlan.iteration}` });
     } catch {}
+    machine.add(stepPlan.prompt);
     queue.push(stepPlan.prompt);
   }
 
@@ -894,9 +920,12 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   if (task) process.env.BH_TASK = task;
   if (step) process.env.BH_STEP = String(step);
   if (mode === "lead") process.env.BH_LEAD = "1";
+  process.env.BH_ROLE = effectiveRole;
+  if (effectiveThread) process.env.BH_THREAD = effectiveThread;
+  else delete process.env.BH_THREAD;
   for (const sig of ["SIGTERM", "SIGHUP"]) process.on(sig, quit);
   if (tty) write(`\x1b]2;${who}\x07`);
-  if (address) team.hc(["label", address, "bot-herdr.briefed3=1", "bot-herdr.headless=1"]);
+  if (address) team.hc(["label", address, "bot-herdr.briefed3=1", "bot-herdr.headless=1", `bot-herdr.role=${effectiveRole}`, ...(effectiveThread ? [`bot-herdr.thread=${effectiveThread}`] : [])]);
   ensureDir(join(DATA, "replies"));
   header();
   if (resumed.moved) say(`${DIM}${who} is in another project now: a new conversation.${OFF}`);
@@ -904,6 +933,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   keysOn();
   if (first.trim()) {
     say(`${BOLD}›${OFF} ${first.trim()}\n`);
+    if (effectiveRole !== "main") machine.add(first); // a spawner's brief or a kickoff: not the user's words
     queue.push(first);
     drain();
   } else {

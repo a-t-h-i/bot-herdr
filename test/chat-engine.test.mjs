@@ -31,7 +31,7 @@ test("logReply appends one whole event per turn, unique ids, and trims by rename
   delete process.env.HERDR_SPACE;
   logReply(file, { text: "two" });
   const first = lines(file);
-  assert.deepEqual(Object.keys(first[0]).sort(), ["at", "id", "kind", "name", "space", "text"]);
+  assert.deepEqual(Object.keys(first[0]).sort(), ["at", "id", "kind", "name", "space", "text", "thread"]);
   assert.equal(first[0].kind, "reply");
   assert.equal(first[0].name, "Dev");
   assert.equal(first[0].space, "dev");

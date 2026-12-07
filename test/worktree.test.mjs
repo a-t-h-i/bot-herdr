@@ -25,6 +25,9 @@ const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.
 const LOG = join(tmp, "hc.jsonl");
 const STAND = join(tmp, "fake-hc.mjs");
 writeFileSync(STAND, "import { appendFileSync } from \"node:fs\";\nappendFileSync(process.env.BH_HC_LOG, JSON.stringify(process.argv.slice(2)) + \"\\n\");\n");
+// A valid Work Order: every editing spawn needs one (bh spawn --order).
+const ORDER = join(tmp, "order.json");
+writeFileSync(ORDER, JSON.stringify({ objective: "Change src.", context_refs: ["src/a.mjs"], write_scope: ["src/**"], do_not_touch: ["package.json"], steps: ["Edit src/a.mjs."], done_when: ["`node --test` passes"], wrong_looks_like: ["Editing outside src/"], stop_if: ["src/a.mjs is missing"] }));
 
 /** Runs bh with the hc stand-in, whose calls are captured. */
 const run = (args, cwd, env = {}) => {
@@ -72,7 +75,7 @@ test("a writing child gets its own worktree; a scout and a review stay in the ta
   const dir = repo();
   const task = T.newTask(dir, { request: "Worktree", steps: ["One"] });
   const base = rev(dir);
-  const d = run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "build it"], dir);
+  const d = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "build it"], dir);
   assert.equal(d.code, 0, d.err);
   assert.match(d.out, /works in its own worktree/);
   const child = T.loadTask(dir, task.id).children[0];
@@ -94,7 +97,7 @@ test("bh merge stages the child's change in the task's tree, records the stat an
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
   const task = T.newTask(dir, { request: "Merge", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--step", "1", "--name", "dev-1", "build"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--step", "1", "--name", "dev-1", "build"], dir).code, 0);
   const child = T.loadTask(dir, task.id).children[0];
   writeFileSync(join(child.path, "src", "a.mjs"), "export const a = 2;\n");
   writeFileSync(join(child.path, "src", "b.mjs"), "export const b = 1;\n");
@@ -117,7 +120,7 @@ test("bh merge refuses when the task's tree has uncommitted changes to the same 
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
   const task = T.newTask(dir, { request: "Clash", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
   const child = T.loadTask(dir, task.id).children[0];
   writeFileSync(join(child.path, "src", "a.mjs"), "export const a = 2;\n");
   writeFileSync(join(dir, "src", "a.mjs"), "export const a = 3;\n");
@@ -133,7 +136,7 @@ test("bh merge refuses a committed change it cannot merge cleanly", async () => 
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
   const task = T.newTask(dir, { request: "Conflict", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
   const child = T.loadTask(dir, task.id).children[0];
   writeFileSync(join(child.path, "src", "a.mjs"), "export const a = 2;\n");
   writeFileSync(join(dir, "src", "a.mjs"), "export const a = 9;\n");
@@ -150,8 +153,8 @@ test("a second open worktree for the same agent is refused; --drop discards one"
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
   const task = T.newTask(dir, { request: "Drop", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "one"], dir).code, 0);
-  const second = run(["spawn", "dev", "--task", task.id, "--name", "dev-2", "two"], dir);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "one"], dir).code, 0);
+  const second = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-2", "two"], dir);
   assert.equal(second.code, 1);
   assert.match(second.err, /Dev already has an open worktree dev-1: merge or drop it first/);
   const child = T.loadTask(dir, task.id).children[0];
@@ -167,7 +170,7 @@ test("bh check inside a child's worktree checks it against the child's base", as
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
   const task = T.newTask(dir, { request: "Check", steps: ["One"] });
-  assert.equal(run(["spawn", "dev", "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
+  assert.equal(run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "build"], dir).code, 0);
   const child = T.loadTask(dir, task.id).children[0];
   // A commit in the task's tree after the child started is not part of its change.
   writeFileSync(join(dir, "src", "later.mjs"), "export const later = 1;\n");

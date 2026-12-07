@@ -95,13 +95,13 @@ function writeMockup(id, qi, oi, o) {
   delete o.mockup;
 }
 
-export function ask({ title, intro = "", questions, from, fromName = null, cwd = null, plan = null }) {
+export function ask({ title, intro = "", questions, from, fromName = null, cwd = null, plan = null, thread = null }) {
   if (!questions.length) throw new Error("No questions found. Number each question (1. …) and list its options under it (- Label — meaning).");
   const id = newId("q");
   questions.forEach((q, qi) => q.options.forEach((o, oi) => {
     if (o.mockup) writeMockup(id, qi, oi, o);
   }));
-  const record = { id, title: title || "Questions", intro, questions, from, fromName, cwd, ...(plan ? { plan } : {}), status: "open", answers: null, created: now() };
+  const record = { id, title: title || "Questions", intro, questions, from, fromName, cwd, ...(plan ? { plan } : {}), thread: thread ?? null, status: "open", answers: null, created: now() };
   writeJson(join(QDIR, `${id}.json`), record);
   return record;
 }
@@ -200,6 +200,11 @@ export function answeredForProject(root) {
     .map((d) => readJson(join(QDIR, "answered", d.name)))
     .filter((q) => q && q.cwd && canonicalProjectDir(q.cwd) === project)
     .sort((a, b) => String(a.answered || a.created).localeCompare(String(b.answered || b.created)));
+}
+
+/** Answered question sets asked on one thread (`bh ask --thread`), oldest first. */
+export function answeredForThread(root, threadId) {
+  return answeredForProject(root).filter((q) => q.thread === threadId);
 }
 
 export function answer(id, answers) {
