@@ -22,6 +22,10 @@
 - In bh.mjs, parseArgs booleans are global: a new value flag whose name is already in BOOLEANS (e.g. --summary) will not consume its value; remove it from the booleans list and keep boolean callers working by flag position.
 - The Learning store lives at .bot-herdr/learn/ via store() (task worktrees share the main checkout) and is user-facing upskilling only; plans, answered questions and knowledge are read-only sources, never where lessons are written.
 - git add -- <dir>/ without -f respects negated .gitignore rules (/.bot-herdr/* + !/.bot-herdr/knowledge/) and succeeds on empty dirs; repoHistory staging in workspace.mjs relies on this.
+- Compaction markers live per lead at DATA/sessions/compact-pending/<thread>.json (or main-<sha1(project)[0:12]>.json for Main via core.mjs compactMarkerPath).
+- Per-thread conversation logs live at .bot-herdr/threads/<id>/conversation.jsonl; [bh-turn:<n>] prefixes mean bh say already logged the turn, so agent.mjs strips them without re-logging.
+- hc ls --json omits labels on returned terminals; filter labels with hc ls --label <k>=<v> --json or match leads by name/address.
+- bh check inside a ship integration worktree runs with --no-task (preventing currentTask/taskCwd redirection); .bot-herdr/ship/ship.lock is a PID claim file under withLock; projectHash(root) for DATA/events/<hash>/ lives in engine/lib/ship.mjs.
 
 ## Standards
 - team.hc never runs hc through a shell (a brief is one argument); tests stand in for hc with a script named by BH_HC
@@ -31,6 +35,7 @@
 - A PATH sg is accepted as ast-grep only when sg --version matches /^ast-grep/i, avoiding Linux shadow-utils /usr/bin/sg.
 - Node 18.20+/20.12+/22+ refuse .cmd/.bat via execFileSync without a shell (CVE-2024-27980): use resolveLocalBin in common.mjs to run JS bins via process.execPath instead of npx.cmd.
 - REST timeouts need an explicit timer racing the fetch promise alongside AbortController: injected test transports ignore signal and AbortController alone does not bound a hung response.
+- bh gate derives role strictly from BH_ROLE/BH_AGENT when either env var is set (never self-declared --from); Gate 3 trusts gate.from only on legacy gates with no role.
 
 ## Decisions
 - Agent conversation state files under DATA keep their names; a root field in the state resets the session when the project changes (resumeState), so pre-change sessions survive.
