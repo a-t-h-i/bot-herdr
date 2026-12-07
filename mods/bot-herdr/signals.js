@@ -33,9 +33,6 @@ export const RESUME_MS = 10 * 60000;
  */
 export const OPEN_COUNTS = "bot-herdr.open-questions";
 
-/** Home's needs-you snapshot `{ count, ids }`, kept beside OPEN_COUNTS so polls never clobber it. */
-export const HOME_NEEDS = "bot-herdr.home-needs";
-
 /**
  * Open questions split where the tabs show them: those asked for a plan go to the Plans tab, the
  * rest to the Chat.
@@ -48,25 +45,6 @@ export function openCounts(list) {
     else chat++;
   }
   return { chat, plans };
-}
-
-/** Total items that need you from a `bh home --json` payload. */
-export function needsYouCount(home) {
-  const header = Number(home?.header?.needsYou);
-  if (Number.isFinite(header) && header >= 0) return header;
-  return Array.isArray(home?.needsYou) ? home.needsYou.length : 0;
-}
-
-/** Stable ids of a `bh home` payload's needs-you items, to detect newly arrived ones. */
-export function needsYouIds(home) {
-  if (!Array.isArray(home?.needsYou)) return [];
-  return home.needsYou.map((n, i) => `${n?.kind ?? "need"}:${n?.thread ?? ""}:${n?.ref ?? n?.title ?? i}`);
-}
-
-/** Merges Home's needs-you total into an `OPEN_COUNTS` object without dropping chat/plans. */
-export function withHomeCount(counts, home) {
-  const n = Math.max(0, Number(home) || 0);
-  return { chat: Number(counts?.chat) || 0, plans: Number(counts?.plans) || 0, home: n };
 }
 
 /**

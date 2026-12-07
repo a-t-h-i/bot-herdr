@@ -206,8 +206,8 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   assert.doesNotMatch(viewCodeOnly, /\bIntl\b/, "learningview.js must never use Intl");
 
   const pagesSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "pages.js"), "utf8");
-  const order = ['id: "home"', 'id: "threads"', 'id: "agents"', 'id: "library"', 'id: "settings"'].map((needle) => pagesSrc.indexOf(needle));
-  assert.ok(order.every((at) => at > -1), "pages.js must register Home, Threads, Agents, Library and Settings");
+  const order = ['id: "chat"', 'id: "tasks"', 'id: "goals"', 'id: "library"', 'id: "settings"'].map((needle) => pagesSrc.indexOf(needle));
+  assert.ok(order.every((at) => at > -1), "pages.js must register Chat, Tasks, Goals, Library and Settings");
   assert.deepEqual([...order].sort((a, b) => a - b), order, "pages.js registers the five destinations in top-bar order");
 
   // The Knowledge | Learning | Scripts | Issues sub-tabs live in Library now, learning right after
@@ -226,8 +226,8 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).reduce((a, c) => a || find(c, id), null));
   assert.equal(find(layout, "tabs"), null, "the top-bar tabs strip is gone");
   assert.equal(find(layout, "switch").window_drag, true, "the five destinations fill the top bar");
-  assert.deepEqual(find(layout, "pages").children.map((c) => c.id), ["home", "threads", "agents", "library", "settings"]);
-  assert.equal(find(layout, "pages").active, "home", "Home opens by default");
+  assert.deepEqual(find(layout, "pages").children.map((c) => c.id), ["chat", "tasks", "goals", "library", "settings"]);
+  assert.equal(find(layout, "pages").active, "chat", "Chat opens by default");
   assert.deepEqual(find(layout, "stage").children.map((c) => c.id), ["pages", "terminals"], "Agents › Terminals is herdr's own pane stage");
   assert.deepEqual(find(layout, "status").content, { mod: "bot-herdr", props: { view: "status" } }, "the status bar is the mod's own slim bar");
   assert.match(mainSrc, /status:\s*StatusBar/, "main.js must register the status bar view");

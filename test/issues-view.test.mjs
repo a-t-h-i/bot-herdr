@@ -235,7 +235,7 @@ test("static security & GPUI guards on issues.js, layout, and registration", () 
   const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).reduce((a, c) => a || find(c, id), null));
   assert.equal(find(layout, "switch").window_drag, true, "the top bar's destinations fill the bar");
   const pageIds = find(layout, "pages").children.map((c) => c.id);
-  assert.deepEqual(pageIds, ["home", "threads", "agents", "library", "settings"], "the Issues browser lives in Library › Issues");
+  assert.deepEqual(pageIds, ["chat", "tasks", "goals", "library", "settings"], "the Issues browser lives in Library › Issues");
   const librarySrc = readFileSync(join(ROOT, "mods", "bot-herdr", "library.js"), "utf8");
   assert.match(librarySrc, /id: "issues"/, "library.js must register the Issues sub-tab");
 });

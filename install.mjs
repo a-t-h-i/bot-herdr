@@ -38,7 +38,8 @@ export function resolveHerdrAppBin() {
 
 const hasHomePage = (text) => String(text ?? "").includes('"id": "home"');
 
-// Layouts written before the redesign (a "home" page is what marks one): these helpers merged the
+// Layouts written before the first redesign (its "home" page is what marked one; the shipped
+// layout has none now, so shouldMigrateRedesignLayout is false for it): these helpers merged the
 // pages the redesign added into an installed layout, and a layout from that era may still be on a
 // machine. `runInstall` now ships the whole structure through `installLayout`/`migrateLayout`, so
 // they stay exported for those older layouts (and the tests that pin their behaviour).
@@ -272,12 +273,13 @@ async function runInstall() {
 
 // ── The redesign's layout migration ───────────────────────────────────────────────────────
 //
-// The redesign's layout holds five destinations — Home, Threads, Agents (Fleet | Terminals),
-// Library (Knowledge | Learning | Scripts | Issues) and Settings behind the gear, with Usage
-// inside it — where the old one held eleven (the page tabs, Orchestrator, Files, Changes and
-// Metrics). `migrateLayout(old, target)` maps an installed layout onto the shipped one without
-// losing anything the person chose: their theme and window keys, the sizes of the nodes both
-// layouts share, the active page when the redesign kept it, and any page of their own that the
+// The redesign's layout holds five destinations — Chat, Tasks, Goals, Library (Knowledge |
+// Learning | Scripts | Issues) and Settings behind the gear, with Usage inside it — where the
+// old one held eleven (the page tabs, Orchestrator, Files, Changes and Metrics) and the first
+// redesign held Home, Threads and Agents. `migrateLayout(old, target)` maps an installed layout
+// onto the shipped one without losing anything the person chose: their theme and window keys, the
+// sizes of the nodes both layouts share, the active page when the redesign kept it (Home and
+// Threads open the chat, Agents opens Tasks), and any page of their own that the
 // redesign does not replace. The installed file is backed up first (timestamped) by `backupLayout`.
 
 /** Window choices a person makes, carried over as they are: a migration is not a restyle. */
@@ -289,7 +291,7 @@ const APPEARANCE_KEYS = ["theme", "titlebar", "toast", "traffic_lights", "backgr
 const SHARED_SIZES = ["sidebar", "brand", "sidebar-lists", "spaces", "sidebar-footer", "topbar", "panel", "status"];
 
 /** The old destinations the redesign replaces: its new pages hold what these held. */
-const LEGACY_PAGES = new Set(["home", "chat", "tasks", "plans", "issues", "knowledge", "learning", "scripts", "metrics", "usage", "settings", "approvals", "review", "files", "changes", "agents", "library", "terminals"]);
+const LEGACY_PAGES = new Set(["home", "threads", "chat", "tasks", "plans", "issues", "knowledge", "learning", "scripts", "metrics", "usage", "settings", "approvals", "review", "files", "changes", "agents", "library", "terminals"]);
 
 /** A deep copy of layout JSON, so neither layout keeps a reference the other can change. */
 const cloneLayout = (value) => JSON.parse(JSON.stringify(value));
@@ -345,13 +347,17 @@ function carryOwnPages(target, old) {
   return true;
 }
 
-/** Keeps the page the person was on, when the redesign still has it; else the redesign's own. */
+/** Where an old page's work lives now: Home and Threads became the chat, Agents became Tasks. */
+const MOVED_PAGES = { home: "chat", threads: "chat", agents: "tasks" };
+
+/** Keeps the page the person was on (or where it moved), when the redesign has it; else the redesign's own. */
 function carryActivePage(target, old) {
   const next = findNode(target, "pages");
-  const previous = findNode(old, "pages");
-  if (!next || !previous?.active || next.active === previous.active) return false;
-  if (!next.children?.some((child) => child?.id === previous.active)) return false;
-  next.active = previous.active;
+  const active = findNode(old, "pages")?.active;
+  const page = MOVED_PAGES[active] ?? active;
+  if (!next || !page || next.active === page) return false;
+  if (!next.children?.some((child) => child?.id === page)) return false;
+  next.active = page;
   return true;
 }
 

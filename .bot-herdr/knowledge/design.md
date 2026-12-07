@@ -16,6 +16,7 @@
 - bhJson(args) appends --json itself; never pass it.
 - gpui-kit.d.ts supports role('switch'), role('status'), accessibility_label, aria_selected, aria_level, and aria_active_descendant (no aria_checked).
 - work.js split tabs drop outer pb/overflow_y_scroll and size split panes to height - PAGE_CHROME - stripH for single-scroll; use openTerminal(address) from pages.js to jump to a live terminal.
+- sendFromChat() writes a bounded monotonic queue to shared(OUTGOING) without calling showPage('chat'); Chat drains OUTGOING from poll(), a 300ms timer, and renderFrame() so cross-page sends work while Chat is hidden in the pages stack.
 
 ## Standards
 - When reusing the Composer for non-chat sends (e.g. plan comments), override send but reset input/files/pane state or the composer sticks (chosen by Design)
@@ -28,6 +29,8 @@
 - agentBadge(c, name, size) in railview.js is the one agent badge (rail row, child group, tracker step).
 - A new page needs an entry in pages.js PAGES, a view in main.js VIEWS, a stack child in layouts/bot-herdr.json, and install.mjs's old-layout check must look for the newest page id.
 - Metrics cards: c.fill, 1px c.edge, SIZE.radius, 14px padding and gap; daily bars 44px tallest; More tab labelled "More ▾" with openPick (chosen by Design)
+- Work pages: openThread(id) routes by THREAD_KINDS (cached by WorkPage on list load), never by id prefix; openWork(kind, id) + OPEN_WORK opens a task or goal.
+- Composer element ids are prefixed via this.id() with -key; every Composer instance must pass a distinct key (Chat main, work pages their view, pageComposer pageN) and cx.bind_keys is guarded by module-level keysBound.
 
 ## Decisions
 - Knowledge cards: no coloured side stripe; the agent is marked by its dot and name only (the user's choice, 2026-11-11).

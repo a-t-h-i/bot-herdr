@@ -244,7 +244,7 @@ export class Switch {
       landed = true;
       cx.timer.after(1, () => showPage("chat"));
     }
-    // ctrl+shift+m (keys.json: "bot-herdr.focus") opens Threads and puts the keyboard in it;
+    // ctrl+shift+m (keys.json: "bot-herdr.focus") opens the Chat and puts the keyboard in it;
     // ctrl+. (keys.json: "bot-herdr.goal") pauses or resumes the current goal.
     cx.spawn(async (cx) => {
       for (;;) {
@@ -258,27 +258,27 @@ export class Switch {
     });
   }
 
-  /** Ctrl+.: pause or resume the in-flight goal (the fleet's goals from `bh home`); resume wakes the Orchestrator. */
+  /** Ctrl+.: pause or resume the in-flight goal (the active goals from `bh nav`); resume wakes the Orchestrator. */
   async goal(cx) {
-    const got = await bhJson(["home"], { cwd: projectDir() });
-    const g = (got?.fleet?.goals ?? []).find((x) => x?.task && !x.stopped && x.state !== "reached" && x.state !== "done");
+    const got = await bhJson(["nav"], { cwd: projectDir() });
+    const g = (got?.activeGoals ?? []).find((x) => x?.id && !["reached", "done", "resolved", "archived"].includes(x.state));
     if (!g) return;
-    const resume = Boolean(g.paused || g.state === "paused");
+    const resume = g.state === "paused";
     cx.spawn(async (cx) => {
-      const r = await bh(["goal", resume ? "resume" : "pause", g.task, "--json"], { cwd: projectDir() });
-      if (resume && r.code === 0) wakeGoal({ id: g.task, title: g.title });
+      const r = await bh(["goal", resume ? "resume" : "pause", g.id, "--json"], { cwd: projectDir() });
+      if (resume && r.code === 0) wakeGoal({ id: g.id, title: g.title });
       cx.notify();
     });
   }
 
-  /** A tab, space or agent was picked outside Threads: show herdr's terminals (Agents › Terminals). */
+  /** A tab, space or agent was picked outside the Chat: show herdr's terminals. */
   follow(cx) {
     const f = focused();
     const where = f ? `${f.space}:${f.tab}` : null;
     const before = this.where;
     this.where = where;
     if (before === null || where === null || where === before) return;
-    if (activePage() !== "threads") return;
+    if (activePage() !== "chat") return;
     if (Date.now() - Number(shared(HOLD) ?? 0) < HOLD_MS) return;
     cx.timer.after(1, () => showPage("terminals"));
   }
@@ -315,7 +315,7 @@ export class Switch {
 }
 
 /** The bar's one word per place. */
-const PLACE_TITLES = { chat: "Chat", home: "Home", threads: "Threads", agents: "Agents", terminals: "Terminals", library: "Library", settings: "Settings" };
+const PLACE_TITLES = { chat: "Chat", tasks: "Tasks", goals: "Goals", terminals: "Terminals", library: "Library", settings: "Settings" };
 
 /** Terminals: one pane, or the running agents side by side. */
 function toggleTile() {

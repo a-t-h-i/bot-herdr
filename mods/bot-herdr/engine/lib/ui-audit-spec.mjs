@@ -598,7 +598,6 @@ function pageCoverage(spec, { error, accent }) {
 export const FEATURES = [
   { id: "threads", label: "Threads per task", markers: [/^bh-thread-/, /^bh-threads/] },
   { id: "goalRow", label: "Goal row", markers: [/^bh-goal-row/, /^bh-goal-strip/] },
-  { id: "homeNeedsYou", label: "Home: needs you + fleet", markers: [/^bh-home-needs/, /^bh-home-row-/] },
   { id: "liveSummary", label: "One-line live summary per row", markers: [/^bh-row-summary/] },
   { id: "peek", label: "Peek, inline reply, number-key answers", markers: [/^bh-peek/, /^bh-answer-card/] },
   { id: "approvalCard", label: "Three-choice approval card", markers: [/^bh-approval/] },

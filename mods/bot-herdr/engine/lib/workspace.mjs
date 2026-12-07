@@ -86,17 +86,33 @@ function excludeWorktrees(git, top, root) {
   }
 }
 
-const HISTORY_LINE = ".bot-herdr/";
-const HISTORY_LINES = new Set([".bot-herdr", ".bot-herdr/", "/.bot-herdr", "/.bot-herdr/"]);
-const HISTORY_PATHS = [".bot-herdr", ".gitignore"];
+const DATA_LINE = "/data/bot-herdr/";
+const KNOWLEDGE_BLOCK = ["# bot-herdr runtime state (never commit)", DATA_LINE, "/.bot-herdr/*", "!/.bot-herdr/knowledge/", "/.bot-herdr/knowledge/*", "!/.bot-herdr/knowledge/*.md"];
+const IGNORE_ALL_BLOCK = [".bot-herdr/"];
+const HISTORY_LINES = [".bot-herdr", ".bot-herdr/", "/.bot-herdr", "/.bot-herdr/"];
+const HISTORY_PATHS = [".bot-herdr/knowledge", ".gitignore"];
+/** What a flip may commit: all of .bot-herdr, so untracking legacy runtime files is committed too. */
+const HISTORY_SCOPE = [".bot-herdr", ".gitignore"];
+const HISTORY_BLOCKS = {
+  knowledge: { lines: KNOWLEDGE_BLOCK, strip: new Set([...KNOWLEDGE_BLOCK, ...HISTORY_LINES]) },
+  // keeps the user's /data/bot-herdr/ rule: only the knowledge block re-adds it
+  "ignore-all": { lines: IGNORE_ALL_BLOCK, strip: new Set([...KNOWLEDGE_BLOCK, ...HISTORY_LINES].filter((l) => l !== DATA_LINE)) },
+};
 
-/** Adds the canonical `.bot-herdr/` line to the .gitignore (creating it) when `want`, else removes any history rule; true when changed. */
-function setHistoryEntry(file, want) {
+/**
+ * Writes the .gitignore's bot-herdr block for `mode` ("knowledge": only knowledge/*.md is tracked;
+ * "ignore-all": all of .bot-herdr/ is ignored), dropping any earlier bot-herdr block or legacy
+ * `.bot-herdr` rule and keeping every other rule; true when the file changed.
+ */
+function setHistoryBlock(file, mode) {
+  const { lines, strip } = HISTORY_BLOCKS[mode];
   const current = existsSync(file) ? readFileSync(file, "utf8") : "";
-  const has = current.split("\n").some((l) => HISTORY_LINES.has(l.trim()));
-  if (want === has) return false;
-  const rest = current.split("\n").filter((l) => !HISTORY_LINES.has(l.trim())).join("\n");
-  const next = want ? `${current}${current && !current.endsWith("\n") ? "\n" : ""}${HISTORY_LINE}\n` : rest.trim() ? rest : "";
+  const eol = current.includes("\r\n") ? "\r\n" : "\n";
+  const rest = current.split(/\r?\n/).filter((l) => !strip.has(l.trim()));
+  while (rest.length && !rest.at(-1).trim()) rest.pop();
+  const gap = mode === "knowledge" && rest.length ? [""] : [];
+  const next = [...rest, ...gap, ...lines, ""].join(eol);
+  if (next === current) return false;
   writeFileSync(file, next);
   return true;
 }
@@ -142,13 +158,13 @@ function commitHistory(git, top, message, already, stage) {
   try {
     seedIndex(git, top, scoped);
     stage(scoped);
-    if (!scoped(["diff", "--cached", "--name-only", "--", ...HISTORY_PATHS])) return { committed: null, pushed: false, note: already };
+    if (!scoped(["diff", "--cached", "--name-only", "--", ...HISTORY_SCOPE])) return { committed: null, pushed: false, note: already };
     commitIndex(scoped, message);
   } finally {
     rmSync(index, { force: true });
     rmSync(`${index}.lock`, { force: true });
   }
-  git(top, ["reset", "-q", "--", ...HISTORY_PATHS]);
+  git(top, ["reset", "-q", "--", ...HISTORY_SCOPE]);
   const committed = git(top, ["rev-parse", "HEAD"]);
   if (!git(top, ["remote"])) return { committed, pushed: false, note: "committed; no remote to push to" };
   return pushHistory(git, top, committed);
@@ -165,22 +181,32 @@ function headTracksHistory(git, top) {
 
 function untrackHistory(git, top) {
   const ignore = join(top, ".gitignore");
-  const changed = setHistoryEntry(ignore, true);
+  const changed = setHistoryBlock(ignore, "ignore-all");
   if (!changed && !headTracksHistory(git, top)) return { committed: null, pushed: false, note: "already excluded" };
   return commitHistory(git, top, "Keep bot-herdr's repo history out of git", "already excluded", (scoped) => {
-    if (scoped(["ls-files", "--", ".bot-herdr"])) scoped(["rm", "-r", "-q", "--cached", "--", ".bot-herdr"]);
-    if (existsSync(ignore)) scoped(["add", ".gitignore"]);
+    untrackIndexed(scoped);
+    if (existsSync(ignore)) scoped(["add", "--", ".gitignore"]);
   });
 }
 
+/** Drops every .bot-herdr path from the (temp) index; the files stay on disk. */
+function untrackIndexed(scoped) {
+  if (scoped(["ls-files", "--", ".bot-herdr"])) scoped(["rm", "-r", "-q", "--cached", "--", ".bot-herdr"]);
+}
+
+/**
+ * Tracks only `.bot-herdr/knowledge/*.md`: legacy runtime files leave the index, then a plain
+ * `git add` (never -f) stages the knowledge folder through the .gitignore's knowledge block.
+ */
 function trackHistory(git, top) {
   const ignore = join(top, ".gitignore");
-  const changed = setHistoryEntry(ignore, false);
-  const present = existsSync(join(top, ".bot-herdr"));
-  if (!present && !changed) return { committed: null, pushed: false, note: "nothing to track" };
-  const specs = [...(present ? [".bot-herdr", ":(exclude).bot-herdr/worktrees"] : []), ...(existsSync(ignore) ? [".gitignore"] : [])];
+  const changed = setHistoryBlock(ignore, "knowledge");
+  const knowledge = existsSync(join(top, ".bot-herdr", "knowledge"));
+  if (!changed && !knowledge && !headTracksHistory(git, top)) return { committed: null, pushed: false, note: "nothing to track" };
   return commitHistory(git, top, "Track bot-herdr's repo history in git", "already tracked", (scoped) => {
-    if (specs.length) scoped(["add", "-f", "--", ...specs]);
+    untrackIndexed(scoped);
+    if (existsSync(ignore)) scoped(["add", "--", ".gitignore"]);
+    if (knowledge) scoped(["add", "--", ".bot-herdr/knowledge/"]);
   });
 }
 
@@ -195,7 +221,8 @@ function mergeInProgress(git, top) {
 }
 
 /**
- * Settings → Repo history: keeps the project's `.bot-herdr/` in git (`on`) or out of it (`off`),
+ * Settings → Repo history: keeps the project's `.bot-herdr/knowledge/*.md` in git (`on`) or all of
+ * `.bot-herdr/` out of it (`off`),
  * with one commit, pushed when the repository has a remote. Never throws: a failure is one line.
  */
 export function applyRepoHistory({ root, on, git = runGit }) {

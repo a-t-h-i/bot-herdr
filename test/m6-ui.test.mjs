@@ -53,7 +53,7 @@ import { KEYMAP, collisions } from "../mods/bot-herdr/keymap.js";
 
 const { approvalAnswerError } = await import("../mods/bot-herdr/peek.js");
 const { composerIsFolded } = await import("../mods/bot-herdr/composer.js");
-const { entryIsOpen, toggleEntryOpen } = await import("../mods/bot-herdr/threads.js");
+const { entryIsOpen, toggleEntryOpen } = await import("../mods/bot-herdr/workpage.js");
 
 test("approval card choices, key mapping, filtering by task, and command args", () => {
   assert.deepEqual(APPROVAL_CHOICES.map((c) => c.id), ["once", "project", "deny"]);
@@ -156,7 +156,7 @@ test("Summary / Normal / Verbose view modes: default, cycling, filtering and key
   assert.equal(filterConversation(entries, "verbose").length, 7);
   assert.equal(threadSummary({ summary: { text: "First line.\nSecond line." } }), "First line.");
 
-  assert.ok(KEYMAP.some((r) => r.context === "threads" && r.keys.includes("V")), "v key is listed in keymap.js");
+  assert.ok(KEYMAP.some((r) => r.context === "work" && r.keys.includes("V")), "v key is listed in keymap.js");
   assert.deepEqual(collisions(), []);
 });
 

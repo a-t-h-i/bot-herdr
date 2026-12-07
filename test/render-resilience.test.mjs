@@ -409,15 +409,14 @@ test("fuzz the M4b view models (threads, conversation, plan, steps, changes, goa
 
 test("the M4b views draw through their render-safe boundary and read data only through threadview.js", () => {
   const src = (name) => readFileSync(join(ROOT, "mods", "bot-herdr", name), "utf8");
-  const threads = src("threads.js");
-  assert.match(threads, /safeRender\(part, cx/, "threads.js draws its list, chat and thread pages inside safeRender");
-  assert.match(threads, /safeRender\(this\.chat, cx/, "the Orchestrator's chat draws inside its own boundary");
-  assert.match(threads, /from "\.\/threadview\.js"/);
+  const work = src("workpage.js");
+  assert.match(work, /safeRender\(part, cx/, "workpage.js draws its list and thread pages inside safeRender");
+  assert.match(work, /from "\.\/threadview\.js"/);
   assert.match(src("peek.js"), /peekModel\(/, "the peek reads bh thread peek through peekModel");
   assert.match(src("statusbar.js"), /statusModel\(/, "the status bar reads herdr through statusModel");
   const pure = src("threadview.js");
   assert.equal(/from\s+["'](?:gpui-kit|gpui-base|herdr)["']/.test(pure), false, "threadview.js stays pure");
-  for (const name of ["threads.js", "peek.js", "statusbar.js", "threadview.js"]) {
+  for (const name of ["workpage.js", "peek.js", "statusbar.js", "threadview.js"]) {
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src(name)), false, `${name}: tokens only, no hex colours`);
   }
 });

@@ -21,6 +21,7 @@
 - engine/lib/core.mjs store() strips /.bot-herdr/worktrees/<name>, so bh run inside a task worktree reads and writes the main checkout's .bot-herdr store.
 - In bh.mjs, parseArgs booleans are global: a new value flag whose name is already in BOOLEANS (e.g. --summary) will not consume its value; remove it from the booleans list and keep boolean callers working by flag position.
 - The Learning store lives at .bot-herdr/learn/ via store() (task worktrees share the main checkout) and is user-facing upskilling only; plans, answered questions and knowledge are read-only sources, never where lessons are written.
+- git add -- <dir>/ without -f respects negated .gitignore rules (/.bot-herdr/* + !/.bot-herdr/knowledge/) and succeeds on empty dirs; repoHistory staging in workspace.mjs relies on this.
 
 ## Standards
 - team.hc never runs hc through a shell (a brief is one argument); tests stand in for hc with a script named by BH_HC

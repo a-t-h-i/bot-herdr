@@ -68,12 +68,13 @@ Goals (autonomous verification loops)
   bh goal propose-amend <task> --criterion ID --action edit|drop|add [--text T] --reason R
   bh goal approve-amend|reject-amend <task>  (the user's to approve or reject)
 
-Redesign foundation (Home and Threads are real; approvals and review land with M6)
+Redesign foundation (nav and Threads are real; approvals and review land with M6)
   bh ui-audit [--json] [--page P] [--theme T] [--shots DIR] [--baseline write] [--a11y FILE]
                                   the design-language audit: renders every page headless, counts
                                   the Fix table, checks all 16 themes' contrast, records the
                                   baseline (exit 0 whenever the audit ran; pass:false is a result)
-  bh home [--json]                Home: what needs you, then review, the fleet, today's spend
+  bh nav [--json]                 the nav's counts: open tasks and Goals, Goals in play, what
+                                  needs you, today's spend
   bh thread list|show|peek|summary [<id>] [--json]
                                   one task is one thread: state, agents, steps, conversation,
                                   plan, changes, and the one-line live summary (peek: output,
@@ -1064,9 +1065,9 @@ async function main(argv) {
       return runUiAuditCli({ root, sub, args, flags, out });
     }
 
-    case "home": {
-      const { runHomeCli } = await import("./lib/home.mjs");
-      return runHomeCli({ root, sub, args, flags, out });
+    case "nav": {
+      const { runNavCli } = await import("./lib/nav.mjs");
+      return runNavCli({ root, sub, args, flags, out });
     }
 
     case "thread": {

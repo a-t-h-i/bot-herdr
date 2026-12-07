@@ -15,19 +15,15 @@ export function row(context, keys, action) {
 export const KEYMAP = [
   row("global", ["Ctrl+Shift+P"], "Command palette (herdr's own binding)"),
   row("global", ["Ctrl+."], "Pause or resume the current goal"),
-  row("views", ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6"], "Chat, Home, Agents, Terminals, Library, Settings: the sidebar's order (in bot-herdr views)"),
+  row("views", ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5"], "Chat, Tasks, Goals, Terminals, Library: the sidebar's order (in bot-herdr views)"),
   row("views", ["?"], "Show this map (in bot-herdr views)"),
-  row("home", ["J", "K", "Home", "End"], "Move the pick through the rows"),
-  row("home", ["Space"], "Peek the picked row"),
-  row("home", ["Enter"], "Open the picked row"),
-  row("threads", ["J", "K", "Home", "End"], "Move the pick through the list"),
-  row("threads", ["Space"], "Peek the picked row"),
-  row("threads", ["Enter"], "Open the picked row"),
-  row("threads", ["Esc"], "Close the peek, then go back"),
-  row("threads", ["1", "2", "3", "4", "5", "6", "7", "8", "9"], "Pick an option on a question card"),
-  row("threads", ["V"], "Cycle Summary, Normal and Verbose"),
-  row("threads", ["Ctrl+Enter"], "Send or steer the composer"),
-  row("agents", ["J", "K", "Space", "Enter"], "Move, peek and open the fleet"),
+  row("work", ["J", "K", "Home", "End"], "Move the pick through the list"),
+  row("work", ["Space"], "Peek the picked row"),
+  row("work", ["Enter"], "Open the picked row"),
+  row("work", ["Esc"], "Close the peek, then go back"),
+  row("work", ["1", "2", "3", "4", "5", "6", "7", "8", "9"], "Pick an option on a question card"),
+  row("work", ["V"], "Cycle Summary, Normal and Verbose"),
+  row("work", ["Ctrl+Enter"], "Send or steer the composer"),
 ];
 
 /** The table entries of a map: hostile junk answers as no entries. */

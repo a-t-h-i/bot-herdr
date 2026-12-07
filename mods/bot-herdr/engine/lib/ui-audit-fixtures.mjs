@@ -402,34 +402,6 @@ const PEEK = {
   replyTarget: { name: "qa-1", address: "t9r" },
 };
 
-/** `bh home --json`: what needs you (ranked), the reviews, the fleet and today's spend. */
-const HOME = {
-  command: "home",
-  at: NOW,
-  header: { running: 3, needsYou: 5, text: "3 running · 5 need you" },
-  needsYou: [
-    { kind: "question", thread: TASK_ONE.id, ref: "comment c3", title: "Which selection style should the filter chips use?", text: "The board and the chips disagree; pick one.", from: "You", at: "2026-11-21T19:40:00.000Z" },
-    { kind: "blocker", thread: TASK_TWO.id, ref: "step 4", title: "Antigravity is offline", text: "QA cannot start until the harness answers.", from: "qa-1", at: "2026-11-21T19:20:00.000Z" },
-    { kind: "approval", thread: TASK_ONE.id, ref: APPROVAL_ONE.id, title: "Allow once: run the test suite", text: "Dev asked to run npm test.", from: "dev-m1", at: NOW },
-    { kind: "issue", thread: null, ref: "#1", title: "Error message shows up in chat tab", text: "An untriaged GitHub issue.", from: null, at: "2026-11-19T10:00:00.000Z" },
-    { kind: "review", thread: TASK_ONE.id, ref: "step 3", title: "Quiet pass ready for review", text: "QA is reading the M3 diff.", from: "dev-m3", at: "2026-11-21T19:50:00.000Z" },
-  ],
-  review: [THREAD_ROW],
-  fleet: {
-    agents: [
-      { name: "dev-m1", address: "t7a", harness: "pi", state: "working", status: "working", summary: "Editing filters.ts", at: NOW, task: TASK_ONE.id, cwd: "/tmp/bot-herdr" },
-      { name: "dev-m3", address: "t10z", harness: "claude", state: "needsYou", status: "blocked", summary: "Waiting on the selection style answer", at: "2026-11-21T19:45:00.000Z", task: TASK_ONE.id, cwd: "/tmp/bot-herdr" },
-      { name: "qa-1", address: "t9r", harness: "opencode", state: "idle", status: "idle", summary: "M3 review is queued", at: "2026-11-21T19:10:00.000Z", task: TASK_ONE.id, cwd: "/tmp/bot-herdr" },
-    ],
-    goals: [
-      { task: TASK_ONE.id, title: "Redesign the task board", status: "running", state: "working", passed: 2, total: 6, iteration: 1, maxSpendUsd: 40, spendUsd: 1.32, summary: "M1 audit is green; the tokens come next." },
-      { task: TASK_TWO.id, title: "Answer the plan question", status: "waiting", state: "paused", passed: 0, total: 2, iteration: 0, maxSpendUsd: 15, spendUsd: 0.21, summary: "Paused until the plan question is answered." },
-    ],
-  },
-  spendToday: { window: "today", turns: 5, costUsd: 1.8236, tokens: 58265717, minutes: 118.5 },
-  skipped: [],
-};
-
 /** `bh scripts list --json`: a project script among the built-ins. */
 const SCRIPTS = [
   { name: "check_changed", file: "/mods/bot-herdr/engine/scripts/check_changed.mjs", source: "built-in", purpose: "typecheck and lint only what changed on this branch", usage: "node {script} [files…] [--base <ref>]" },
@@ -445,16 +417,12 @@ const RESILIENCE = { config: { autonomy: "guarded", fallbacks: [], guardrails: {
  * they replaced — still rendered, so a page the navigation drops keeps its coverage until the
  * thread view lands. */
 export const AUDIT_PAGES = [
-  { id: "home", props: { view: "home" } },
-  { id: "threads", props: { view: "threads" } },
-  { id: "thread-chat", props: { view: "threads" } },
-  { id: "thread-conversation", props: { view: "threads" } },
-  { id: "thread-plan", props: { view: "threads" } },
-  { id: "thread-steps", props: { view: "threads" } },
-  { id: "thread-changes", props: { view: "threads" } },
-  { id: "peek", props: { view: "threads" } },
-  { id: "agents-fleet", props: { view: "agents" } },
-  { id: "agents-terminals", props: { view: "agents", sub: "terminals" } },
+  { id: "threads", props: { view: "tasks" } },
+  { id: "thread-conversation", props: { view: "tasks" } },
+  { id: "thread-plan", props: { view: "tasks" } },
+  { id: "thread-steps", props: { view: "tasks" } },
+  { id: "thread-changes", props: { view: "tasks" } },
+  { id: "peek", props: { view: "tasks" } },
   { id: "library-knowledge", props: { view: "library", sub: "knowledge" } },
   { id: "library-learning", props: { view: "library", sub: "learning" } },
   { id: "library-scripts", props: { view: "library", sub: "scripts" } },
@@ -473,18 +441,12 @@ export const AUDIT_PAGES = [
   { id: "switch", props: { view: "switch" } },
 ];
 
-const DATA = { tasks: [TASK_ONE, TASK_TWO], detail: TASK_DETAIL, plans: PLANS, plan: PLAN, issues: ISSUES, kinds: KINDS, knowAll: KNOW_ALL, lessons: LESSONS, metrics: METRICS, home: HOME, threads: THREADS, threadShow: THREAD_SHOW, approvals: APPROVALS, reviewDiffs: REVIEW_DIFFS, reviewComments: REVIEW_COMMENTS, goalProgress: GOAL_PROGRESS, peek: PEEK, scripts: SCRIPTS, known: KNOWN, access: ACCESS, classifier: CLASSIFIER, resilience: RESILIENCE };
+const DATA = { tasks: [TASK_ONE, TASK_TWO], detail: TASK_DETAIL, plans: PLANS, plan: PLAN, issues: ISSUES, kinds: KINDS, knowAll: KNOW_ALL, lessons: LESSONS, metrics: METRICS, threads: THREADS, threadShow: THREAD_SHOW, approvals: APPROVALS, reviewDiffs: REVIEW_DIFFS, reviewComments: REVIEW_COMMENTS, goalProgress: GOAL_PROGRESS, peek: PEEK, scripts: SCRIPTS, known: KNOWN, access: ACCESS, classifier: CLASSIFIER, resilience: RESILIENCE };
 
 /** The seed lines one page needs after its view initialises, before the first render. */
 const SEEDS = {
-  home: `page.data = DATA.home;
-  page.loading = false;
-  page.failed = false;`,
   threads: `page.data = DATA.threads;
   page.failed = false;`,
-  "thread-chat": `page.data = DATA.threads;
-  page.failed = false;
-  page.opened = "orchestrator";`,
   "thread-conversation": `page.data = DATA.threads;
   page.failed = false;
   page.opened = DATA.threadShow.id;
@@ -530,9 +492,6 @@ const SEEDS = {
   page.pick = 1;
   page.peek.target = { kind: "thread", id: DATA.peek.id };
   page.peek.answer = DATA.peek;`,
-  "agents-fleet": `page.data = DATA.home;
-  page.loading = false;
-  page.failed = false;`,
   "library-knowledge": `page.body.dir = projectDir();
   page.body.kinds = DATA.kinds;
   page.body.knowAll = DATA.knowAll;

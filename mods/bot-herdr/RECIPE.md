@@ -1,10 +1,9 @@
 # bot-herdr
 
 A calm control room for a team of coding agents. The person opens it on **Chat**: the
-Orchestrator's conversation and the composer. One sidebar is how they move: **Chat**, **Home**
-(what needs them on top, reviews, running agents and Goals, today's spend), **Agents** (the
-fleet), **Terminals** (herdr's own panes), **Library** (knowledge, lessons, scripts, GitHub
-issues), then their **threads** (every task and plan, what needs them first) and **Settings** at
+Orchestrator's conversation and the composer. One sidebar is how they move: **Chat**, **Tasks**
+(every task, what needs them on top), **Goals** (the Goals still in play), **Terminals** (herdr's
+own panes), **Library** (knowledge, lessons, scripts, GitHub issues), then their **threads** (every task and plan, what needs them first) and **Settings** at
 the foot (the agents, run mode, resilience, harnesses, usage, and a link to herdr's own settings).
 Space peeks any row in a right-hand drawer without leaving the list.
 
@@ -16,8 +15,8 @@ The layout `layouts/bot-herdr.json` is a row: a 268 px sidebar (herdr's `workspa
 row, then bot-herdr's `sidebar` view; min 44, max 480) and the work column.
 
 - **Sidebar** (`sidebar.js`): thin 28 px one-line rows, 8 px radius, the open place on the
-  selected fill. Chat, Home (needs-you count in amber), Agents (working count), Terminals,
-  Library; a muted "Threads" label over up to 12 threads (state glyph, title, age) and "All
+  selected fill. Chat, Tasks and Goals (needs-you count in amber, from
+  `bh nav --json`), Terminals, Library; a muted "Threads" label over up to 12 threads (state glyph, title, age) and "All
   threads"; Settings at the foot over a hairline. Narrowed under 160 px it is an icon rail with
   tooltips and a dot for a count.
 - **Top bar** (42 px, `window_drag`): the page's name only, the Tile switch while Terminals is up,
@@ -33,7 +32,7 @@ row, then bot-herdr's `sidebar` view; min 44, max 480) and the work column.
 - **Rows** (thread, agent, need): 44 px minimum, 8 px radius, `hover` fill when picked; state
   glyph at 15 px in its state colour, title 13 px, a one-line summary 12 px secondary, then "2/6 · 3h" muted. Cost, tokens,
   harness and model never sit in a row; they are in the peek.
-- **Peek drawer**: 400 px on the right edge of Home, Threads or Agents, surface-1 fill, 1 px left
+- **Peek drawer**: 400 px on the right edge of Tasks or Goals, surface-1 fill, 1 px left
   edge. Head (glyph, title, close ✕), state word, summary, "harness · model · $0.21 · 412k
   tokens · 10m", "Recent output" (last 5 lines, who · when), the open question as a card with
   numbered option rows, and a reply box with a Send button at the foot.
@@ -94,7 +93,7 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   `pages.js` `showPage`: "chat" opens the Orchestrator thread with the keyboard in its composer;
   `tasks`/`plans` open Threads (a task link opens that thread on Steps); `issues`, `knowledge`,
   `learning`, `scripts` open Library on that sub-tab; `metrics` opens Settings › Usage;
-  `terminals` opens Agents › Terminals.
+  `terminals` opens Terminals.
 - Pages poll every 10 s only while shown. Reading shows skeleton rows in the final layout, never a
   spinner; an empty page says what will appear and offers the one action that starts it; an error
   says what to do ("Try again, or check that bh is installed").
@@ -104,22 +103,22 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
 ## Built from
 
 - **Layout** `layouts/bot-herdr.json`: `root` row → `sidebar` column (herdr's `brand` block, then
-  `nav` `{mod:"bot-herdr", props:{view:"sidebar"}}`: Chat, Home, Agents, Terminals, Library, the
+  `nav` `{mod:"bot-herdr", props:{view:"sidebar"}}`: Chat, Tasks, Goals, Terminals, Library, the
   threads, Settings) and `work` column → `topbar` row (`switch` block `{view:"switch"}`: the page's
-  name, Tile on Terminals, window buttons), `work-body` → `stage` stack → `pages` stack (`home`,
-  `threads`, `agents`, `library`, `settings`, each `{mod:"bot-herdr", props:{view:<id>}}`; it
-  opens on `threads`, whose default is the Orchestrator's chat) and `terminals` column (`panes` →
+  name, Tile on Terminals, window buttons), `work-body` → `stage` stack → `pages` stack (`chat`,
+  `tasks`, `goals`, `library`, `settings`, each `{mod:"bot-herdr", props:{view:<id>}}`; it
+  opens on `chat`, the Orchestrator's chat) and `terminals` column (`panes` →
   `main` `{tab:"active"}` with a `pane` header), then `status` block `{view:"status"}`.
-- **One mod, many views** (`main.js` `VIEWS`, picked by `props.view`): `switch`, `home`, `threads`,
-  `agents`, `library`, `scripts`, `status`, `chat`, `work`, `issues`, `learning`, `settings`,
+- **One mod, many views** (`main.js` `VIEWS`, picked by `props.view`): `switch`, `tasks`, `goals`,
+  `library`, `scripts`, `status`, `chat`, `work`, `issues`, `learning`, `settings`,
   `metrics`, plus dialogs (`pick`, `settings-more`, `lightbox`, `file`, `plan`, `note`) and the
-  layout's `toast`. Key files: `sidebar.js`, `pages.js` (destinations, `showPage`, `openThread`, `shownPlace`, shared keys
-  `bot-herdr.thread-shown`/`open-thread`/`open-task`/`focus`/`sub`), `threads.js`, `peek.js`, `threadview.js`
-  (pure models), `statusbar.js`, `home.js`, `agents.js`, `library.js`, `composer.js`, `chat.js`,
-  `work.js` (step cards reused by Threads › Steps), `look.js`, `theme.js`, `rowkeys.js`.
-- **Engine** (`engine/bh.mjs`, run with `exec`): `bh home --json`, `bh thread list|show|peek
+  layout's `toast`. Key files: `sidebar.js`, `pages.js` (destinations, `showPage`, `openWork`, `openThread`, `shownPlace`, shared keys
+  `bot-herdr.open-work`/`thread-kinds`/`open-task`/`focus`/`sub`), `workpage.js` (Tasks and Goals), `peek.js`, `threadview.js`
+  (pure models), `statusbar.js`, `library.js`, `composer.js`, `chat.js`,
+  `work.js` (step cards reused by a thread's Steps), `look.js`, `theme.js`, `rowkeys.js`.
+- **Engine** (`engine/bh.mjs`, run with `exec`): `bh nav --json`, `bh thread list|show|peek
   [<id>] --json`, `bh goal progress <id> --json`, `bh goal pause|resume|stop <id>`, `bh plan show`,
-  `bh task show`, `bh scripts list`, `bh metrics`, `bh resilience status`. Thread and Home are
+  `bh task show`, `bh scripts list`, `bh metrics`, `bh resilience status`. Thread and nav are
   derived read models over `.bot-herdr/tasks`, `.bot-herdr/plans`, the board, reports and the
   app's reply logs (`DATA/replies/*.jsonl`); corrupt records are skipped and logged to
   `DATA/logs/ui.jsonl`.
@@ -138,7 +137,7 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   scans the source, checks contrast over all 16 presets, counts the Fix table, compares visible
   elements with the M1 baseline of the page(s) each new page replaces (`REPLACES` in
   `ui-audit.mjs`), detects the P1 features by element ids (`bh-thread-*`, `bh-goal-row`,
-  `bh-peek`, `bh-home-needs`, `bh-row-summary-*`), and with `--shots` captures PNGs in four themes
+  `bh-peek`, `bh-row-summary-*`), and with `--shots` captures PNGs in four themes
   (graphite, paper, ink, moss) from a temp `HERDR_APP_HOME`.
 - **Art**: `icons/*.svg` (navigation and icon-only buttons only).
 
@@ -158,7 +157,7 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
 - No hex outside `look.js`; at most one accent (primary) button per view; zero counts are never
   drawn; machine text (paths, branches, JSON, stack traces) is one muted mono line that expands.
 - **Approval cards** (`approvalcard.js`, `bh-approval-<id>`): drawn in the Peek when peeking an
-  approval row on Home and at the top of a thread's Conversation for pending approvals belonging to
+  approval row on Tasks and at the top of a thread's Conversation for pending approvals belonging to
   that thread (`bh approvals list --json`). Shows the agent avatar and name, the title, the held
   command as one folded mono line, and **Allow once** (primary), **Allow for this project** and
   **Deny** (secondary); keys `1`/`2`/`3` answer (`bh approvals answer <id> once|project|deny`) and
@@ -187,9 +186,9 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   corrupt and legacy data through the boundary, never throwing) and `test/threads-view.test.mjs`.
 - `bh ui-audit --json` reports `topLevelDestinations 5`, `renderErrors 0`, `hexOutsideTokens 0`,
   `zeroCountChips 0`, `rawMachineText 0`, `selectionStyles 1`, `accentButtonsPerView ≤ 1`, every
-  page under its baseline ceiling, and the threads, goal row, peek, Home needs-you and live-summary
+  page under its baseline ceiling, and the threads, goal row, peek and live-summary
   features present.
-- Home opens first; Space on a Home, Threads or Agents row opens the 400 px peek and Esc closes it;
+- Chat opens first; Space on a Tasks or Goals row opens the 400 px peek and Esc closes it;
   a thread shows the breadcrumb and the four sub-tabs; the status bar shows machine, branch,
   agent count and the palette key.
 - Installing over an old layout keeps a timestamped `.bak` and the person's theme and sizes.

@@ -1,10 +1,9 @@
 // bot-herdr: one mod, several views, picked by the layout block's props.
-//   { "view": "sidebar" }   the sidebar: Chat, Home, Agents, Terminals, Library, your threads, Settings (sidebar.js)
+//   { "view": "sidebar" }   the sidebar: Chat, Tasks, Goals, Terminals, Library, then Settings (sidebar.js)
 //   { "view": "switch" }    the top bar: the page's name, Tile on Terminals, window buttons (switch.js)
-//   { "view": "home" }      what needs you, then the fleet and today's spend (home.js)
-//   { "view": "threads" }   the thread list, and a thread's Conversation | Plan | Steps | Changes (threads.js)
+//   { "view": "tasks" }     the task list, and a task's Conversation | Plan | Steps | Changes (workpage.js)
+//   { "view": "goals" }     the same for goals (workpage.js)
 //   { "view": "status" }    the status bar: machine, branch, agent count, palette key (statusbar.js)
-//   { "view": "agents" }    Agents › Fleet, or (props.sub "terminals") the strip above herdr's panes (agents.js)
 //   { "view": "library" }   Library › Knowledge | Learning | Scripts | Issues (library.js)
 //   { "view": "scripts" }   Library › Scripts on its own
 //   { "view": "chat" }      the Orchestrator's chat used on its own (chat.js)
@@ -41,9 +40,7 @@ import { FileView } from "./viewer.js";
 import { PlanDoc } from "./plandoc.js";
 import { Metrics } from "./metrics.js";
 import { Learning, LearningDoc } from "./learning.js";
-import { Home } from "./home.js";
-import { Threads } from "./threads.js";
-import { Agents } from "./agents.js";
+import { WorkPage } from "./workpage.js";
 import { Library } from "./library.js";
 import { Scripts } from "./scripts.js";
 import Issues from "./issues.js";
@@ -52,7 +49,7 @@ import { StatusBar } from "./statusbar.js";
 // Reduce motion: Settings › General's toggle, or herdr's own setting once it has one.
 setMotionSource(() => motionReduced(shared(REDUCE_MOTION_KEY), settings()));
 
-export const VIEWS = { home: Home, threads: Threads, status: StatusBar, agents: Agents, library: Library, scripts: Scripts, chat: Chat, switch: Switch, sidebar: Sidebar, work: Work, issues: Issues, learning: Learning, "learning-doc": LearningDoc, settings: Settings, pick: Pick, lightbox: Lightbox, toast: Toast, file: FileView, plan: PlanDoc, note: NoteForm, metrics: Metrics, "settings-more": MoreSheet };
+export const VIEWS = { tasks: WorkPage, goals: WorkPage, status: StatusBar, library: Library, scripts: Scripts, chat: Chat, switch: Switch, sidebar: Sidebar, work: Work, issues: Issues, learning: Learning, "learning-doc": LearningDoc, settings: Settings, pick: Pick, lightbox: Lightbox, toast: Toast, file: FileView, plan: PlanDoc, note: NoteForm, metrics: Metrics, "settings-more": MoreSheet };
 
 /** Resolves theme tokens safely so even a broken theme lookup keeps the fallback readable. */
 function safeColors() {
@@ -166,7 +163,7 @@ function fallbackCard(c, err, showDetails, onRetry, onToggle) {
 }
 
 /** Full-page views that may draw the keyboard map overlay (never top/bottom bars, toasts or popups). */
-const MAIN_PAGES = new Set(["home", "threads", "agents", "library", "settings", "chat", "work", "issues", "learning", "scripts", "metrics"]);
+const MAIN_PAGES = new Set(["chat", "tasks", "goals", "library", "settings", "work", "issues", "learning", "scripts", "metrics"]);
 
 export class BotHerdr extends View {
   init(given, cx) {
@@ -184,7 +181,6 @@ export class BotHerdr extends View {
   /** Whether this BotHerdr block is the active main page view (not switch, status, toast or a popup). */
   isMainPage() {
     if (!MAIN_PAGES.has(this.viewName)) return false;
-    if (this.viewName === "agents" && this.initProps?.sub === "terminals") return false;
     const active = activePage();
     if (!active) return true;
     return activeStage() !== "terminals" && active === this.viewName;

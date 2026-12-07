@@ -1,7 +1,7 @@
-// Threads: one task, its plan and its conversation are one thread. The list (bh thread list)
+// Tasks and Goals: one task, its plan and its conversation are one thread. The list (bh thread list)
 // groups them by state, what needs you first, under a filter bar (search + one Filter button);
-// plans that are not tasks yet are threads too. The Orchestrator's chat lives here as well: it is
-// the sidebar's Chat, drawn whole with no breadcrumb, and the page opens on it.
+// plans that are not tasks yet are threads too. The page is the sidebar's Tasks (view "tasks") or
+// Goals (view "goals"), each listing only its own kind; the Orchestrator's chat is its own page.
 // Opening a thread shows a breadcrumb (Threads › title) and the second row Conversation |
 // Plan | Steps | Changes (bh thread show). Conversation is the board and replies, with the goal
 // row and the composer at its foot; Plan is the plan document (the plan sheet opens from it);
@@ -12,7 +12,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { terminals, settings, shared, setShared, run } from "herdr";
 import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, stateTone, threadTone, clickable, activates, reducedMotion } from "./look.js";
-import { Chat } from "./chat.js";
+import { Composer } from "./composer.js";
 import { Work } from "./work.js";
 import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
@@ -22,7 +22,7 @@ import { sectionLabel, openPlan, arm, armed } from "./plandoc.js";
 import { markdownWithFoldedCode, machineLine, toggleMachine } from "./machinetext.js";
 import { bh, bhJson, projectDir } from "./bh.js";
 import { ago } from "./numbers.js";
-import { activeStage, showPage, openTerminal, viewShown, wakeGoal, FOCUS, OPEN_TASK, OPEN_THREAD, THREAD_SHOWN } from "./pages.js";
+import { activeStage, showPage, openTerminal, viewShown, wakeGoal, OPEN_TASK, OPEN_WORK, THREAD_KINDS, THREAD_SHOWN } from "./pages.js";
 import { appKeyAction, isChord, keyName, nextPick, opensRow } from "./rowkeys.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { arrivedIds, newlyDone } from "./signals.js";
@@ -31,7 +31,7 @@ import { renderApprovalCard } from "./approvalcard.js";
 import { renderDiffView } from "./diffreview.js";
 import { renderThreadMap, renderForkOrigin } from "./threadmap.js";
 import {
-  ORCHESTRATOR, SUB_TABS, STATE_ORDER, GROUP_LABELS, VIEW_MODES, threadRows, groupThreads, drawnOrder, stateCounts, subOrDefault, breadcrumb,
+  SUB_TABS, STATE_ORDER, GROUP_LABELS, VIEW_MODES, threadRows, groupThreads, drawnOrder, stateCounts, subOrDefault, breadcrumb,
   conversation, planModel, changesModel, goalRowModel, goalRowParts, approvalsForTask, approvalAnswerArgs,
   diffModel, reviewCommentsList, openReviewCount, reviewAddArgs, reviewRemoveArgs, reviewSendArgs,
   viewModeOrDefault, nextViewMode, filterConversation, threadSummary, threadMapModel, forkPrefill, forkArgs,
@@ -64,17 +64,29 @@ export function toggleEntryOpen(mode, key, expanded, verboseFolded) {
   return expanded;
 }
 
-export class Threads {
+/** Caches each listed thread's kind, so openThread(id) opens it on the right page. */
+function rememberKinds(rows) {
+  const kinds = { ...(/** @type {Record<string, string> | null} */ (shared(THREAD_KINDS)) ?? {}) };
+  for (const r of rows) kinds[r.id] = isGoalRow(r) ? "goal" : "task";
+  setShared(THREAD_KINDS, kinds);
+}
+
+/** Whether a thread row is a goal's: it lives on Goals, every other row on Tasks. */
+const isGoalRow = (r) => r?.kind === "goal" || r?.mode === "goal" || Boolean(r?.goal);
+
+export class WorkPage {
   init(given, cx) {
-    this.chat = new Chat();
-    this.chat.init({ ...(given ?? {}), view: "chat" }, cx);
+    this.view = given?.view === "goals" ? "goals" : "tasks";
+    this.kind = this.view === "goals" ? "goal" : "task";
+    this.composer = new Composer({ key: this.view });
+    this.composer.init({}, cx);
     // The task page's step cards are the Steps sub-tab: its view, kept for its cards and actions.
     this.work = new Work();
     this.work.init({ view: "work", tab: "tasks" }, cx);
     this.data = null; // the last bh thread list answer
     this.failed = false;
     this.busy = false;
-    this.opened = ORCHESTRATOR; // the open thread's id, ORCHESTRATOR for the chat, null for the list
+    this.opened = null; // the open thread's id, null for the list
     this.sub = "conversation";
     this.detail = null; // bh thread show for the open thread
     this.detailId = null;
@@ -140,17 +152,16 @@ export class Threads {
     this.search.on("blur", (_e, cx) => this.setSearching(false, cx));
     this.peek = new PeekDrawer({ onChanged: (cx) => this.refresh(cx) });
     this.handle = cx.focus_handle();
-    this.openAt = /** @type {{ at?: number } | null} */ (shared(OPEN_THREAD))?.at ?? 0;
+    this.openAt = /** @type {{ at?: number } | null} */ (shared(OPEN_WORK))?.at ?? 0;
     this.taskAt = /** @type {{ at?: number } | null} */ (shared(OPEN_TASK))?.at ?? 0;
-    this.focusAt = shared(FOCUS) ?? 0;
     this.load(cx);
     this.publish();
     cx.timer.every(REFRESH_MS, (cx) => {
-      if (viewShown("threads") && activeStage() !== "terminals") this.refresh(cx);
+      if (viewShown(this.view) && activeStage() !== "terminals") this.refresh(cx);
     });
   }
 
-  /** Tells the sidebar what is open here: the chat, a thread, or the list (null). */
+  /** Says what is open here: a thread, or the list (null). */
   publish() {
     if (shared(THREAD_SHOWN) !== this.opened) setShared(THREAD_SHOWN, this.opened);
   }
@@ -163,7 +174,7 @@ export class Threads {
   /** The list again, and the open thread's detail. */
   refresh(cx) {
     if (!this.opened) this.load(cx);
-    else if (this.opened !== ORCHESTRATOR) this.loadDetail(this.opened, cx);
+    else this.loadDetail(this.opened, cx);
   }
 
   /** Reads the thread list; a failed read keeps the last answer and says so. */
@@ -176,6 +187,7 @@ export class Threads {
       this.failed = !got;
       if (got) {
         this.data = got;
+        rememberKinds(threadRows(got));
         this.trackListTransitions(got, cx);
       }
       cx.notify();
@@ -237,15 +249,16 @@ export class Threads {
     });
   }
 
+  /** This page's own threads: goals on Goals, the rest on Tasks. */
   rows() {
-    return threadRows(this.data);
+    return threadRows(this.data).filter((r) => isGoalRow(r) === (this.view === "goals"));
   }
 
   groups() {
     return groupThreads(this.rows(), { query: this.search.value(), state: this.stateFilter });
   }
 
-  /** The rows J and K walk through: the pinned Orchestrator chat, then the threads as drawn. */
+  /** The rows J and K walk through: the threads as drawn. */
   order() {
     return drawnOrder(this.groups());
   }
@@ -271,13 +284,9 @@ export class Threads {
       this.diffs.clear();
       this.diffLoading.clear();
     }
-    if (id !== ORCHESTRATOR) {
-      this.loadDetail(id, cx);
-      this.work.opened = id;
-      this.work.loadTaskDetail(id, projectDir(), cx);
-    } else {
-      cx.timer.after(1, () => this.chat.composer.focus());
-    }
+    this.loadDetail(id, cx);
+    this.work.opened = id;
+    this.work.loadTaskDetail(id, projectDir(), cx);
     this.publish();
     cx.notify();
   }
@@ -292,23 +301,18 @@ export class Threads {
     cx.notify();
   }
 
-  /** What another view asked for since the last frame: a thread, a task, or the chat's keyboard. */
+  /** What another view asked for since the last frame: a task or goal of this page's kind, or a task's steps. */
   follow(cx) {
-    const want = /** @type {{ id?: string, at?: number } | null} */ (shared(OPEN_THREAD));
+    const want = /** @type {{ kind?: string, id?: string | null, at?: number } | null} */ (shared(OPEN_WORK));
     const task = /** @type {{ id?: string, at?: number } | null} */ (shared(OPEN_TASK));
-    const focus = shared(FOCUS) ?? 0;
     if (want?.at > this.openAt) {
       this.openAt = want.at;
-      if (want.id) cx.timer.after(1, (cx) => this.openThread(String(want.id), cx));
-      else if (/** @type {any} */ (want).list && this.opened) cx.timer.after(1, (cx) => this.back(cx));
+      if (want.kind === this.kind && want.id) cx.timer.after(1, (cx) => this.openThread(String(want.id), cx));
+      else if (want.kind === this.kind && this.opened) cx.timer.after(1, (cx) => this.back(cx));
     }
-    if (task?.at > this.taskAt) {
+    if (this.view === "tasks" && task?.at > this.taskAt) {
       this.taskAt = task.at;
       if (task.id) cx.timer.after(1, (cx) => this.openThread(String(task.id), cx, "steps"));
-    }
-    if (focus !== this.focusAt) {
-      this.focusAt = focus;
-      if (this.opened !== ORCHESTRATOR) cx.timer.after(1, (cx) => this.openThread(ORCHESTRATOR, cx));
     }
   }
 
@@ -319,9 +323,8 @@ export class Threads {
       || this.peek.typing
       || this.reviewTyping
       || this.forkTyping
-      || this.chat.composer.focused
-      || this.chat.composer.typingCount > 0
-      || this.chat.typingCount > 0
+      || this.composer.focused
+      || this.composer.typingCount > 0
       || this.work.typingCount > 0
       || this.work.editing
       || this.work.taskComposer?.focused
@@ -350,12 +353,12 @@ export class Threads {
       cx.stop_propagation();
       return cx.notify();
     }
-    // Esc goes back from a thread to the list; the chat is a page of its own, so it stays.
-    if (key === "escape" && this.opened && this.opened !== ORCHESTRATOR && !this.chat.composer.focused) {
+    // Esc goes back from a thread to the list.
+    if (key === "escape" && this.opened && !this.composer.focused) {
       this.back(cx);
       return cx.stop_propagation();
     }
-    if (this.opened && this.opened !== ORCHESTRATOR && !typing && key === "v") {
+    if (this.opened && !typing && key === "v") {
       this.setViewMode(nextViewMode(this.viewMode()), cx);
       return cx.stop_propagation();
     }
@@ -374,13 +377,13 @@ export class Threads {
     const picked = rows[this.pick];
     if (!picked) return;
     if (opensRow(key)) this.openThread(picked.id, cx);
-    else if (key === "space" && picked.id !== ORCHESTRATOR) this.peek.toggle({ kind: "thread", id: picked.id }, cx);
+    else if (key === "space") this.peek.toggle({ kind: "thread", id: picked.id }, cx);
     else return;
     cx.stop_propagation();
   }
 
   render(cx) {
-    const open = viewShown("threads");
+    const open = viewShown(this.view);
     if (open && !this.shown) cx.timer.after(1, (cx) => this.refresh(cx));
     this.shown = open;
     this.follow(cx);
@@ -403,16 +406,16 @@ export class Threads {
       .child(this.page(c, cx));
   }
 
-  /** The list, the Orchestrator's chat, or the open thread — each behind its own boundary. */
+  /** The list or the open thread, each behind its own boundary. */
   page(c, cx) {
-    const part = !this.opened ? { render: () => this.listPage(c) } : this.opened === ORCHESTRATOR ? { render: (cx) => this.chatPage(c, cx) } : { render: (cx) => this.threadPage(c, cx) };
-    const { node, error } = safeRender(part, cx, { view: "threads", onError: (rec) => report(rec.view, rec.message) });
+    const part = !this.opened ? { render: () => this.listPage(c) } : { render: (cx) => this.threadPage(c, cx) };
+    const { node, error } = safeRender(part, cx, { view: this.view, onError: (rec) => report(rec.view, rec.message) });
     if (!error) return node;
     return v_flex().size_full().items_center().child(stateView(c, {
       id: "bh-threads-error",
       title: "This thread could not be drawn",
       line: `${error.detail} Go back to the list and open it again.`,
-      action: this.opened ? { label: "Back to Threads", on: (_e, cx) => this.back(cx) } : null,
+      action: this.opened ? { label: this.view === "goals" ? "Back to Goals" : "Back to Tasks", on: (_e, cx) => this.back(cx) } : null,
     }));
   }
 
@@ -522,7 +525,6 @@ export class Threads {
 
   /** The title the breadcrumb names: the list row's, else the detail's, else the id. */
   title() {
-    if (this.opened === ORCHESTRATOR) return "Orchestrator";
     const row = this.rows().find((r) => r.id === this.opened);
     return row?.title || String(this.detail?.title ?? "") || String(this.opened ?? "Thread");
   }
@@ -538,13 +540,6 @@ export class Threads {
       ]));
   }
 
-  /** The Orchestrator's chat, whole, under its breadcrumb. */
-  chatPage(c, cx) {
-    const { node, error } = safeRender(this.chat, cx, { view: "threads-chat", onError: (rec) => report(rec.view, rec.message) });
-    return v_flex().size_full()
-      .child(div().flex_1().min_h(0).relative().child(error ? stateView(c, { id: "bh-threads-chat-error", title: "The chat could not be drawn", line: error.detail }) : node));
-  }
-
   /** Active conversation density mode for the open thread (Normal by default). */
   viewMode() {
     return viewModeOrDefault(this.viewModes.get(this.opened));
@@ -552,7 +547,7 @@ export class Threads {
 
   /** Stores the view mode per thread in memory and redraws. */
   setViewMode(mode, cx) {
-    if (!this.opened || this.opened === ORCHESTRATOR) return;
+    if (!this.opened) return;
     this.viewModes.set(this.opened, viewModeOrDefault(mode));
     this.verboseFolded = new Set();
     cx.notify();
@@ -602,7 +597,7 @@ export class Threads {
   /** Runs `bh task|plan archive|delete <id>` for the open thread, then goes back to the list. */
   endThread(verb, cx) {
     const id = this.opened;
-    if (!id || id === ORCHESTRATOR || this.ending) return;
+    if (!id || this.ending) return;
     this.ending = true;
     this.problem = null;
     cx.notify();
@@ -741,7 +736,7 @@ export class Threads {
         this.problem = error;
       } else {
         this.problem = null;
-        if (this.opened && this.opened !== ORCHESTRATOR) this.loadDetail(this.opened, cx);
+        if (this.opened) this.loadDetail(this.opened, cx);
       }
       cx.notify();
     });
@@ -749,7 +744,7 @@ export class Threads {
 
   // Conversation: pending approvals, then the board and replies (in Summary/Normal/Verbose), the goal row and composer.
   conversationBody(c, cx) {
-    const composer = this.chat.composer;
+    const composer = this.composer;
     const availW = this.width - (this.peek.isOpen() ? PEEK_WIDTH : 0);
     const pageW = Math.max(320, Math.min(SIZE.maxWidth, availW - SIZE.gutter * 2));
     const goal = goalRowModel(this.progress);
@@ -849,7 +844,7 @@ export class Threads {
 
   /** Edit: the composer takes a request to the Orchestrator for an amendment, for you to finish. */
   editGoal(g, cx) {
-    const composer = this.chat.composer;
+    const composer = this.composer;
     composer.input.set_value(`Change goal ${g.task} ("${g.title}"): propose an amendment (bh goal propose-amend) to `);
     composer.text = composer.input.value();
     composer.focus();

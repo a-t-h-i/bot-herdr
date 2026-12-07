@@ -162,6 +162,9 @@ export function composerIsFolded({ expanded = false, pane = null, paneNow = null
 /** A model pane row: `{ heading }` for a harness's name, `{ value, label, harness, note }` for a model.
  * @typedef {{ heading?: string, value?: string, label?: string, harness?: any, note?: string }} ModelRow
  */
+/** Whether the composer keys are bound: bindings are process-wide, so the first composer binds them once. */
+let keysBound = false;
+
 export class Composer {
   /**
    * `hooks.sent({ text, to, files })` is called for each message that went out and returns its
@@ -169,6 +172,13 @@ export class Composer {
    */
   constructor(hooks = {}) {
     this.hooks = hooks;
+    // Each composer on screen keeps its own element ids: the Chat's is "main", a work page's its view.
+    this.key = String(hooks?.key || "main");
+  }
+
+  /** An element id that is this composer's own: "bc-send" becomes "bc-send-main". */
+  id(name) {
+    return `${name}-${this.key}`;
   }
 
   init(_props, cx) {
@@ -259,7 +269,7 @@ export class Composer {
     // Later bindings win over the text box's own at the same depth, and the menu ones are added
     // last so they win over send. A failure here must not stop the composer: the `submit`
     // fallback above still sends.
-    try {
+    if (!keysBound) try {
       cx.bind_keys([
         { keystroke: "enter", action: "bot_herdr_send", context: "BotHerdr > Input" },
         { keystroke: "ctrl-enter", action: "bot_herdr_steer", context: "BotHerdr > Input" },
@@ -272,6 +282,7 @@ export class Composer {
         { keystroke: "down", action: "bot_herdr_down", context: "BotHerdrMenu > Input" },
         { keystroke: "escape", action: "bot_herdr_close", context: "BotHerdrPane > Input" },
       ]);
+      keysBound = true;
     } catch (e) {
       console.log("bot-herdr: key bindings not installed:", e instanceof Error ? e.message : String(e));
     }
@@ -477,11 +488,11 @@ export class Composer {
               })
               .child(l ? l.charAt(0).toUpperCase() + l.slice(1) : "Default"),
             c,
-            `bc-effort-${l || "default"}`, { edge: true },
+            this.id(`bc-effort-${l || "default"}`), { edge: true },
           );
         }))))
       .when(Boolean(this.askingModels), (el) => el.child(div().flex_none().h(ROW).flex().items_center().text_size(TYPE.xs).text_color(c.faint).child("Asking the harnesses for their models…")))
-      .child(v_flex().id("bc-models").flex_none().h(listH).overflow_y_scroll()
+      .child(v_flex().id(this.id("bc-models")).flex_none().h(listH).overflow_y_scroll()
         .when(!rows.length, (el) => el.child(div().h(ROW).px(SPACE[3]).flex().items_center().text_size(TYPE.md).text_color(c.muted).child("No model matches.")))
         .children(rows.map((o, i) => (o.heading
           ? div().flex_none().h(CONTROL).px(SPACE[3]).flex().items_end().pb(SPACE[1]).text_size(TYPE.xs).text_color(c.faint).child(o.heading)
@@ -494,7 +505,7 @@ export class Composer {
               .when(Boolean(o.note), (el) => el.child(div().flex_none().max_w(160).truncate().text_size(TYPE.xs).text_color(c.faint).child(o.note)))
               .when(o.value === selected, (el) => el.child(svg(ICON("check")).size(GLYPH.md).text_color(c.accent))),
             c,
-            `bc-model-${i}`,
+            this.id(`bc-model-${i}`),
           )))));
     return { body, h: head + listH + SPACE[3] * 2 };
   }
@@ -1117,7 +1128,7 @@ export class Composer {
         .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.ink).child(entry.name))
         .when(!entry.dir, (el) => el.child(div().flex_none().text_size(TYPE.xs).text_color(c.faint).child(sizeText(entry.size)))),
       c,
-      `bc-browse-${index}`,
+      this.id(`bc-browse-${index}`),
     );
   }
 
@@ -1140,7 +1151,7 @@ export class Composer {
     );
     const primary = (id, label, onClick) => actionButton(c, id, label, onClick, { tone: "primary" });
     const list = v_flex()
-      .id("bc-browse-list")
+      .id(this.id("bc-browse-list"))
       .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .w_full()
       .h(listH)
@@ -1178,9 +1189,9 @@ export class Composer {
       .gap(SPACE[2])
       .child(
         h_flex().gap(SPACE[2]).items_center()
-          .child(this.iconButton(c, "bc-browse-up", "chevron-left", b.parent !== null && !b.foreign, (_e, cx) => b.parent !== null && this.openFolder(b.parent, cx)))
+          .child(this.iconButton(c, this.id("bc-browse-up"), "chevron-left", b.parent !== null && !b.foreign, (_e, cx) => b.parent !== null && this.openFolder(b.parent, cx)))
           .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.muted).child(b.foreign ? "Another machine" : b.path || "Drives"))
-          .child(this.iconButton(c, "bc-browse-close", "x", false, (_e, cx) => this.closeBrowse(cx))),
+          .child(this.iconButton(c, this.id("bc-browse-close"), "x", false, (_e, cx) => this.closeBrowse(cx))),
       );
 
     if (b.foreign) {
@@ -1192,16 +1203,16 @@ export class Composer {
             .child(Input.new(this.browseTyped).w_full().h_full().text_size(TYPE.md).text_color(c.ink)))
           .child(h_flex().gap(SPACE[3]).items_center()
             .child(div().flex_1().text_size(TYPE.xs).text_color(c.faint).child("Enter attaches what you typed."))
-            .child(primary("bc-browse-attach", "Attach", (_e, cx) => this.attachTyped(cx)))),
+            .child(primary(this.id("bc-browse-attach"), "Attach", (_e, cx) => this.attachTyped(cx)))),
       };
     }
 
     body
       .child(div().h(CONTROL).px(SPACE[3]).flex().items_center().rounded(SIZE.control).bg(c.ground).border_1().border_color(c.edge)
         .child(Input.new(this.browseSearch).w_full().h_full().text_size(TYPE.md).text_color(c.ink)))
-      .when(b.loading, (el) => el.child(stateView(c, { id: "bc-browse-loading", title: "Loading…", loading: true })))
+      .when(b.loading, (el) => el.child(stateView(c, { id: this.id("bc-browse-loading"), title: "Loading…", loading: true })))
       .when(Boolean(b.error), (el) => el.child(stateView(c, {
-        id: "bc-browse-error",
+        id: this.id("bc-browse-error"),
         title: "Couldn't list that folder",
         line: b.error,
         action: { label: "Retry", on: (_e, cx) => this.loadBrowse(cx) },
@@ -1213,15 +1224,15 @@ export class Composer {
           // The drive list is no folder of its own: nothing to count, nothing to attach, just a
           // drive to pick.
           .child(div().flex_1().text_size(TYPE.xs).text_color(c.muted).child(b.path ? `${b.selected.size} selected` : "Pick a drive"))
-          .child(toggle("bc-browse-hidden", "Show hidden", b.hidden, (_e, cx) => {
+          .child(toggle(this.id("bc-browse-hidden"), "Show hidden", b.hidden, (_e, cx) => {
             b.hidden = !b.hidden;
             this.loadBrowse(cx);
           }))
-          .when(Boolean(b.path), (el) => el.child(primary("bc-browse-attach",
+          .when(Boolean(b.path), (el) => el.child(primary(this.id("bc-browse-attach"),
             b.purpose === "open" ? (b.selected.size ? "Open" : "Open this folder") : b.folders && !b.selected.size ? "Attach this folder" : "Attach",
             (_e, cx) => this.attachBrowse(cx)))),
       );
-    return { h, body: body.id("bc-browse").on_scroll_wheel((_e, cx) => cx.stop_propagation()) };
+    return { h, body: body.id(this.id("bc-browse")).on_scroll_wheel((_e, cx) => cx.stop_propagation()) };
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────────────────────
@@ -1680,7 +1691,7 @@ export class Composer {
     const attach = !folded && this.files.length > 0 ? this.attachments(c, width) : null;
     const queued = !folded && this.queuedMessages.length > 0 ? this.queueView(c, width) : null;
     return v_flex()
-      .id("bc")
+      .id(this.id("bc"))
       .key_context(contexts.join(" "))
       .on_action("bot_herdr_send", (_e, cx) => this.send(cx))
       .on_action("bot_herdr_steer", (_e, cx) => this.steer(cx))
@@ -1704,13 +1715,13 @@ export class Composer {
   /** Muted rows above the composer for messages queued while the target agent is working. */
   queueView(c, width) {
     return v_flex()
-      .id("bh-queue")
+      .id(this.id("bh-queue"))
       .flex_none()
       .w(width)
       .pb(SPACE[2])
       .gap(SPACE[1])
       .children(this.queuedMessages.map((item) => h_flex()
-        .id(`bh-queue-${item.n}`)
+        .id(this.id(`bh-queue-${item.n}`))
         .role("status")
         .accessibility_label(`Queued message: ${item.text}`)
         .w_full()
@@ -1724,7 +1735,7 @@ export class Composer {
         .border_color(c.edge)
         .child(div().flex_none().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child("Queued"))
         .child(div().flex_1().min_w(0).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(item.text.replace(/\s+/g, " ")))
-        .child(actionButton(c, `bh-queue-${item.n}-remove`, "Remove", (_e, cx) => this.removeQueued(item.n, cx), { tone: "quiet", tooltip: "Remove queued message" }))));
+        .child(actionButton(c, this.id(`bh-queue-${item.n}-remove`), "Remove", (_e, cx) => this.removeQueued(item.n, cx), { tone: "quiet", tooltip: "Remove queued message" }))));
   }
 
   // The composer box: the text and the tools row. Attachments sit above it as thumbnails.
@@ -1747,7 +1758,7 @@ export class Composer {
     const rest = this.atRest();
     const textH = (rest ? 1 : this.textRows(width)) * SIZE.line;
     return v_flex()
-      .id("bc-box")
+      .id(this.id("bc-box"))
       .relative()
       .flex_none()
       .w(width)
@@ -1824,7 +1835,7 @@ export class Composer {
         })
         .child(div().flex_1().min_w(0).truncate().text_size(TYPE.md).text_color(this.text.trim() ? c.ink : c.faint).child(draft)),
       c,
-      "bc-slim", { edge: true },
+      this.id("bc-slim"), { edge: true },
     );
   }
 
@@ -1864,7 +1875,7 @@ export class Composer {
       cx.notify();
     }, { icon: "x", tone: "quiet" });
     return h_flex()
-      .id("bc-files")
+      .id(this.id("bc-files"))
       .flex_none()
       .w(width)
       .overflow_hidden()
@@ -1888,12 +1899,12 @@ export class Composer {
             .hover((s) => s.border_color(c.faint))
             .on_click(() => this.openImages(f.path))
             .child(image(f.image || f.path).w(SIZE.imagesRow + SPACE[5] - SPACE[1]).h(SIZE.imagesRow - SPACE[3] - SPACE[1]))
-            .child(div().absolute().top(SPACE[2]).right(SPACE[2]).rounded(SIZE.nested).bg(c.fill).child(remove(i, `bc-file-x-${i}`))),
+            .child(div().absolute().top(SPACE[2]).right(SPACE[2]).rounded(SIZE.nested).bg(c.fill).child(remove(i, this.id(`bc-file-x-${i}`)))),
           c,
-          `bc-file-${i}`, { edge: true },
+          this.id(`bc-file-${i}`), { edge: true },
         )
         : h_flex()
-          .id(`bc-file-${i}`)
+          .id(this.id(`bc-file-${i}`))
           .h(CONTROL)
           .pl(SPACE[3])
           .pr(SPACE[2])
@@ -1906,7 +1917,7 @@ export class Composer {
           .text_size(TYPE.sm)
           .child(svg(ICON("file")).size(GLYPH.md).text_color(c.muted))
           .child(div().max_w(220).truncate().child(f.name))
-          .child(remove(i, `bc-file-x-${i}`))));
+          .child(remove(i, this.id(`bc-file-x-${i}`)))));
   }
 
   /**
@@ -1943,7 +1954,7 @@ export class Composer {
         springing(
           springing(
             div()
-              .id(`bc-toast-shape-${t.n}`)
+              .id(this.id(`bc-toast-shape-${t.n}`))
               .absolute()
               .top(top)
               .left(left)
@@ -1969,7 +1980,7 @@ export class Composer {
     );
     const tone = toneOf(c, item.kind);
     let body = h_flex()
-      .id(`bc-toast-body-${t.n}`)
+      .id(this.id(`bc-toast-body-${t.n}`))
       .absolute()
       .top(textTop)
       .left(textLeft)
@@ -1985,13 +1996,13 @@ export class Composer {
       .text_color(c.ink)
       .child(svg(ICON(TOAST_ICONS[item.kind] ?? "info")).flex_none().size(GLYPH.lg).text_color(tone))
       .child(div().flex_1().min_w(0).child(item.message))
-      .when(Boolean(item.action), (el) => el.child(actionButton(c, `bc-toast-act-${t.n}`, item.action.label, (_e, cx) => {
+      .when(Boolean(item.action), (el) => el.child(actionButton(c, this.id(`bc-toast-act-${t.n}`), item.action.label, (_e, cx) => {
         item.action.run?.(cx);
         this.dropToast(item.id, cx);
       }, { tone: "secondary" })));
     // Leaving, the words stay where they are (no spring to a new place) and only fade.
     if (!leaving) body = springing(body, "top", TOAST_SPRINGS.rise);
-    return div().id("bc-toast").absolute().left(0).right(0).top(-slot).h(slot).child(shape).child(body);
+    return div().id(this.id("bc-toast")).absolute().left(0).right(0).top(-slot).h(slot).child(shape).child(body);
   }
 
   tools(c, target, busy, empty, lead = this.leadEntry()) {
@@ -2000,13 +2011,13 @@ export class Composer {
     const leadHarness = lead ? (this.known.find((k) => k.key === lead.harness) ?? { key: lead.harness, name: lead.harness }) : null;
     const leadModel = lead ? this.leadModelName(lead) : "";
     return h_flex()
-      .id("bc-tools")
+      .id(this.id("bc-tools"))
       .flex_none()
       .h(SIZE.tools)
       .px(SPACE[3])
       .gap(SPACE[3])
       .items_center()
-      .child(this.iconButton(c, "bc-attach", "paperclip", this.pane === "attach", (_e, cx) => this.toggle("attach", cx)))
+      .child(this.iconButton(c, this.id("bc-attach"), "paperclip", this.pane === "attach", (_e, cx) => this.toggle("attach", cx)))
       .child(clickable(
         h_flex()
           .h(CONTROL)
@@ -2023,7 +2034,7 @@ export class Composer {
           .when(Boolean(space?.branch), (el) => el.child(div().text_color(c.faint).max_w(120).truncate().child(space.branch)))
           .child(svg(ICON("chevron-down")).size(GLYPH.sm).text_color(c.faint)),
         c,
-        "bc-space",
+        this.id("bc-space"),
       ))
       // The Orchestrator's model: picked here; every other agent's is set in Settings.
       .when(Boolean(lead), (el) => el.child(clickable(
@@ -2043,10 +2054,10 @@ export class Composer {
           .when(Boolean(lead.effort), (x) => x.child(div().flex_none().text_color(c.faint).child(lead.effort)))
           .child(svg(ICON("chevron-down")).size(GLYPH.sm).text_color(c.faint)),
         c,
-        "bc-lead-model",
+        this.id("bc-lead-model"),
       )))
       .child(div().flex_1())
-      .when(busy && !empty, (el) => el.child(actionButton(c, "bh-steer", "Steer", (_e, cx) => this.steer(cx), { tone: "secondary", tooltip: "Interrupt and steer (Ctrl+Enter)" })))
+      .when(busy && !empty, (el) => el.child(actionButton(c, this.id("bh-steer"), "Steer", (_e, cx) => this.steer(cx), { tone: "secondary", tooltip: "Interrupt and steer (Ctrl+Enter)" })))
       .when(busy, (el) =>
         el.child(focusable(
           pressable(
@@ -2061,10 +2072,10 @@ export class Composer {
               .on_click((_e, cx) => this.stop(cx))
               .child(div().size(GLYPH.xs).rounded(PIP).bg(c.stopInk)),
           ),
-          "bc-stop",
+          this.id("bc-stop"),
           c,
         )))
-      .child(focusable(pressable(this.sendKey(c, canSend)), "bc-send", c));
+      .child(focusable(pressable(this.sendKey(c, canSend)), this.id("bc-send"), c));
   }
 
   /**
@@ -2096,7 +2107,7 @@ export class Composer {
         springing(
           springing(
             springing(
-              layer("bc-send-fill", fill)
+              layer(this.id("bc-send-fill"), fill)
                 .left((TARGET - fill) / 2)
                 .top((TARGET - fill) / 2)
                 .rounded_full()
@@ -2117,16 +2128,16 @@ export class Composer {
         "top",
         canSend ? SEND_GROW : SEND_SHRINK,
       ))
-      .child(layer(`bc-send-arrow-${fx.n}`, GLYPH.lg)
+      .child(layer(this.id(`bc-send-arrow-${fx.n}`), GLYPH.lg)
         .left(mid)
         .top(arrowTop)
         .opacity(arrowOn ? 1 : 0)
         .transition("top", timed(launching ? SEND_LAUNCH : SEND_RISE))
         .transition("opacity", timed(launching ? SEND_LAUNCH_FADE : SEND_RISE))
-        .child(glyph(`bc-send-dim-${fx.n}`, c.faint, !canSend))
-        .child(glyph(`bc-send-ink-${fx.n}`, c.accentInk, canSend)))
+        .child(glyph(this.id(`bc-send-dim-${fx.n}`), c.faint, !canSend))
+        .child(glyph(this.id(`bc-send-ink-${fx.n}`), c.accentInk, canSend)))
       // Shown only if sending takes a moment, so a quick send doesn't flash it.
-      .child(layer("bc-send-spin", GLYPH.lg)
+      .child(layer(this.id("bc-send-spin"), GLYPH.lg)
         .left(mid)
         .top(mid)
         .opacity(launching ? 1 : 0)
@@ -2181,7 +2192,7 @@ export class Composer {
       for (const r of rows) w = Math.max(w, textWidth(r.label && r.kind !== "command" ? r.label : r.name, 13) + textWidth(r.hint, 12.5) + textWidth(r.tag, 10.5));
       size = { w: Math.min(Math.max(Math.ceil(w) + 120, 220), width - 80), h: 12 + shown.length * ROW };
       body = v_flex()
-        .id("bc-rows")
+        .id(this.id("bc-rows"))
         .w_full()
         .on_scroll_wheel((e, cx) => {
           const max = Math.max(0, rows.length - SIZE.rowsShown);
@@ -2204,8 +2215,8 @@ export class Composer {
       size = { w: 260, h: 12 + 3 * ROW };
       body = v_flex()
         .w_full()
-        .child(this.menuItem(c, "bc-attach-file", "file", "Attach document…", 2, (_e, cx) => this.openBrowser(cx)))
-        .child(this.menuItem(c, "bc-attach-folder", "folder", "Attach folder…", 1, (_e, cx) => this.pickFolderToAttach(cx)))
+        .child(this.menuItem(c, this.id("bc-attach-file"), "file", "Attach document…", 2, (_e, cx) => this.openBrowser(cx)))
+        .child(this.menuItem(c, this.id("bc-attach-folder"), "folder", "Attach folder…", 1, (_e, cx) => this.pickFolderToAttach(cx)))
         .child(h_flex().h(ROW).px(SPACE[3]).items_center().text_size(TYPE.xs).text_color(c.muted).child("Or drop files on the composer"));
     } else {
       const list = this.allSpaces();
@@ -2238,18 +2249,18 @@ export class Composer {
               .child(div().flex_1())
               .when(Boolean(s.status), (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child(s.status === "blocked" ? "needs you" : s.status))),
             c,
-            `bc-sp-${s.id}`,
+            this.id(`bc-sp-${s.id}`),
           )))
         // The same browser as attaching, listing folders: the system's folder dialog isn't
         // there everywhere (a phone, a bare Linux), and failing it just closed the pane.
-        .child(this.menuItem(c, "bc-open-folder", "folder-plus", "Open folder…", 0, (_e, cx) => this.openBrowser(cx, { folders: true, purpose: "open" })));
+        .child(this.menuItem(c, this.id("bc-open-folder"), "folder-plus", "Open folder…", 0, (_e, cx) => this.openBrowser(cx, { folders: true, purpose: "open" })));
     }
     // The joins must sit on the box's straight top edge, clear of its rounded corners.
     size.w = Math.min(size.w, width - SIZE.fillet * 2 - PANE_INSET * 2);
     const h = this.ready ? size.h : Math.round(size.h * 0.85);
     const w = this.ready ? size.w : Math.round(size.w * 0.85);
     const pane = v_flex()
-      .id("bc-pane")
+      .id(this.id("bc-pane"))
       .relative()
       .flex_none()
       .w_full()
@@ -2283,7 +2294,7 @@ export class Composer {
         .child(svg(ICON(`fillet-${side}`)).absolute().top(0).left(0).w(F + HAIR).h(F).text_color(c.fill))
         .child(svg(ICON(`fillet-${side}-edge`)).absolute().top(0).left(0).w(F + HAIR).h(F).text_color(c.edge));
     return div()
-      .id("bc-pane-row")
+      .id(this.id("bc-pane-row"))
       .relative()
       .flex_none()
       .w(w + F * 2)
@@ -2346,23 +2357,23 @@ export class Composer {
       .items_center()
       .child(div().flex_none().text_size(TYPE.sm).font_semibold().text_color(tone).child(who))
       .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.muted).child(q.title && q.title !== "Questions" ? q.title : "has a question"))
-      .when(at.step > 0 && !asking, (el) => el.child(link("bc-ask-back", "‹ Back", (_e, cx) => {
+      .when(at.step > 0 && !asking, (el) => el.child(link(this.id("bc-ask-back"), "‹ Back", (_e, cx) => {
         Drawer.back(walk);
         cx.notify();
       })))
       .when(at.count > 1 && !asking, (el) => el.child(div().flex_none().text_size(TYPE.sm).text_color(c.faint).child(`${at.step + 1} of ${at.count}`)))
-      .when(!asking, (el) => el.child(link("bc-ask-dismiss", "Dismiss", (_e, cx) => {
+      .when(!asking, (el) => el.child(link(this.id("bc-ask-dismiss"), "Dismiss", (_e, cx) => {
         this.dismissing = q.id;
         cx.notify();
       })))
       .when(asking, (el) => el
         .child(div().flex_none().text_size(TYPE.sm).text_color(c.ink).child("Dismiss it? The agent decides."))
-        .child(link("bc-ask-yes", "Dismiss", (_e, cx) => this.dismissAsk(q, cx), "danger"))
-        .child(link("bc-ask-no", "Keep", (_e, cx) => {
+        .child(link(this.id("bc-ask-yes"), "Dismiss", (_e, cx) => this.dismissAsk(q, cx), "danger"))
+        .child(link(this.id("bc-ask-no"), "Keep", (_e, cx) => {
           this.dismissing = null;
           cx.notify();
         })))
-      .child(actionButton(c, "bc-ask-min", null, (_e, cx) => this.minimiseAsk(cx), { icon: "chevron-down", tone: "quiet", tooltip: "Minimise: the agent keeps waiting" }));
+      .child(actionButton(c, this.id("bc-ask-min"), null, (_e, cx) => this.minimiseAsk(cx), { icon: "chevron-down", tone: "quiet", tooltip: "Minimise: the agent keeps waiting" }));
     let h = CONTROL + SPACE[3];
 
     // The intro (first question only) and the question.
@@ -2435,13 +2446,13 @@ export class Composer {
                         .child(div().text_size(TYPE.sm).text_color(c.muted).child("Couldn't draw it here"))
                         .when(Boolean(d?.error), (col) => col.child(div().text_center().text_size(TYPE.xs).line_height(`${LINE.xs}px`).text_color(c.muted).max_h(LINE.xs * 2).overflow_hidden()
                           .child(String(d.error).split("\n")[0].trim())))
-                        .when(Boolean(o.mockupFile), (col) => col.child(link(`bc-ask-open-${i}`, "Open in browser", (_e, cx) => {
+                        .when(Boolean(o.mockupFile), (col) => col.child(link(this.id(`bc-ask-open-${i}`), "Open in browser", (_e, cx) => {
                           cx.stop_propagation();
                           openInBrowser(o.mockupFile, cx);
                         }))),
                     ))
                     // Placed by its own absolute box; the clickable inside (clickable makes its element relative).
-                    .when(d?.state === "ready", (el) => el.child(div().absolute().top(SPACE[3]).right(SPACE[3]).child(actionButton(c, `bc-ask-zoom-${i}`, null, (_e, cx) => {
+                    .when(d?.state === "ready", (el) => el.child(div().absolute().top(SPACE[3]).right(SPACE[3]).child(actionButton(c, this.id(`bc-ask-zoom-${i}`), null, (_e, cx) => {
                       cx.stop_propagation();
                       open(i);
                     }, { icon: "expand", tone: "secondary" })))),
@@ -2449,7 +2460,7 @@ export class Composer {
                 .child(h_flex().h(CHIP).gap(SPACE[3]).items_center().child(glyph(i + 1, CHIP)).child(div().flex_1().min_w(0).truncate().text_size(TYPE.md).font_medium().child(o.label)))
                 .when(Boolean(o.meaning), (el) => el.child(div().max_h(LINE.sm * 3).overflow_hidden().text_size(TYPE.sm).line_height(`${LINE.sm}px`).text_color(c.muted).child(o.meaning))),
               c,
-              `bc-ask-tile-${i}`,
+              this.id(`bc-ask-tile-${i}`),
             );
           }));
       });
@@ -2502,7 +2513,7 @@ export class Composer {
                 .when(on, (b) => b.bg(c.accent).child(svg(ICON("check")).size(GLYPH.xs).text_color(c.accentInk))),
             )),
           c,
-          `bc-ask-opt-${i}`,
+          this.id(`bc-ask-opt-${i}`),
         );
       });
       h += listH;
@@ -2526,7 +2537,7 @@ export class Composer {
             .when(!picks.length, (el) => el.text_color(c.faint))
             .child(picks.length ? `Answer with ${picks.length} picked` : "Pick one or more"),
         ),
-        "bc-ask-multi",
+        this.id("bc-ask-multi"),
         c,
       )
       : null;
@@ -2549,7 +2560,7 @@ export class Composer {
       .child(head)
       .child(
         div()
-          .id(`bc-ask-scroll-${q.id}-${at.step}`)
+          .id(this.id(`bc-ask-scroll-${q.id}-${at.step}`))
           .flex_none()
           .mt(SPACE[3])
           .h(shownH - CONTROL - SPACE[2])
@@ -2594,7 +2605,7 @@ export class Composer {
           .child(div().flex_none().text_size(TYPE.md).font_medium().text_color(c.accent).child(`${q.fromName ?? this.nameOf(q.from)} is waiting for your answer`))
           .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.muted).child(`${n} left${more > 0 ? ` · ${more} more set${more > 1 ? "s" : ""}` : ""}`)),
         c,
-        "bc-ask-bar",
+        this.id("bc-ask-bar"),
       ),
     };
   }
@@ -2647,7 +2658,7 @@ export class Composer {
         .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.muted).child(r.hint))
         .child(div().flex_none().px(SPACE[2]).rounded(SIZE.nested).text_size(TYPE.xs).font_medium().text_color(agentRow ? c.faint : color).child(r.tag)),
       c,
-      `bc-row-${r.id}`,
+      this.id(`bc-row-${r.id}`),
     );
   }
 
@@ -2674,10 +2685,11 @@ export class Composer {
 /** A composer for a page's box: `onSend(text, cx)` gets what was written, with each attached file's path on a line of its own as the chat sends them, after the box is cleared; `onAnswer(q, answers, cx)` gets what was answered on its question cards.
  * @param {any} given
  * @param {any} cx
- * @param {{ minRows?: number, placeholder?: string, onSend: (text: string, cx: any) => void, onAnswer?: (q: any, answers: any, cx: any) => void }} opts
+ * @param {{ key?: string, minRows?: number, placeholder?: string, onSend: (text: string, cx: any) => void, onAnswer?: (q: any, answers: any, cx: any) => void }} opts
  */
-export function pageComposer(given, cx, { minRows, placeholder, onSend, onAnswer }) {
-  const comp = new Composer({});
+export function pageComposer(given, cx, { key, minRows, placeholder, onSend, onAnswer }) {
+  // Several page composers can share a page (work.js has three): each gets ids of its own.
+  const comp = new Composer({ key: key || `page${++pageComposers}` });
   comp.init(given, cx);
   comp.minRows = minRows;
   comp.placeholder = placeholder;
@@ -2691,6 +2703,9 @@ export function pageComposer(given, cx, { minRows, placeholder, onSend, onAnswer
   };
   return comp;
 }
+
+/** How many page composers were made, so each one's element ids stay its own. */
+let pageComposers = 0;
 
 /** Clears a composer's draft: its text, its files and the pane it had open. */
 export function resetComposer(comp) {

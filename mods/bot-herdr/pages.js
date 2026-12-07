@@ -1,19 +1,19 @@
 // The pages of the bot-herdr layout: the five destinations the sidebar (sidebar.js) moves between
-// (Home, Threads, which holds the Chat, Agents, Library and Settings, plus herdr's Terminals), the
+// (Chat, Tasks, Goals, Library and Settings, plus herdr's Terminals), the
 // sub-tab open inside a destination, and where a view that used to be its own destination is
 // reached from now. Pure helpers plus the calls that switch, shared by every view.
 
 import { layout, run, shared, setShared } from "herdr";
 
 export const STACK = "pages";
-/** The outer stack: the five destinations, or herdr's own terminals (Agents › Terminals). */
+/** The outer stack: the five destinations, or herdr's own terminals. */
 export const STAGE = "stage";
 
 /** The destinations, in order (the sidebar draws its own list: Chat first, Settings at the foot). */
 export const PAGES = [
-  { id: "home", icon: "page-home", label: "Home" },
-  { id: "threads", icon: "page-chat", label: "Threads" },
-  { id: "agents", icon: "users", label: "Agents" },
+  { id: "chat", icon: "page-chat", label: "Chat" },
+  { id: "tasks", icon: "page-tasks", label: "Tasks" },
+  { id: "goals", icon: "page-goals", label: "Goals" },
   { id: "library", icon: "page-library", label: "Library" },
   { id: "settings", icon: "page-settings", label: "Settings", gear: true },
 ];
@@ -23,11 +23,10 @@ export const PAGES = [
  * sub-tab inside it. `showPage` takes both names, so a link anywhere in the app keeps working.
  */
 const WHERE = {
-  // The Orchestrator chat, a task and a plan are each a thread: Threads lists them and opens one.
-  chat: ["threads"],
-  tasks: ["threads"],
-  plans: ["threads"],
-  terminals: ["agents", "terminals"],
+  chat: ["chat"],
+  terminals: ["terminals"],
+  plans: ["tasks"],
+  threads: ["tasks"],
   knowledge: ["library", "knowledge"],
   learning: ["library", "learning"],
   scripts: ["library", "scripts"],
@@ -47,6 +46,10 @@ export const OUTGOING = "bot-herdr.outgoing";
 export const OPEN_TASK = "bot-herdr.open-task";
 /** The thread Threads should open: { id, at }; the id "orchestrator" is the Orchestrator's chat. */
 export const OPEN_THREAD = "bot-herdr.open-thread";
+/** The task or goal Tasks or Goals should open: { kind: "task" | "goal", id, at }; a null id is the list. */
+export const OPEN_WORK = "bot-herdr.open-work";
+/** Each known thread's kind, { [id]: "task" | "goal" }, cached by the work pages so openThread can route. */
+export const THREAD_KINDS = "bot-herdr.thread-kinds";
 
 /** The sub-tab `dest` is showing, or null when it does not remember one. */
 export function subOf(dest, all = shared(SUB)) {
@@ -104,30 +107,22 @@ export function viewShown(id, root = layout()) {
 }
 
 /**
- * Shows a destination, or the view that used to be one: "chat" opens the Orchestrator's thread
- * with the keyboard in its composer, "tasks" and "plans" the thread list, "issues" Library ›
- * Issues, "metrics" Settings › Usage.
+ * Shows a destination, or the view that used to be one: "chat" puts the keyboard in its composer,
+ * "terminals" shows herdr's panes, "plans" and "threads" Tasks, "issues" Library › Issues,
+ * "metrics" Settings › Usage.
  */
 export function showPage(id) {
   const where = WHERE[id];
   const dest = where ? where[0] : id;
   const sub = where?.[1] ?? null;
-  if (sub) setSub(dest, sub);
-  if (id === "chat") setShared(OPEN_THREAD, { id: "orchestrator", at: Date.now() });
-  run("layout.select", { stack: STAGE, child: sub === "terminals" ? "terminals" : STACK });
-  run("layout.select", { stack: STACK, child: dest });
-  if (id === "chat") setShared(FOCUS, Date.now());
-}
-
-/** Agents › Fleet | Terminals: Terminals is herdr's own pane stage, so the stage switches. */
-export function showAgentsTab(id) {
-  if (id === "terminals") {
+  if (dest === "terminals") {
     run("layout.select", { stack: STAGE, child: "terminals" });
-    run("layout.select", { stack: STACK, child: "agents" });
     return;
   }
+  if (sub) setSub(dest, sub);
   run("layout.select", { stack: STAGE, child: STACK });
-  run("layout.select", { stack: STACK, child: "agents" });
+  run("layout.select", { stack: STACK, child: dest });
+  if (id === "chat") setShared(FOCUS, Date.now());
 }
 
 /** Settings, on one of its sections ("agents", "general", "usage", "resilience", "harnesses"). */
@@ -136,33 +131,44 @@ export function showSettings(section = null) {
   showPage("settings");
 }
 
-/** Opens a thread on Threads (its Conversation); with no id, the thread list. */
-export function openThread(id) {
-  setShared(OPEN_THREAD, id ? { id: String(id), at: Date.now() } : { id: null, list: true, at: Date.now() });
-  showPage("threads");
+/** Opens a task on Tasks or a goal on Goals; with no id, that page's list. */
+export function openWork(kind, id) {
+  const k = kind === "goal" ? "goal" : "task";
+  setShared(OPEN_WORK, { kind: k, id: id ? String(id) : null, at: Date.now() });
+  showPage(k === "goal" ? "goals" : "tasks");
+}
+
+/**
+ * Opens a thread on its work page. The kind comes from what the work pages last listed, not the
+ * id's prefix (a plan task can turn into a goal); unknown ids open on Tasks.
+ */
+export function openThread(id, kind = null) {
+  const kinds = /** @type {Record<string, string> | null} */ (shared(THREAD_KINDS));
+  const known = id && kinds && typeof kinds === "object" ? kinds[String(id)] : null;
+  openWork(kind ?? known ?? "task", id);
 }
 
 /** The thread Threads has open now: "orchestrator" for the chat, an id, or null for the list. */
 export const THREAD_SHOWN = "bot-herdr.thread-shown";
 
-/** What the sidebar marks as open: "chat", "threads" (the list or a thread), "terminals" or a page id. */
+/** What the sidebar marks as open: "terminals" or a page id. */
 export function shownPlace(root = layout()) {
   if (activeStage(root) === "terminals") return "terminals";
-  const page = activePage(root);
-  if (page === "threads") return shared(THREAD_SHOWN) === "orchestrator" ? "chat" : "threads";
-  return page;
+  return activePage(root);
 }
 
-/** Shows an agent's own terminal on Agents › Terminals. */
+/** Shows an agent's own terminal on Terminals. */
 export function openTerminal(address) {
   showPage("terminals");
   run("agent.focus", { terminal: address });
 }
 
-/** Sends a message as if typed in the chat (to the Orchestrator, unless it @s someone), and shows the chat. */
+/** Sends a message as if typed in the chat (to the Orchestrator, unless it @s someone), staying on this page. */
 export function sendFromChat(text) {
-  setShared(OUTGOING, { text, at: Date.now() });
-  showPage("chat");
+  const prev = /** @type {any} */ (shared(OUTGOING));
+  const prior = Array.isArray(prev?.items) ? prev.items.slice(-19) : prev?.at && prev?.text ? [{ text: prev.text, at: prev.at }] : [];
+  const at = Math.max(Date.now(), (prev?.at ?? 0) + 1); // two sends in one millisecond stay apart
+  setShared(OUTGOING, { text, at, items: [...prior, { text, at }] });
 }
 
 /** Asks the Orchestrator to make an agreed plan a task and start it (Plans page and plan sheet). */

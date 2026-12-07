@@ -93,35 +93,35 @@
                 {
                   "id": "pages",
                   "type": "stack",
-                  "active": "threads",
+                  "active": "chat",
                   "children": [
                     {
-                      "id": "home",
+                      "id": "chat",
                       "type": "block",
                       "content": {
                         "mod": "bot-herdr",
                         "props": {
-                          "view": "home"
+                          "view": "chat"
                         }
                       }
                     },
                     {
-                      "id": "threads",
+                      "id": "tasks",
                       "type": "block",
                       "content": {
                         "mod": "bot-herdr",
                         "props": {
-                          "view": "threads"
+                          "view": "tasks"
                         }
                       }
                     },
                     {
-                      "id": "agents",
+                      "id": "goals",
                       "type": "block",
                       "content": {
                         "mod": "bot-herdr",
                         "props": {
-                          "view": "agents"
+                          "view": "goals"
                         }
                       }
                     },

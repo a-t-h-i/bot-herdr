@@ -9,7 +9,8 @@
 
 import { join } from "node:path";
 import { slug } from "../../roster.js";
-import { DATA, ENGINE, readJson } from "./core.mjs";
+import { DATA, ENGINE, listDir, readJson, readJsonl, store } from "./core.mjs";
+import { usageTotals } from "./tasks.mjs";
 
 export const WINDOWS = ["today", "7d", "30d", "all"];
 export const DEFAULT_WINDOW = "7d";
@@ -286,3 +287,20 @@ const answerOf = (span, sums, list) => ({
   },
   agents: list,
 });
+
+/** The turns recorded on the project's tasks, which an older agent or a moved app home may miss. */
+function projectUsage(root) {
+  const dir = store(root, "tasks");
+  return listDir(dir).filter((d) => d.isDirectory()).flatMap((d) => readJsonl(join(dir, d.name, "usage.jsonl")));
+}
+
+/** Today's spend across the fleet: the agent terminals' turns and the tasks' own, each turn once. */
+export function todaySpend(at = new Date(), root = null) {
+  const from = windowOf("today", at).from?.toISOString() ?? null;
+  const records = dedupe([
+    ...listDir(join(DATA, "usage")).filter((d) => d.isFile() && d.name.endsWith(".jsonl")).flatMap((d) => readJsonl(join(DATA, "usage", d.name))),
+    ...(root ? projectUsage(root) : []),
+  ]).filter((r) => r && (!from || String(r.at ?? "") >= from));
+  const totals = usageTotals(records);
+  return { window: "today", turns: records.length, costUsd: totals.costUsd, tokens: totals.tokens, minutes: totals.minutes };
+}

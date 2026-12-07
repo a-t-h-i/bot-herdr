@@ -1,9 +1,9 @@
-// Settings → Repo history: .bot-herdr/ in the project's git, or out of it, with one commit.
+// Settings → Repo history: .bot-herdr/knowledge/*.md in the project's git, or all of .bot-herdr/ out of it, with one commit.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,12 +16,22 @@ const access = (cwd, args = [], env = {}) => JSON.parse(run(cwd, ["access", ...a
 const git = (cwd, args) => spawnSync("git", args, { cwd, encoding: "utf8" });
 const gitOut = (cwd, args) => git(cwd, args).stdout.trim();
 const commits = (cwd) => Number(gitOut(cwd, ["rev-list", "--count", "HEAD"]));
+const KNOWLEDGE = ".bot-herdr/knowledge/dev.md";
+const BLOCK = ["# bot-herdr runtime state (never commit)", "/data/bot-herdr/", "/.bot-herdr/*", "!/.bot-herdr/knowledge/", "/.bot-herdr/knowledge/*", "!/.bot-herdr/knowledge/*.md"];
 
-/** A folder with a commit that holds .bot-herdr/tasks/x.json. */
+/** Runtime state plus one knowledge file and an archived one: only dev.md is repo history. */
+function seed(dir) {
+  mkdirSync(join(dir, ".bot-herdr", "tasks"), { recursive: true });
+  mkdirSync(join(dir, ".bot-herdr", "knowledge", "archive"), { recursive: true });
+  writeFileSync(join(dir, ".bot-herdr", "tasks", "x.json"), "{}\n");
+  writeFileSync(join(dir, ".bot-herdr", "knowledge", "dev.md"), "# dev\n");
+  writeFileSync(join(dir, ".bot-herdr", "knowledge", "archive", "old.md"), "# old\n");
+}
+
+/** A folder with a commit that holds .bot-herdr/tasks/x.json and .bot-herdr/knowledge/dev.md. */
 function repo(name) {
   const dir = join(tmp, name);
-  mkdirSync(join(dir, ".bot-herdr", "tasks"), { recursive: true });
-  writeFileSync(join(dir, ".bot-herdr", "tasks", "x.json"), "{}\n");
+  seed(dir);
   git(dir, ["init", "-q"]);
   git(dir, ["config", "user.name", "Test"]);
   git(dir, ["config", "user.email", "test@example.com"]);
@@ -33,8 +43,7 @@ function repo(name) {
 /** A folder whose only commit holds README.md; .bot-herdr/ is there but untracked, and there is no .gitignore. */
 function fresh(name) {
   const dir = join(tmp, name);
-  mkdirSync(join(dir, ".bot-herdr", "tasks"), { recursive: true });
-  writeFileSync(join(dir, ".bot-herdr", "tasks", "x.json"), "{}\n");
+  seed(dir);
   writeFileSync(join(dir, "README.md"), "hi\n");
   git(dir, ["init", "-q"]);
   git(dir, ["config", "user.name", "Test"]);
@@ -72,7 +81,9 @@ test("off untracks .bot-herdr once, and on tracks it again", () => {
   const on = access(dir, ["--repo-history", "on"]);
   assert.equal(on.repoHistory, true);
   assert.ok(!/^\.bot-herdr\/$/m.test(readFileSync(join(dir, ".gitignore"), "utf8")));
-  assert.notEqual(gitOut(dir, ["ls-files", "--", ".bot-herdr"]), "");
+  assert.equal(gitOut(dir, ["ls-files", "--", ".bot-herdr"]), KNOWLEDGE);
+  assert.equal(commits(dir), before + 2);
+  assert.equal(access(dir, ["--repo-history", "on"]).repoHistoryNote, "already tracked");
   assert.equal(commits(dir), before + 2);
   assert.equal(gitOut(dir, ["log", "-1", "--format=%s"]), "Track bot-herdr's repo history in git");
   // the user's setting is the user's: an agent's patch is refused and changes nothing
@@ -101,9 +112,38 @@ test("on tracks .bot-herdr in a project with no .gitignore", () => {
   const before = commits(dir);
   const on = access(dir, ["--repo-history", "on"]);
   assert.equal(on.repoHistoryError, null);
-  assert.notEqual(gitOut(dir, ["ls-files", "--", ".bot-herdr"]), "");
+  assert.equal(gitOut(dir, ["ls-files", "--", ".bot-herdr"]), KNOWLEDGE);
   assert.equal(commits(dir), before + 1);
   assert.equal(gitOut(dir, ["log", "-1", "--format=%s"]), "Track bot-herdr's repo history in git");
+  assert.deepEqual(readFileSync(join(dir, ".gitignore"), "utf8").split("\n"), [...BLOCK, ""]);
+});
+
+test("on stages only knowledge/*.md and .gitignore, untracking legacy runtime files", () => {
+  const dir = repo("knowledge-only");
+  writeFileSync(join(dir, ".gitignore"), "node_modules\r\n.bot-herdr/\r\n");
+  writeFileSync(join(dir, "wip.txt"), "wip\n");
+  git(dir, ["add", "wip.txt"]);
+  const on = access(dir, ["--repo-history", "on"]);
+  assert.equal(on.repoHistoryError, null);
+  const changed = gitOut(dir, ["show", "--name-only", "--format=", "HEAD"]).split("\n").filter(Boolean).sort();
+  assert.deepEqual(changed, [".bot-herdr/knowledge/archive/old.md", ".bot-herdr/tasks/x.json", ".gitignore"]);
+  assert.equal(gitOut(dir, ["ls-tree", "-r", "--name-only", "HEAD", "--", ".bot-herdr"]), KNOWLEDGE);
+  assert.equal(gitOut(dir, ["diff", "--cached", "--name-only"]), "wip.txt");
+  assert.deepEqual(readFileSync(join(dir, ".gitignore"), "utf8").split("\r\n"), ["node_modules", "", ...BLOCK, ""]);
+});
+
+test("on succeeds with an empty or missing knowledge folder", () => {
+  const empty = fresh("empty-knowledge");
+  rmSync(join(empty, ".bot-herdr", "knowledge"), { recursive: true });
+  mkdirSync(join(empty, ".bot-herdr", "knowledge"));
+  const on = access(empty, ["--repo-history", "on"]);
+  assert.equal(on.repoHistoryError, null);
+  assert.equal(gitOut(empty, ["ls-files", "--", ".bot-herdr"]), "");
+  assert.equal(gitOut(empty, ["log", "-1", "--format=%s"]), "Track bot-herdr's repo history in git");
+  const missing = fresh("missing-knowledge");
+  rmSync(join(missing, ".bot-herdr", "knowledge"), { recursive: true });
+  assert.equal(access(missing, ["--repo-history", "on"]).repoHistoryError, null);
+  assert.equal(gitOut(missing, ["ls-files", "--", ".bot-herdr"]), "");
 });
 
 test("on removes a bare .bot-herdr rule before tracking", () => {

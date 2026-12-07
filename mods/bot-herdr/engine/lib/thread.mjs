@@ -12,7 +12,6 @@ import { DATA, UsageError, appendJsonl, bodyText, listDir, myAddress, need, now,
 import * as Q from "./ask.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
-import { terminalName } from "./home.mjs";
 import { runGit, taskCwd } from "./workspace.mjs";
 
 /** The seven states of the design language's state table, in the order Home ranks them. */
@@ -65,6 +64,14 @@ export function compactNumber(value) {
   if (Math.abs(n) >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (Math.abs(n) >= 1e3) return `${Math.round(n / 1e3)}k`;
   return String(Math.round(n));
+}
+
+/** A terminal's readable name: its spawn name, else its herdr tab's title (not a bare number), else its address. */
+export function terminalName(t) {
+  if (typeof t.name === "string" && t.name.trim()) return t.name;
+  const where = String(t.where ?? "");
+  const tab = where.slice(where.lastIndexOf(" / ") + 3).trim();
+  return where.includes(" / ") && tab && !/^\d+$/.test(tab) ? tab : t.address;
 }
 
 /** Every live and finished herdr terminal (`hc ls --all --json`), [] when herdr is not running. */

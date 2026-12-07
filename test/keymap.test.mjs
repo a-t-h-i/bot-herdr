@@ -19,11 +19,12 @@ test("the map names the spec's global keys, view-local bot-herdr keys and each p
     assert.ok(match, `the views map names ${key}`);
     assert.match(match.action, /in bot-herdr views/i, `${key} says it runs in bot-herdr views`);
   }
-  const threads = rows.filter((r) => r.context === "threads");
+  assert.ok(!views.some((r) => r.keys.includes("Ctrl+6")), "Settings has no number shortcut");
+  const work = rows.filter((r) => r.context === "work");
   for (const key of ["J", "K", "Home", "End", "Space", "Enter", "Esc", "1", "9", "Ctrl+Enter"]) {
-    assert.ok(threads.some((r) => r.keys.includes(key)), `the threads map names ${key}`);
+    assert.ok(work.some((r) => r.keys.includes(key)), `the work map names ${key}`);
   }
-  assert.ok(overlayRows().length >= 12);
+  assert.equal(overlayRows().length, 11);
   for (const r of overlayRows()) assert.ok(r.action.length > 0, `a row has an action: ${r.keys}`);
 });
 
@@ -45,7 +46,7 @@ test("the map has no collisions: one key, one row per context", () => {
 });
 
 test("contexts are the pages the map names, in the destinations order", () => {
-  assert.deepEqual(contexts(), ["global", "views", "home", "threads", "agents"]);
+  assert.deepEqual(contexts(), ["global", "views", "work"]);
 });
 
 test("the pure helpers answer on hostile input: junk maps, not throws", () => {
@@ -57,5 +58,5 @@ test("the pure helpers answer on hostile input: junk maps, not throws", () => {
     assert.ok(Array.isArray(contexts(bad)));
     assert.ok(Array.isArray(overlayRows(bad)));
   }
-  assert.deepEqual(collisions(KEYMAP.filter((r) => r.context === "threads")), []);
+  assert.deepEqual(collisions(KEYMAP.filter((r) => r.context === "work")), []);
 });
