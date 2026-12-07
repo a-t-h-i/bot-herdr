@@ -1,4 +1,4 @@
-// The team: the six roles (Orchestrator, Design, Dev, QA, Research, Scout) and any agents the
+// The team: the seven roles (Orchestrator, Sub-Orchestrator, Design, Dev, QA, Research, Scout) and any agents the
 // user adds, each on a harness with a model and an effort level. Pure functions, shared by the
 // mod and the bh tool, so `npm test` can check them without herdr.
 
@@ -7,9 +7,10 @@ import { MODELS } from "./models.js";
 /** Where the roster is kept (herdr shared state: every copy of the mod sees it, and it is saved). */
 export const ROSTER_KEY = "bot-herdr.agents";
 
-/** The roles every space has. `edits`: whether the role may change files. */
+/** The roles every space has. `edits`: whether the role may change files; `inherit`: its default for inheriting context. */
 export const ROLES = [
   { role: "orchestrator", name: "Orchestrator", aliases: ["master", "oracle", "lead"], edits: true, does: "Plans, hands work to the others, checks it and reports back. Gets every message that names no one." },
+  { role: "sub-orchestrator", name: "Sub-Orchestrator", aliases: ["sub", "thread-lead"], edits: true, inherit: true, does: "Owns one Task or Goal thread, delegates Work Orders, and resolves when verified." },
   { role: "design", name: "Design", aliases: ["frontend", "designer"], edits: true, does: "UI, frontend logic, styling and accessibility." },
   { role: "dev", name: "Dev", aliases: ["backend"], edits: true, does: "Backend, APIs, data, security and integrations." },
   { role: "qa", name: "QA", aliases: ["test", "tests"], edits: true, does: "The quality gate: review and tests, as deep as the change's risk." },
@@ -132,6 +133,7 @@ const clean = (a, i, fallback) => migrateArgs({
   instructions: String(a.instructions ?? "").trim(),
   does: String(a.does ?? "").trim(),
   lead: Boolean(a.lead),
+  ...(a.inherit === undefined ? {} : { inherit: Boolean(a.inherit) }),
   // The models and harnesses it fails over to when its own runs out (the first one first).
   fallbacks: fallbacks(a.fallbacks),
   // The skills and MCP servers it may use; empty = whatever its harness has installed.
@@ -148,14 +150,14 @@ function uniqueName(name, taken) {
   return out;
 }
 
-/** The user's own agents, after the six roles, each under a name no role or earlier agent has. */
+/** The user's own agents, after the seven roles, each under a name no role or earlier agent has. */
 function ownAgents(list, used) {
   const taken = new Set(ROLES.flatMap((r) => [slug(r.name), ...r.aliases]));
   return list.filter((a) => a.role === "custom" && !used.has(a)).map((a) => ({ ...a, name: uniqueName(a.name, taken), lead: false }));
 }
 
 /**
- * The roster as stored, made whole: the six roles in order (each with what was saved for it),
+ * The roster as stored, made whole: the seven roles in order (each with what was saved for it),
  * then the user's own agents. The Orchestrator leads. With nothing stored, every role runs on
  * the first installed harness at its default model.
  */
@@ -172,9 +174,11 @@ export function roster(stored, known = []) {
   const stock = ROLES.map((r) => {
     // A roster from before the roles: its lead is the Orchestrator.
     const saved = take((a) => a.role === r.role) ?? (r.role === "orchestrator" ? take((a) => a.role === "custom" && (a.id === "orchestrator" || a.lead)) : null);
-    return { ...(saved ?? { id: r.role, harness: fallback, model: "", effort: "", args: "", instructions: "", skills: [], mcp: [] }), role: r.role, name: r.name, lead: r.role === "orchestrator" };
+    const entry = { ...(saved ?? { id: r.role, harness: fallback, model: "", effort: "", args: "", instructions: "", skills: [], mcp: [] }), role: r.role, name: r.name, lead: r.role === "orchestrator" };
+    if (r.inherit === true) entry.inherit = saved?.inherit === undefined ? true : Boolean(saved.inherit);
+    return entry;
   });
-  // The six roles first: the user's own agents follow them.
+  // The seven roles first: the user's own agents follow them.
   return [...stock, ...ownAgents(list, used)];
 }
 

@@ -15,7 +15,7 @@ export const fileKey = (address) => String(address).replace(/[\\/]/g, "_");
 /** A directory entry's name, whether `readdir` hands back a name or a Dirent. */
 export const entryName = (entry) => (typeof entry === "string" ? entry : String(entry?.name ?? ""));
 
-/** An agent's reply log (`replies/<key>.jsonl`): one { id, at, kind, name, space, text } per turn, oldest first; unreadable lines dropped. */
+/** An agent's reply log (`replies/<key>.jsonl`): one { id, at, kind, name, space, thread, text } per turn (thread null when absent), oldest first; unreadable lines dropped. */
 export function logEntries(text) {
   const out = [];
   for (const line of String(text ?? "").split("\n")) {
@@ -32,6 +32,7 @@ export function logEntries(text) {
         kind,
         name: got.name ?? null,
         space: got.space ?? null,
+        thread: typeof got.thread === "string" && got.thread ? got.thread : null,
         text: hasText ? got.text : "",
       });
     } catch {

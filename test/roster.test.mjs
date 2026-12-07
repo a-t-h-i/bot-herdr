@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { roster, argvOf, runnable, runningAs, effortsOf, modelsOf, findAgent, parseModelList, blank, slug, looksLikeInstructions } from "../mods/bot-herdr/roster.js";
+import { roster, roleOf, argvOf, runnable, runningAs, effortsOf, modelsOf, findAgent, parseModelList, blank, slug, looksLikeInstructions } from "../mods/bot-herdr/roster.js";
 import { replyFile, push, shown, isNew, outcome, scrollBy, clampScroll, KEEP, SHOWN, addComment, editComment, resolveComment, deleteComment } from "../mods/bot-herdr/feed.js";
 import { teamBrief, orchestratorBrief } from "../mods/bot-herdr/brief.js";
 
@@ -10,11 +10,11 @@ const known = [
   { key: "pi", name: "pi", run: ["pi"], installed: false },
 ];
 
-test("the six roles are always there, in order, on the first installed harness", () => {
+test("the seven roles are always there, in order, on the first installed harness", () => {
   const list = roster(undefined, known);
-  assert.deepEqual(list.map((a) => a.name), ["Orchestrator", "Design", "Dev", "QA", "Research", "Scout"]);
-  assert.deepEqual(list.map((a) => a.harness), Array(6).fill("claude"));
-  assert.deepEqual(list.map((a) => a.lead), [true, false, false, false, false, false]);
+  assert.deepEqual(list.map((a) => a.name), ["Orchestrator", "Sub-Orchestrator", "Design", "Dev", "QA", "Research", "Scout"]);
+  assert.deepEqual(list.map((a) => a.harness), Array(7).fill("claude"));
+  assert.deepEqual(list.map((a) => a.lead), [true, false, false, false, false, false, false]);
   assert.equal(roster(null, [])[0].harness, "claude");
 });
 
@@ -29,13 +29,24 @@ test("saved choices stick to their role; the user's own agents follow them; an o
   assert.equal(dev.model, "gpt-6.1-sol");
   assert.equal(list[0].harness, "codex"); // the old lead's choices
   assert.equal(list[0].name, "Orchestrator");
-  assert.equal(list.length, 7); // the user's own agent follows the six roles
-  assert.equal(list[6].role, "custom");
-  assert.equal(list[6].name, "Reviewer");
-  assert.equal(list[6].lead, false);
+  assert.equal(list.length, 8); // the user's own agent follows the seven roles
+  assert.equal(list[7].role, "custom");
+  assert.equal(list[7].name, "Reviewer");
+  assert.equal(list[7].lead, false);
   assert.equal(findAgent(list, "@backend")?.role, "dev");
   assert.equal(findAgent(list, "frontend")?.role, "design");
   assert.equal(findAgent(list, "reviewer")?.name, "Reviewer");
+});
+
+test("the Sub-Orchestrator inherits by default, keeps a saved inherit: false, edits and answers to its aliases", () => {
+  const list = roster(undefined, known);
+  assert.equal(list[1].role, "sub-orchestrator");
+  assert.equal(list[1].inherit, true);
+  assert.equal(list[1].lead, false);
+  assert.equal(roster([{ role: "sub-orchestrator", inherit: false }], known)[1].inherit, false);
+  assert.equal(roleOf("sub-orchestrator").edits, true);
+  for (const word of ["sub", "@sub", "thread-lead", "sub-orchestrator"]) assert.equal(findAgent(list, word)?.role, "sub-orchestrator", word);
+  assert.equal(list[0].inherit, undefined);
 });
 
 test("the user's own agents keep their names unique and their one-line description", () => {
@@ -45,8 +56,8 @@ test("the user's own agents keep their names unique and their one-line descripti
     { id: "3", role: "custom", name: "Helper", harness: "codex", does: "Checks the docs." },
     { id: "4", role: "custom", name: "Helper", harness: "codex" },
   ], known);
-  assert.deepEqual(list.slice(6).map((a) => a.name), ["Dev 2", "frontend 2", "Helper", "Helper 2"]);
-  assert.equal(list[8].does, "Checks the docs.");
+  assert.deepEqual(list.slice(7).map((a) => a.name), ["Dev 2", "frontend 2", "Helper", "Helper 2"]);
+  assert.equal(list[9].does, "Checks the docs.");
   assert.equal(blank(list, known).does, "");
 });
 
@@ -160,12 +171,12 @@ test("extra arguments that are a sentence become the agent's instructions", () =
   assert.equal(looksLikeInstructions(""), false);
   assert.equal(looksLikeInstructions("   "), false);
   const sentence = "Don't add the co-authored by claude in commit messages.";
-  const [, , , , research] = roster([{ role: "research", harness: "antigravity", args: sentence, instructions: "Cite sources." }], known);
+  const [, , , , , research] = roster([{ role: "research", harness: "antigravity", args: sentence, instructions: "Cite sources." }], known);
   assert.equal(research.args, "");
   assert.equal(research.instructions, `Cite sources.\n\n${sentence}`);
   const argv = argvOf(research, [{ key: "antigravity", run: ["agy"], installed: true }]);
   for (const word of sentence.split(/s+/)) assert.ok(!argv.includes(word), word);
-  assert.equal(roster([{ role: "dev", args: "--search" }], known)[2].args, "--search");
+  assert.equal(roster([{ role: "dev", args: "--search" }], known)[3].args, "--search");
 });
 
 test("comments on a reply: add, edit, resolve and delete; unknown ids change nothing", () => {

@@ -77,7 +77,10 @@ test("logNew(): never rewinds at on truncated/older read, handles same-ms distin
 
   // Legacy lines without kind/id/space default cleanly.
   const legacy = logEntries(JSON.stringify({ at: t1, name: "QA", text: "Legacy" }));
-  assert.deepEqual(legacy, [{ id: null, at: t1, kind: "reply", name: "QA", space: null, text: "Legacy" }]);
+  assert.deepEqual(legacy, [{ id: null, at: t1, kind: "reply", name: "QA", space: null, thread: null, text: "Legacy" }]);
+  // A thread id is kept; a missing or empty one is null.
+  assert.equal(logEntries(JSON.stringify({ at: t1, text: "x", thread: "t-20261207-abcd" }))[0].thread, "t-20261207-abcd");
+  assert.equal(logEntries(JSON.stringify({ at: t1, text: "x", thread: "" }))[0].thread, null);
 });
 
 test("scrollOnAdd(): preserves viewport anchor when scrolled up and snaps only on me or at bottom", () => {

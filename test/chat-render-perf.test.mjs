@@ -163,16 +163,16 @@ test("roster() and migrateArgs() handle malformed, null, and legacy JSON inputs 
   ];
   const snapshot = JSON.stringify(badStored[5]);
   const list = roster(badStored, KNOWN_10);
-  assert.equal(list.length, 7);
+  assert.equal(list.length, 8);
   assert.equal(list[0].role, "orchestrator");
   assert.equal(list[0].harness, "antigravity");
   assert.deepEqual(list[0].skills, ["review"]);
   assert.deepEqual(list[0].fallbacks, [{ harness: "claude", model: "7", effort: "" }]);
-  assert.equal(list[2].args, "");
-  assert.equal(list[2].instructions, "Always run tests before finishing");
+  assert.equal(list[3].args, "");
+  assert.equal(list[3].instructions, "Always run tests before finishing");
   assert.equal(JSON.stringify(badStored[5]), snapshot);
 
-  assert.equal(roster("not-an-array", []).length, 6);
+  assert.equal(roster("not-an-array", []).length, 7);
   const cleanEntry = { args: "", instructions: "" };
   assert.equal(migrateArgs(cleanEntry), cleanEntry);
 });
