@@ -196,7 +196,7 @@ test("comments on a task's steps reach the Orchestrator through bh task show", (
   const text = bh(["task", "show", id], dir).stdout;
   assert.match(text, /step 2 \("Build it"\): Use the orange button/);
   assert.match(text, /the task: Ship it Friday/);
-  bh(["task", "resolve", id], dir);
+  bh(["task", "resolve", id, "--all-comments"], dir);
   assert.doesNotMatch(bh(["task", "show", id], dir).stdout, /Open comments/);
 });
 

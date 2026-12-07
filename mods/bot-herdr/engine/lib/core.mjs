@@ -36,15 +36,18 @@ export const DATA = join(APP_HOME, "data", "bot-herdr");
  * they may do without asking: standard (the default) or full, plus commands the user allowed.
  */
 export function accessOf() {
-  const saved = readJson(join(DATA, "config.json"), {})?.agents ?? {};
+  const cfg = readJson(join(DATA, "config.json"), {}) ?? {};
+  const saved = cfg.agents ?? {};
   return {
     access: saved.access === "full" ? "full" : "standard",
     allow: Array.isArray(saved.allow) ? saved.allow.map((x) => String(x).trim()).filter(Boolean) : [],
     headless: saved.headless !== false,
-    // Settings → Git isolation: a new task's own branch, or worktree, or neither.
-    git: ["branch", "worktree"].includes(saved.git) ? saved.git : "off",
+    // Settings → Git isolation: a new task's own worktree (the default), or branch, or neither.
+    git: ["off", "branch", "worktree"].includes(saved.git) ? saved.git : "worktree",
     // Settings → Repo history: .bot-herdr/ committed and pushed with the project, unless turned off.
     repoHistory: saved.repoHistory !== false,
+    // Settings → Ship → Push after merge: `bh ship` pushes main to its remote, unless turned off.
+    shipPush: saved.shipPush !== false && cfg.ship?.pushAfterMerge !== false,
   };
 }
 
@@ -287,7 +290,7 @@ export function titleFrom(text, words = 6) {
 
 /**
  * Arguments: `--flag value`, `--flag=value`, bare `--flag` (true), repeated flags collect into
- * arrays when `many` names them. Everything else is positional.
+ * arrays when `many` names them, and `-m <message>` is `--message`. Everything else is positional.
  */
 export const BOOLEANS = ["json", "all", "review", "multi", "force", "on", "off"];
 
@@ -299,6 +302,10 @@ export function parseArgs(argv, many = [], booleans = BOOLEANS) {
     if (a === "--") {
       rest.push(...argv.slice(i + 1));
       break;
+    }
+    if (a === "-m" && argv[i + 1] !== undefined) {
+      flags.message = argv[++i];
+      continue;
     }
     const m = /^--([a-z][\w-]*)(?:=(.*))?$/i.exec(a);
     if (!m) {

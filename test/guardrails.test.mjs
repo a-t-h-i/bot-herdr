@@ -250,7 +250,7 @@ test("a paused task refuses spawns until it is resumed", async () => {
 test("autonomous mode without git isolation refuses to spawn", async () => {
   const T = await lib("lib/tasks.mjs");
   const dir = repo();
-  config({ autonomy: "autonomous", guardrails: { requireGitIsolationInAutonomous: true } });
+  config({ autonomy: "autonomous", guardrails: { requireGitIsolationInAutonomous: true }, agents: { access: "standard", git: "off" } });
   const task = T.newTask(dir, { request: "Autonomy", steps: ["One"] });
   const before = hcCalls().length;
   const r = run(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-1", "go"], dir);
@@ -357,7 +357,8 @@ test("bh task resolve is refused for a child and from another thread; its own le
   const wrong = run(["task", "resolve", task.id], dir, { BH_ROLE: "sub", BH_THREAD: "t-20260101-else" });
   assert.equal(wrong.code, 1);
   assert.match(wrong.err, /you work on thread t-20260101-else/);
-  assert.equal(run(["task", "resolve", task.id], dir, { BH_ROLE: "sub", BH_THREAD: task.id }).code, 0);
+  assert.equal(run(["task", "resolve", task.id, "--all-comments"], dir, { BH_ROLE: "sub", BH_THREAD: task.id }).code, 0);
+  assert.match(run(["task", "resolve", task.id], dir, { BH_ROLE: "sub", BH_THREAD: task.id }).out, /Not resolved: .*gate/, "its own lead reaches the resolution gate");
   assert.equal(run(["task", "resolve", task.id, "--comment", "c1"], dir, { BH_ROLE: "child" }).code, 1, "a missing comment still fails on its own");
 });
 

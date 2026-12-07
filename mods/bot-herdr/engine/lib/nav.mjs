@@ -8,6 +8,7 @@ import * as AP from "./approvals.mjs";
 import * as GH from "./github.mjs";
 import * as Q from "./ask.mjs";
 import { todaySpend } from "./metrics.mjs";
+import { readyShipItems } from "./ship.mjs";
 import { compactNumber, liveTerminals, logSkipped, oneLine, listThreads } from "./thread.mjs";
 
 const asList = (value) => (Array.isArray(value) ? value : []);
@@ -150,7 +151,7 @@ export function navData(root, { at = new Date(), terminals = null } = {}) {
     tasks: taskCounts(tasks),
     goals: goalCounts(goals),
     activeGoals: goals.filter((r) => r.state !== "done" && !ENDED.includes(r.goal?.status)).map(activeGoal),
-    ship: { ready: 0 },
+    ship: { ready: readyShipItems(root).length },
     needs,
     today: { costUsd: spend.costUsd, tokens: spend.tokens },
     skipped,

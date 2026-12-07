@@ -277,3 +277,14 @@ test("the checks table sync: a document without a Checks section gains one, and 
   assert.match(crlf, /\r\n## QA\r\nPASS\./);
   assert.ok(!/[^\r]\n/.test(crlf), "a Windows file keeps its line endings");
 });
+
+test("nav: ship.ready counts the ship queue's ready entries only", async () => {
+  const dir = join(tmp, "shipping");
+  mkdirSync(dir, { recursive: true });
+  const SHIP = await lib("lib/ship.mjs");
+  const { navData } = await lib("lib/nav.mjs");
+  SHIP.enqueueShip(dir, { thread: "t-20260101-aaaa" });
+  SHIP.enqueueShip(dir, { thread: "t-20260101-bbbb" });
+  SHIP.updateShipItem(dir, "t-20260101-bbbb", { state: "shipped" });
+  assert.deepEqual(navData(dir, { terminals: [] }).ship, { ready: 1 });
+});

@@ -185,7 +185,7 @@ export function taskState(task) {
   if (T.openComments(task).length || steps.some((s) => s.status === "blocked") || goal?.pendingAmendment || gate?.verdict === "BLOCKED") return "needsYou";
   if (task.status === "abandoned" || goal?.status === "stopped") return "failed";
   if (task.status === "paused" || goal?.status === "paused" || goal?.status === "waiting") return "paused";
-  if (goal?.awaitingQa || gate?.verdict === "CHANGES_REQUIRED" || steps.some((s) => s.status === "active" && isQaName(s.agent))) return "review";
+  if (task.status === "resolved" || goal?.awaitingQa || gate?.verdict === "CHANGES_REQUIRED" || steps.some((s) => s.status === "active" && isQaName(s.agent))) return "review";
   if (task.status === "done" || goal?.status === "reached") return "done";
   if (task.status === "active" || goal?.status === "running" || steps.some((s) => s.status === "active") || asList(task.children).some((c) => c.state === "open")) return "working";
   return "idle";

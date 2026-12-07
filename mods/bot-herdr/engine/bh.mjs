@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { argvOf, effortsOf, roleOf, slug, withPrompt } from "../roster.js";
+import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, bodyText, compactMarkerPath, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
@@ -28,6 +28,8 @@ import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
+import * as SHIP from "./lib/ship.mjs";
+import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
 import { tail, testCommand, testCounts, listProjectFiles } from "./scripts/lib/common.mjs";
@@ -43,7 +45,12 @@ Tasks
   bh task step <id> <n> start|done|block|skip|todo [--agent A] [--note N]
   bh task status <id> active|paused|done|abandoned     bh task archive <id>   bh task delete <id>  (not while active; its worktree goes, its branch stays)
   bh task comment <id> [--step N] "<text>"  [--edit <cid> "<text>" | --delete <cid>]
-  bh task resolve <id> [--comment <cid>]       (the user's comments; all of them without --comment)
+  bh task resolve <id> --comment <cid> | --all-comments   mark the user's comments addressed
+  bh task commit <id> -m "<message>" [--allow-outside <file>]…   (the thread's lead) commit the thread's changes on its branch,
+                                  inside its merged Work Orders' write_scope, with a Thread: <id> trailer
+  bh task resolve <id> --summary-file <file|->   (the thread's lead) the resolution receipt gate: steps done, a green
+                                  bh check on a clean HEAD, QA PASS on HEAD when qa-risk is medium/high, a summary
+                                  with ## What changed and ## How it was checked, a clean tree; then queued for bh ship
   bh task new … [--lead|--no-lead] [--since-turn N]   start the task's own lead (Sub-Orchestrator) from a kickoff handover
   bh task wake <id> [--message "<text>"]   (also bh goal wake, bh thread wake) message the thread's lead, or restart it from a handover
   bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
@@ -122,7 +129,12 @@ Scripts
   bh scripts                      bh scripts show <name>        bh scripts run <name> [args…]
   bh scripts pick "<step>"        bh scripts save <file> [--name snake_case]
   bh scripts audit [--days N]     bh scripts prune [--days N] [--name X] [--dry-run]
-  bh check [--base <ref>]         lint, typecheck and tests for what changed
+  bh check [--base <ref>] [--no-task]   lint, typecheck and tests for what changed (--no-task: keep no receipt on a task)
+
+Shipping (Main only)
+  bh ship <thread> [--no-push]    merge a resolved thread into main in an integration worktree, check it, fast-forward main, push
+  bh ship list [--json]           the ship queue        bh ship reopen <thread> --reason "<why>"   send it back to its lead
+  bh doctor [--role R] [--fresh] [--json]   can each agent's harness run bh and hc headless (cached 7 days)
 
 Self-improvement (eval-gated; \`bh improve resume\` is the user's)
   bh improve analyze [--window N]            what the task telemetry says to fix, and the deterministic fix
@@ -155,7 +167,7 @@ The team
 Used by the bot-herdr chat and Settings (--data takes URI-encoded JSON; agents can't change these)
   bh team save --data <roster>    bh config [--data <changes>]    bh questions    bh open <file>
   bh harness add <key> --name "<Name>" --run "<command and arguments>"
-  bh access [standard|full] [--allow "npm test, git commit"] [--repo-history on|off]   how agents run, what they may do without asking
+  bh access [standard|full] [--allow "npm test, git commit"] [--git off|branch|worktree] [--repo-history on|off] [--ship-push on|off]   how agents run, what they may do without asking
   bh mockup <file.html> | --data <html>     bh clip     bh preview <image>…     pictures for the chat
   bh files [<path>] [--all]                 a folder's entries for the composer's file browser
   bh models <harness> [--command <exe>] [--refresh]   the models that harness really offers
@@ -650,6 +662,159 @@ async function reviewContext(root, task, cwd) {
   ].filter(Boolean).join("\n\n");
 }
 
+// ── Thread commits, the resolution receipt gate, shipping and the doctor ─────────────────
+
+const short = (sha) => String(sha ?? "none").slice(0, 7);
+
+/** The thread's own branch, checked out in `cwd`: never main or master, never another branch. */
+function threadBranch(task, cwd) {
+  const want = task.git?.branch;
+  if (!want) throw new Error(`${task.id} has no branch of its own: bh task commit works in a task with git isolation.`);
+  const current = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).out.trim();
+  if (["main", "master"].includes(current) || ["main", "master"].includes(want)) throw new Error(`Refused: bh task commit never commits on ${current || want}.`);
+  if (current !== want) throw new Error(`Refused: ${cwd} is on ${current || "no branch"}, not ${task.id}'s branch ${want}.`);
+  return want;
+}
+
+/** What the thread's merged workers were allowed to write: the union of their Work Orders' write_scope. */
+const mergedScope = (root, task) => (task.children ?? []).filter((c) => c.state === "merged").flatMap((c) => WO.loadOrder(root, task.id, c.name)?.write_scope ?? c.writeScope ?? []);
+
+/** Stages the thread's changes (bot-herdr's own .bot-herdr/ aside) and returns the staged paths. */
+function stageThread(cwd) {
+  const added = git(cwd, ["add", "-A", "--", ".", ":(exclude).bot-herdr"]);
+  if (added.code !== 0) throw new Error(`git add failed: ${(added.err || added.out).trim()}`);
+  return git(cwd, ["diff", "--cached", "--name-only", "-z"]).out.split("\0").filter(Boolean);
+}
+
+/** `bh task commit <id> -m "<message>"`: the staged thread changes, inside its write scopes, committed with a Thread trailer. */
+function commitThread(root, id, flags) {
+  const msg = need(typeof flags.message === "string" ? flags.message.trim() : "", 'bh task commit <id> -m "<message>" [--allow-outside <file>]…');
+  const task = T.loadTask(root, id);
+  const cwd = W.taskCwd(task, root);
+  const branch = threadBranch(task, cwd);
+  const files = stageThread(cwd);
+  if (!files.length) throw new Error(`Nothing to commit for ${id}.`);
+  const scope = WO.checkWriteScope(files, mergedScope(root, task), (flags["allow-outside"] ?? []).map(String));
+  if (!scope.ok) {
+    git(cwd, ["reset", "-q"]);
+    throw new Error(`Not committed: outside the write_scope of ${id}'s merged Work Orders: ${scope.outside.join(", ")}. Pass --allow-outside <file> for each one you mean to commit.`);
+  }
+  const made = git(cwd, [...SHIP.gitIdentity(cwd), "commit", "-q", "-m", msg.split("\n").some((l) => l.trim() === `Thread: ${id}`) ? msg : `${msg}\n\nThread: ${id}`]);
+  if (made.code !== 0) throw new Error(`git commit failed: ${(made.err || made.out).trim()}`);
+  const sha = git(cwd, ["rev-parse", "HEAD"]).out.trim();
+  T.updateTask(root, id, (t) => {
+    t.commits = [...(t.commits ?? []), { sha, message: msg, files, at: now() }];
+  });
+  return { sha, branch, files, message: msg };
+}
+
+/** `--summary-file <path>` or `-` (stdin): { text, error }; no flag is an empty summary. */
+function readSummary(flags) {
+  const from = flags["summary-file"];
+  if (from === undefined || from === true) return { text: "", error: "" };
+  try {
+    return { text: from === "-" ? readFileSync(0, "utf8") : readFileSync(String(from), "utf8"), error: "" };
+  } catch (e) {
+    return { text: "", error: `could not read ${from} (${e.code ?? e.message})` };
+  }
+}
+
+function stepsGate(task) {
+  const open = (task.steps ?? []).filter((s) => !(s.status === "done" || (s.status === "skipped" && String(s.note ?? "").trim())));
+  return open.length ? `Steps: ${open.map((s) => `${s.n} is ${s.status}${s.status === "skipped" ? " without a note" : ""}`).join(", ")}.` : "";
+}
+
+/** `bh check`'s hash of a clean tree at `head` (changeHash with no diff and no untracked file). */
+const cleanHeadHash = (head) => createHash("sha1").update(`${head}\n`).digest("hex");
+
+function checkGate(task, head, check) {
+  if (!check) return "Check: no bh check receipt yet; run bh check.";
+  if (Number(check.exit) !== 0) return `Check: the latest bh check failed (exit ${check.exit}).`;
+  if (!task.git) return "";
+  if (!head) return "Check: the thread's HEAD could not be read.";
+  if (check.head !== head) return `Check: the latest bh check ran on ${short(check.head)}, not HEAD ${short(head)}; run bh check again.`;
+  return check.diff === cleanHeadHash(head) ? "" : "Check: the latest bh check ran on uncommitted changes; bh task commit, then bh check again.";
+}
+
+/** The thread's QA risk: the one bh classify qa-risk saved, else the engine's own rules on its change. */
+async function qaLevel(task, cwd) {
+  const saved = task.qa?.level ?? task.qa?.risk;
+  if (saved) return String(saved).toLowerCase();
+  if (!task.git) return "none";
+  const risk = await C.qaRisk({ enabled: () => false }, { ...changes(cwd, task.base), root: cwd, request: task.request, bugfix: task.triage?.kind === "bugfix" });
+  return String(risk?.risk ?? "medium").toLowerCase();
+}
+
+function qaGate(level, head, gate) {
+  if (level === "none" || level === "low") return "";
+  if (!gate) return `QA: qa-risk is ${level}, so a QA agent's PASS gate on HEAD is needed (bh gate).`;
+  if (gate.verdict !== "PASS") return `QA: the newest gate is ${gate.verdict}, not PASS.`;
+  if (gate.role !== "qa" && !G.isIndependentQaName(gate.from)) return `QA: the newest PASS gate is from ${gate.from ?? "someone"}, not a QA agent.`;
+  return !head || gate.head === head ? "" : `QA: the PASS gate is on ${short(gate.head)}, not HEAD ${short(head)}; QA reviews HEAD again.`;
+}
+
+function summaryGate({ text, error }) {
+  if (error) return `Summary: ${error}.`;
+  if (!text.trim()) return "Summary: none given; pass --summary-file <file> (or - for stdin) with ## What changed and ## How it was checked.";
+  const missing = [["What changed", /^\s*##\s+What changed\b/m], ["How it was checked", /^\s*##\s+How it was checked\b/m]].filter(([, re]) => !re.test(text));
+  return missing.length ? `Summary: missing ${missing.map(([h]) => `## ${h}`).join(" and ")}.` : "";
+}
+
+function cleanGate(task, cwd) {
+  if (!task.git) return "";
+  const missing = W.missingWorktree(task);
+  if (missing) return `Clean worktree: ${missing}.`;
+  const dirty = SHIP.dirtyFiles(cwd);
+  return dirty.length ? `Clean worktree: uncommitted ${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? " …" : ""}; bh task commit first.` : "";
+}
+
+/** Every gate of `bh task resolve`, each failure kept: { head, summary, check, gate, failures }. */
+async function resolveGates(root, task, flags) {
+  const cwd = W.taskCwd(task, root);
+  const head = task.git ? git(cwd, ["rev-parse", "HEAD"]).out.trim() : "";
+  const summary = readSummary(flags);
+  const check = T.checks(root, task.id).at(-1) ?? null;
+  const gate = (task.gates ?? []).at(-1) ?? null;
+  const level = await qaLevel(task, cwd);
+  const failures = [stepsGate(task), checkGate(task, head, check), qaGate(level, head, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  return { head, summary: summary.text, check, gate, level, failures };
+}
+
+/** All gates passed: resolution.json, the task resolved, a ready entry in the ship queue, and Main told. */
+function recordResolution(root, task, r) {
+  const resolution = { thread: task.id, at: now(), head: r.head || null, branch: task.git?.branch ?? null, base: task.git?.base ?? task.base ?? null, noGit: !task.git, check: r.check, gate: r.gate ?? null, summary: r.summary };
+  writeJson(store(root, "tasks", task.id, "resolution.json"), resolution);
+  T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
+  const queued = SHIP.enqueueShip(root, { thread: task.id, kind: task.mode === "goal" ? "goal" : "task" });
+  return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
+}
+
+const resolvedText = (x) => (x.resolved ? `Resolved ${x.resolution.thread}: queued for bh ship${x.notified.notified ? " and Main told" : "; Main sees it in the ship queue"}.` : `Not resolved: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
+
+const shipLine = (x) => `${x.thread}  ${String(x.state).padEnd(8)} ${x.kind}${x.milestone ? ` ${x.milestone}` : ""}  ${x.at}${x.note ? `  ${x.note.split("\n")[0]}` : ""}`;
+
+function shipText(r) {
+  if (r.ok) return r.noGit ? "Shipped (no git: nothing to merge)." : `Shipped: main is at ${short(r.head)} (${r.stat.files} files, +${r.stat.added} −${r.stat.removed}); rollback ref ${r.rollback}.`;
+  return `Not shipped${r.state ? ` (${r.state})` : ""}: ${r.reason}`;
+}
+
+const doctorLine = (x) => `${x.ok ? "ok  " : "FAIL"} ${x.role} (${x.name}): ${x.harness}${x.model ? ` ${x.model}` : ""}, ${x.access} access${x.cached ? ", cached" : ""}${x.error ? ` — ${x.error}` : ""}${(x.warnings ?? []).map((w) => `\n     warning: ${w}`).join("")}`;
+
+/** `bh team save`'s refusal: a lead on a harness whose cached probe failed. */
+const blockedText = (blocked) => `Not saved: ${blocked.map((b) => `${b.role} on ${b.harness} failed its doctor probe (${b.reason})`).join("; ")}. Pick another harness, or fix it and run ${blocked.map((b) => `bh doctor --role ${b.role} --fresh`).join(", ")}.`;
+
+/** Probes the unprobed leads in the background, when their harness is installed (never in tests: BH_NO_BG_PROBE). */
+function backgroundProbes(root, roles, agents, known) {
+  if (process.env.BH_NO_BG_PROBE || !roles.length) return [];
+  const runnable = (role) => {
+    const harness = DOC.leadsOf(agents).find((a) => a.role === role)?.harness;
+    return known.some((k) => k.key === harness && k.installed && k.run?.length);
+  };
+  const started = roles.filter(runnable);
+  for (const role of started) spawn(process.execPath, [BH, "doctor", "--role", role], { cwd: root, detached: true, stdio: "ignore", windowsHide: true }).unref();
+  return started;
+}
+
 async function main(argv) {
   const [cmd = "help", sub, ...more] = argv;
   const root = projectRoot();
@@ -657,7 +822,7 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync"]
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task"]
   );
   const args = rest.slice(1);
 
@@ -752,7 +917,7 @@ async function main(argv) {
         const x = T.updateTask(root, id, (t) => T.resolveComment(t, String(flags.comment)), ifUpdated(flags));
         return out(flags, x, () => `Comment ${x.id} resolved.`);
       }
-      if (sub === "resolve") {
+      if (sub === "resolve" && flags["all-comments"]) {
         refuseFor(["child"], "bh task resolve");
         refuseWrongThread(id, "bh task resolve");
         const task = T.updateTask(root, id, (t) => {
@@ -760,6 +925,22 @@ async function main(argv) {
           return t;
         }, ifUpdated(flags));
         return out(flags, task, () => "Comments marked addressed.");
+      }
+      if (sub === "resolve") {
+        refuseFor(["child"], "bh task resolve");
+        refuseWrongThread(id, "bh task resolve");
+        const task = T.loadTask(root, id);
+        const gates = await resolveGates(root, task, flags);
+        if (gates.failures.length) {
+          process.exitCode = 1;
+          return out(flags, { resolved: false, failures: gates.failures }, resolvedText);
+        }
+        return out(flags, recordResolution(root, task, gates), resolvedText);
+      }
+      if (sub === "commit") {
+        refuseFor(["child"], "bh task commit");
+        refuseWrongThread(id, "bh task commit");
+        return out(flags, commitThread(root, id, flags), (x) => `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`);
       }
       if (sub === "archive" || sub === "unarchive") {
         const task = T.updateTask(root, id, (t) => {
@@ -772,7 +953,7 @@ async function main(argv) {
         const gone = T.deleteTask(root, id, ifUpdated(flags));
         return out(flags, gone, (g) => `Deleted ${g.deleted}.${g.branch ? ` Its branch ${g.branch} is kept.` : ""}`);
       }
-      throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|wake|archive|delete");
+      throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|commit|wake|archive|delete");
     }
 
     case "board": {
@@ -819,7 +1000,10 @@ async function main(argv) {
         }
       }
       const tree = task.mode === "goal" ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
-      const gate = T.recordGate(root, id, { verdict, round: flags.round ? Number(flags.round) : null, file, summary, from, head: tree.head || null, diff: tree.diff || null });
+      // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
+      const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
+      const gateRole = named ?? (process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) || G.isIndependentQaName(from) ? "qa" : process.env.BH_ROLE || null);
+      const gate = T.recordGate(root, id, { verdict, round: flags.round ? Number(flags.round) : null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
       let escalated = null;
@@ -1292,7 +1476,7 @@ async function main(argv) {
     }
 
     case "check": {
-      const task = flags.task ? T.loadTask(root, flags.task) : T.currentTask(root);
+      const task = flags["no-task"] ? null : flags.task ? T.loadTask(root, flags.task) : T.currentTask(root);
       const child = task ? W.childWorktree(task, process.cwd()) : null;
       const cwd = child ? child.path : W.taskCwd(task, root);
       const base = flags.base ?? child?.base ?? task?.base ?? null;
@@ -1371,9 +1555,14 @@ async function main(argv) {
       if (sub === "save") {
         personOnly("The team");
         const saved = JSON.parse(need(bodyText(flags, []), "bh team save --data <roster>"));
-        writeJson(join(DATA, "agents.json"), { agents: saved.agents ?? [], known: saved.known ?? [] });
+        const known = saved.known ?? [];
+        const candidates = roster(saved.agents ?? [], known);
+        const doctor = DOC.checkTeamSave(candidates, accessOf());
+        if (doctor.blocked.length) throw new Error(blockedText(doctor.blocked));
+        writeJson(join(DATA, "agents.json"), { agents: saved.agents ?? [], known });
         const written = team.sync(root);
-        return out(flags, { ok: true, templates: written.map((t) => t.name) }, (x) => `Saved. Templates: ${x.templates.join(", ") || "none"}.`);
+        const probing = backgroundProbes(root, doctor.unprobed, candidates, known);
+        return out(flags, { ok: true, templates: written.map((t) => t.name), doctor: { ...doctor, probing } }, (x) => [`Saved. Templates: ${x.templates.join(", ") || "none"}.`, ...doctor.warnings.map((w) => `Warning: ${w}`)].join("\n"));
       }
       const { agents, known } = team.team();
       return out(flags, { agents, known }, () => agents.map((a) => `${a.name}${a.lead ? " (leads)" : ""}: ${argvOf(a, known).join(" ")}`).join("\n"));
@@ -1759,9 +1948,25 @@ async function main(argv) {
     }
 
     case "ship": {
-      // Main's merge-and-push queue lands with the next step; the role guard holds already.
+      if (sub === "list") return out(flags, SHIP.readShipQueue(root), (l) => l.map(shipLine).join("\n") || "The ship queue is empty.");
       refuseFor(["sub", "child"], "bh ship");
-      throw new Error("bh ship is not available yet.");
+      if (sub === "reopen") {
+        const usage = 'bh ship reopen <thread> --reason "<why>"';
+        const id = T.loadTask(root, need(args[0], usage)).id;
+        const reason = need(typeof flags.reason === "string" ? flags.reason.trim() : "", usage);
+        return out(flags, SHIP.reopenShip(root, id, reason), (x) => `Reopened ${id}: ${reason}${x.woke?.error ? `\nIts lead was not woken: ${x.woke.error}` : ""}`);
+      }
+      const id = need(sub, 'bh ship <thread> [--no-push]   bh ship list   bh ship reopen <thread> --reason "<why>"');
+      const shipped = SHIP.shipThread(root, id, { push: flags["no-push"] ? false : null });
+      if (!shipped.ok) process.exitCode = 1;
+      return out(flags, shipped, shipText);
+    }
+
+    case "doctor": {
+      if (flags.ping !== undefined) return out(flags, DOC.runPing(String(need(flags.ping, "bh doctor --ping <token>"))), (x) => `bh ran; hc --version exited ${x.hc}.`);
+      const results = await DOC.doctorRoles(root, { role: typeof flags.role === "string" ? flags.role : null, fresh: Boolean(flags.fresh) });
+      if (results.some((x) => !x.ok)) process.exitCode = 1;
+      return out(flags, results, (l) => l.map(doctorLine).join("\n") || "No agents to probe.");
     }
 
     case "access": {
@@ -1771,7 +1976,7 @@ async function main(argv) {
       const saved = readJson(file, {}) ?? {};
       const next = accessOf();
       const level = rest[0];
-      if (level && level !== "standard" && level !== "full") throw new UsageError('bh access [standard|full] [--allow "npm test, git commit"] [--git off|branch|worktree] [--repo-history on|off]   or   bh access --data <changes>');
+      if (level && level !== "standard" && level !== "full") throw new UsageError('bh access [standard|full] [--allow "npm test, git commit"] [--git off|branch|worktree] [--repo-history on|off] [--ship-push on|off]   or   bh access --data <changes>');
       const patch = typeof flags.data === "string" ? JSON.parse(bodyText(flags, [])) : {};
       if (level) patch.access = level;
       if (typeof flags.allow === "string") patch.allow = flags.allow;
@@ -1779,6 +1984,10 @@ async function main(argv) {
       if (flags["repo-history"] !== undefined) {
         if (flags["repo-history"] !== "on" && flags["repo-history"] !== "off") throw new UsageError("Repo history is on or off.");
         patch.repoHistory = flags["repo-history"] === "on";
+      }
+      if (flags["ship-push"] !== undefined) {
+        if (flags["ship-push"] !== "on" && flags["ship-push"] !== "off") throw new UsageError("Ship push is on or off.");
+        patch.shipPush = flags["ship-push"] === "on";
       }
       if (Object.keys(patch).length) {
         personOnly("Agent access");
@@ -1794,7 +2003,12 @@ async function main(argv) {
           if (typeof patch.repoHistory !== "boolean") throw new UsageError("Repo history is true or false.");
           next.repoHistory = patch.repoHistory;
         }
-        writeJson(file, { ...saved, agents: next });
+        if (patch.shipPush !== undefined) {
+          if (typeof patch.shipPush !== "boolean") throw new UsageError("Ship push is true or false.");
+          next.shipPush = patch.shipPush;
+        }
+        const ship = patch.shipPush !== undefined ? { ship: { ...(saved.ship ?? {}), pushAfterMerge: patch.shipPush } } : {};
+        writeJson(file, { ...saved, agents: next, ...ship });
         if (next.headless !== was) team.sync(root); // the templates start agents the new way
         // The project's git follows the setting: a query never touches it, only the user's patch.
         if (patch.repoHistory !== undefined) {

@@ -182,3 +182,29 @@ test("bh check inside a child's worktree checks it against the child's base", as
   assert.match(c.out, /Changed: 1 file\(s\)/);
   assert.equal(T.checks(dir, task.id).at(-1).base, child.base);
 });
+
+test("Section 2.9: git isolation defaults to a worktree; an explicit off, --no-git and a folder outside git still work", async () => {
+  const cfg = join(APP, "data", "bot-herdr", "config.json");
+  const { accessOf } = await lib("lib/core.mjs");
+  const before = existsSync(cfg) ? readFileSync(cfg, "utf8") : null;
+  const isolation = (git) => writeFileSync(cfg, JSON.stringify({ agents: { access: "standard", ...(git ? { git } : {}) }, classifier: { enabled: false } }));
+  const newTask = (cwd, ...extra) => JSON.parse(run(["task", "new", "Isolation", ...extra, "--json"], cwd, { BH_ROLE: "", BH_THREAD: "", BH_TASK: "" }).out);
+  try {
+    isolation(null);
+    assert.equal(accessOf().git, "worktree", "unset means worktree");
+    const dir = repo();
+    const made = newTask(dir);
+    assert.equal(made.git.mode, "worktree");
+    assert.ok(existsSync(made.git.path));
+    assert.equal(newTask(dir, "--no-git").git ?? null, null, "--no-git still bypasses isolation");
+    const outside = newTask(mkdtempSync(join(tmp, "plain-")));
+    assert.equal(outside.git ?? null, null);
+    assert.match(outside.isolation, /not a git repository/, "a folder outside git falls back to working in place");
+    isolation("off");
+    assert.equal(accessOf().git, "off", "an explicit off stays off");
+    assert.equal(newTask(dir).git ?? null, null);
+  } finally {
+    if (before === null) writeFileSync(cfg, "{}");
+    else writeFileSync(cfg, before);
+  }
+});

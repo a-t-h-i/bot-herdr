@@ -18,6 +18,7 @@ import { DATA, accessOf, appendJsonl, compactMarkerPath, ensureDir, exists, now,
 import * as convo from "./convo.mjs";
 import { buildHandover } from "./handover.mjs";
 import { loadOrder } from "./workorder.mjs";
+import { readyShipItems } from "./ship.mjs";
 import * as team from "./team.mjs";
 import * as T from "./tasks.mjs";
 import * as P from "./plans.mjs";
@@ -392,7 +393,16 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       else if (was !== status) lines.push(`${n}. ${title(n)}: ${was} → ${status}`);
     }
     for (const n of Object.keys(seen.steps ?? {})) if (!Object.hasOwn(now2.steps, n)) lines.push(`${n}: removed`);
+    const ship = shipLine();
+    if (ship) lines.unshift(ship);
     return lines.length ? `## Brief update\n\n${lines.join("\n")}` : "";
+  }
+
+  /** Main hears what waits in the ship queue (a closed Main missed the ship-ready message). */
+  function shipLine() {
+    if (effectiveRole !== "main") return "";
+    const ready = readyShipItems(root);
+    return ready.length ? `Ship queue: ${ready.length} ready: ${ready.map((x) => x.thread).join(", ")}` : "";
   }
 
   /** The file a finished task leaves for this lead's next turn: Main's per project, a thread lead's per thread. */
