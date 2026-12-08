@@ -21,7 +21,7 @@ import { stateView, pill, avatar, segmented } from "./switch.js";
 import { mentionTone, alpha } from "./indicators.js";
 import { colors } from "./theme.js";
 import { ROSTER_KEY, HEADLESS_KEY, HEADLESS, ROLES, blank, roster, roleOf, argvOf, runnable, runningAs, effortsOf, modelsOf, slug } from "./roster.js";
-import { bh, bhJson, enc, currentSpace, ROUTING_KEY } from "./bh.js";
+import { bh, bhJson, enc, currentSpace, projectDir, ROUTING_KEY } from "./bh.js";
 import { PICKED, REFRESH, openPick, harnessMark } from "./pick.js";
 import { withQuiet } from "./live.js";
 import { arm, armed } from "./plandoc.js";
@@ -132,6 +132,57 @@ const SAVED_MS = 2000;
 /** Shared signals so MoreSheet tells Settings to refresh harnesses or classifier config. */
 const HARNESS_ADDED = "bot-herdr.harness-added";
 const CONFIG_CHANGED = "bot-herdr.config-changed";
+
+/** The two leads `bh doctor` probes and `bh team save` may refuse. */
+const LEAD_ROLES = ["orchestrator", "sub-orchestrator"];
+/** A probe runs one headless turn (up to 90 s in the engine): give it room. */
+const DOCTOR_TIMEOUT_MS = 120000;
+
+/** Settings › General › Git isolation: a task's own worktree unless the user picks otherwise. */
+export const GIT_ISOLATION_OPTIONS = [["worktree", "Worktree (default)"], ["branch", "Branch"], ["off", "Off"]];
+export const gitIsolationOf = (access) => access?.git ?? "worktree";
+/** Settings › General › Ship › Push after merge: on unless turned off. */
+export const shipPushOf = (access) => access?.shipPush !== false;
+
+/** Whether this roster entry is a Sub-Orchestrator running on the Orchestrator's harness, model and effort. */
+export const subOrchestratorInherits = (agent) => agent?.role === "sub-orchestrator" && agent.inherit !== false;
+
+/**
+ * One line for a lead card from `bh doctor --role <r> --json`: `undefined` while it loads, `null`
+ * when it could not be asked, else its list of results (the first is the role's).
+ */
+export function doctorStatusSummary(status) {
+  if (status === undefined) return { state: "loading", text: "Doctor: checking…" };
+  const r = Array.isArray(status) ? status[0] : null;
+  if (!r) return { state: "unprobed", text: "Doctor: not probed yet" };
+  const on = [r.harness, r.model].filter(Boolean).join(" ");
+  const cached = r.cached ? ", cached" : "";
+  if (r.ok) return { state: "pass", text: `Doctor: passed${on ? ` on ${on}` : ""}${cached}` };
+  return { state: "fail", text: `Doctor: failed${on ? ` on ${on}` : ""}${cached}${r.error ? ` — ${r.error}` : ""}` };
+}
+
+/** The part of a save problem that names this lead (`bh team save` refusing its harness), else null. */
+export function leadSaveError(problem, role) {
+  if (!problem) return null;
+  return new RegExp(`(^|[^-\\w])${role} on `).test(String(problem)) ? String(problem) : null;
+}
+
+/**
+ * `bh doctor --role <r> [--fresh] --json`. bh exits 1 when a probe fails, which bhJson reads as
+ * "couldn't ask", so the printed results are parsed whatever the exit code; null when none came.
+ */
+async function askDoctor(role, fresh) {
+  const r = await bh(["doctor", "--role", role, ...(fresh ? ["--fresh"] : []), "--json"], { cwd: projectDir(), timeout: DOCTOR_TIMEOUT_MS });
+  try {
+    const got = JSON.parse(r.stdout);
+    return Array.isArray(got) ? got : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the leads run on: a change re-reads their doctor status. */
+const leadsSignature = (list) => JSON.stringify(list.filter((a) => LEAD_ROLES.includes(a.role)).map((a) => [a.role, a.harness, a.model, a.inherit]));
 
 const labelRow = (c, text, right = null) =>
   h_flex().h(CHIP).items_center().justify_between().text_size(TYPE.xs).font_medium().text_color(c.muted)
@@ -260,7 +311,27 @@ export class Settings {
     this.loadConfig(cx);
     this.loadAccess(cx);
     this.loadResilience(cx);
+    this.doctor = {}; // lead role → its `bh doctor` results (undefined while asking, null when it could not)
+    this.doctorBusy = {}; // lead role → true while a probe runs
+    this.doctorSig = undefined; // the leads' harness and model when their status was read (first read waits for the harnesses)
     cx.timer.every(60000, (cx) => this.loadKnown(cx));
+  }
+
+  /** The leads' doctor status, one after the other so an inheriting Sub-Orchestrator reuses the first probe. */
+  loadDoctor(cx, { fresh = false, roles = LEAD_ROLES } = {}) {
+    this.doctorSig = leadsSignature(this.list());
+    for (const role of roles) {
+      this.doctorBusy[role] = true;
+      if (fresh || !(role in this.doctor)) this.doctor[role] = undefined;
+    }
+    cx.notify();
+    cx.spawn(async (cx) => {
+      for (const role of roles) {
+        this.doctor[role] = await askDoctor(role, fresh);
+        this.doctorBusy[role] = false;
+        cx.notify();
+      }
+    });
   }
 
   // ── Data ───────────────────────────────────────────────────────────────────────────────────
@@ -273,6 +344,7 @@ export class Settings {
         this.known = [];
       }
       this.sync();
+      if (this.doctorSig === undefined) this.loadDoctor(cx);
       // The bh tool starts agents by these commands: keep its copy current.
       const now = JSON.stringify(this.knownForBh());
       if (now !== this.knownSaved) {
@@ -480,6 +552,7 @@ export class Settings {
         const r = await bh(["team", "save", "--data", enc({ agents: this.list(), known: this.knownForBh() })]);
         this.problem = r.code === 0 ? null : `Couldn't save the team for the agents: ${(r.stderr || r.stdout || "node didn't run").trim().split("\n")[0]}`;
         if (r.code === 0) this.markSaved(cx);
+        if (r.code === 0 && leadsSignature(this.list()) !== this.doctorSig) this.loadDoctor(cx);
         cx.notify();
       });
     });
@@ -905,6 +978,7 @@ export class Settings {
     const harnessName = this.known.find((k) => k.key === a.harness)?.name ?? a.harness;
     const efforts = this.effortsFor(a.harness, a.model);
     const stops = ["", ...efforts];
+    const inherits = subOrchestratorInherits(a);
     // The essentials: who, harness, model, effort. The rest opens under More.
     const tone = mentionTone(c, a.role !== "custom" ? a.role : a.name);
     // Plain: the card, the agent's avatar and name, then its fields. Colour only in the avatar
@@ -933,16 +1007,41 @@ export class Settings {
 
       )
       .child(v_flex().flex_1().p(PAD).pt(SPACE[4]).gap(SPACE[4])
-      .child(v_flex().gap(SPACE[2]).child(this.label(c, "Harness")).child(this.select(c, a, "harness", harnessName, inner)))
-      .child(v_flex().gap(SPACE[2]).child(this.label(c, "Model")).child(this.modelField(c, a, inputs.model, inner))
-        .when(Boolean(currentSpace()?.machine), (el) => el.child(div().text_size(TYPE.xs).text_color(c.faint).child("Type a model id for this space."))))
-      // Effort is drawn only for a harness that has effort levels: there is nothing to say otherwise.
-      .when(efforts.length > 0, (el) => el.child(v_flex().gap(SPACE[2])
-        .child(this.label(c, "Effort"))
-        .child(this.slider(c, a, stops, inner, tone))))
+      .when(a.role === "sub-orchestrator", (el) => el.child(this.inheritRow(c, a)))
+      .when(inherits, (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child("Runs on the Orchestrator's harness, model and effort.")))
+      .when(!inherits, (el) => el
+        .child(v_flex().gap(SPACE[2]).child(this.label(c, "Harness")).child(this.select(c, a, "harness", harnessName, inner)))
+        .child(v_flex().gap(SPACE[2]).child(this.label(c, "Model")).child(this.modelField(c, a, inputs.model, inner))
+          .when(Boolean(currentSpace()?.machine), (el) => el.child(div().text_size(TYPE.xs).text_color(c.faint).child("Type a model id for this space."))))
+        // Effort is drawn only for a harness that has effort levels: there is nothing to say otherwise.
+        .when(efforts.length > 0, (el) => el.child(v_flex().gap(SPACE[2])
+          .child(this.label(c, "Effort"))
+          .child(this.slider(c, a, stops, inner, tone)))))
+      .when(LEAD_ROLES.includes(a.role), (el) => el.child(this.doctorLine(c, a.role)))
       // Pinned to the foot, so every card's More sits on the same line.
       .child(div().flex_1())
       .child(h_flex().child(this.disclosure(c, "agent", a.id))));
+  }
+
+  /** The Sub-Orchestrator's "Same as Orchestrator" switch: on, it runs as the Orchestrator does. */
+  inheritRow(c, a) {
+    const inherits = subOrchestratorInherits(a);
+    return h_flex().gap(SPACE[3]).items_center()
+      .child(div().flex_1().min_w(0).text_size(TYPE.md).font_medium().text_color(c.ink).child("Same as Orchestrator"))
+      .child(this.toggle(c, `bh-inherit-${a.id}`, inherits, (_e, cx) => this.change(a.id, { inherit: !inherits }, cx), "Same as Orchestrator"));
+  }
+
+  /** A lead's doctor status, a quiet Retest, and `bh team save`'s refusal when it names this lead. */
+  doctorLine(c, role) {
+    const s = doctorStatusSummary(this.doctor?.[role]);
+    const busy = Boolean(this.doctorBusy?.[role]);
+    const tone = s.state === "fail" ? c.danger : s.state === "pass" ? c.muted : c.faint;
+    const refused = leadSaveError(this.problem, role);
+    return v_flex().gap(SPACE[2])
+      .child(h_flex().gap(SPACE[3]).items_center()
+        .child(div().flex_1().min_w(0).text_size(TYPE.xs).text_color(tone).child(busy && s.state !== "loading" ? `${s.text} (rechecking…)` : s.text))
+        .child(actionButton(c, `bh-doctor-retest-${role}`, "Retest", (_e, cx) => this.loadDoctor(cx, { fresh: true, roles: [role] }), { tone: "quiet", disabled: busy, tooltip: `bh doctor --role ${role} --fresh` })))
+      .when(Boolean(refused), (el) => el.child(div().text_size(TYPE.xs).text_color(c.danger).child(refused)));
   }
 
   field(c, state) {
@@ -1149,8 +1248,10 @@ export class Settings {
         this.settingRow(c, "Permissions", this.choice(c, "bh-perm", [["standard", "Standard"], ["full", "Full"]], full ? "full" : "standard",
           (v, cx) => this.setAccess({ access: v }, cx)), full ? "Agents run any command without asking" : null),
         !full && this.settingRow(c, "Also allow", div().w(240).child(this.field(c, this.allowInput)), "Commands, comma separated"),
-        this.settingRow(c, "Git per task", this.choice(c, "bh-git", [["off", "Off"], ["branch", "Branch"], ["worktree", "Worktree"]], k.git ?? "off",
+        this.settingRow(c, "Git isolation", this.choice(c, "bh-git", GIT_ISOLATION_OPTIONS, gitIsolationOf(k),
           (v, cx) => this.setAccess({ git: v }, cx))),
+        this.settingRow(c, "Ship", this.toggle(c, "bh-ship-push", shipPushOf(k), (_e, cx) => this.setAccess({ shipPush: !shipPushOf(k) }, cx), "Push after merge"),
+          "Push after merge: bh ship pushes main to its remote."),
         this.settingRow(c, "Repo history", this.choice(c, "bh-repo-history", [["on", "Knowledge pushed"], ["off", "Local only"]], k.repoHistory === false ? "off" : "on",
           (v, cx) => this.setAccess({ repoHistory: v === "on" }, cx)), "Only .bot-herdr/knowledge/*.md is committed; tasks, threads and logs stay local."),
         this.settingRow(c, "Reduce motion", this.toggle(c, "bh-reduce-motion", reduced, () => setShared(REDUCE_MOTION_KEY, !reduced), "Reduce motion"),
