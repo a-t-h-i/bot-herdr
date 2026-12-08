@@ -370,7 +370,7 @@ export class PlanDoc {
   }
 
   sheet(c, p) {
-    const ready = p.status === "ready" && !p.task;
+    const ready = p.status === "ready";
     return v_flex()
       .size_full()
       .bg(c.fill)
@@ -410,7 +410,7 @@ export class PlanDoc {
   }
 
   headActions(c, p) {
-    const ready = p.status === "ready" && !p.task;
+    const ready = p.status === "ready";
     const archived = p.status === "archived";
     return h_flex()
       .flex_none()

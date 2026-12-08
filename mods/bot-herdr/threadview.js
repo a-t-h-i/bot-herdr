@@ -93,9 +93,10 @@ export function threadRow(raw) {
   if (!id) return null;
   const steps = get(raw, "steps");
   const summary = get(raw, "summary");
+  const kind = text(get(raw, "kind"));
   return {
     id,
-    kind: text(get(raw, "kind")) === "plan" ? "plan" : "task",
+    kind: kind === "plan" || kind === "goal" ? kind : "task",
     title: text(get(raw, "title")) || id,
     state: stateOf(get(raw, "state")),
     agents: list(get(raw, "agents")).map(text).filter(Boolean),
@@ -104,6 +105,8 @@ export function threadRow(raw) {
     summary: firstLine(typeof summary === "string" ? summary : get(summary, "text")),
     goal: Boolean(get(raw, "goal")),
     planId: text(get(raw, "planId")),
+    stage: text(get(raw, "stage")),
+    heartbeat: text(get(raw, "heartbeat")),
   };
 }
 

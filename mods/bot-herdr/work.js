@@ -2281,7 +2281,7 @@ export class Work {
   /** The plan's title in the heading size, with bundled issue chips, status pill, and Compact Start ▾ menu. */
   planTitle(c, p) {
     const status = p.status ?? "grilling";
-    const ready = status === "ready" && !p.task;
+    const ready = status === "ready";
     const chips = issueChips(c, p.issues);
     return v_flex()
       .flex_none()

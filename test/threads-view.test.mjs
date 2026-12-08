@@ -27,6 +27,14 @@ test("the thread list groups by state with Needs you first, and J/K walk it in d
   assert.equal(TV.threadRows(LIST).find((r) => r.id === "t-work").summary, "Editing look.js");
 });
 
+test("a goal row keeps its kind, stage and heartbeat; unknown kinds read as tasks", () => {
+  const goal = TV.threadRow({ id: "g-1", kind: "goal", title: "Ship it", state: "working", stage: "verify", heartbeat: "2m" });
+  assert.equal(goal.kind, "goal");
+  assert.equal(goal.stage, "verify");
+  assert.equal(goal.heartbeat, "2m");
+  assert.equal(TV.threadRow({ id: "t-x", kind: "other" }).kind, "task");
+});
+
 test("search and the one state filter narrow the list; counts leave zeros out", () => {
   const rows = TV.threadRows(LIST);
   assert.deepEqual(TV.drawnOrder(TV.groupThreads(rows, { query: "qa" })).map((r) => r.id), ["t-need", "t-work"]);

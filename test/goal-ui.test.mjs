@@ -104,6 +104,12 @@ test("GPUI static guards: no forbidden APIs, zero global top banners, Settings 2
   assert.match(workSrc, /reject-amend/);
   assert.match(workSrc, /wakeGoal/);
 
+  // A ready plan keeps its Start button although bh plan new links plan.task to its planning Task.
+  const plandocSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "plandoc.js"), "utf8");
+  for (const [name, src] of [["work.js", workSrc], ["plandoc.js", plandocSrc]]) {
+    assert.doesNotMatch(src, /===\s*"ready"\s*&&\s*!p\.task/, `${name}: a ready plan with task set must still render ready`);
+  }
+
   const settingsSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "settings.js"), "utf8");
   assert.match(settingsSrc, /bh-general-grid/);
   assert.match(settingsSrc, /bh-resilience-grid/);
