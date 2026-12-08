@@ -10,7 +10,7 @@ import { KEYMAP, collisions, contexts, overlayRows } from "../mods/bot-herdr/key
 test("the map names the spec's global keys, view-local bot-herdr keys and each page's keys", () => {
   const rows = overlayRows();
   const globals = rows.filter((r) => r.context === "global");
-  for (const key of ["Ctrl+Shift+P", "Ctrl+."]) {
+  for (const key of ["Ctrl+Shift+P", "Ctrl+.", "Ctrl+K"]) {
     assert.ok(globals.some((r) => r.keys.includes(key)), `the global map names ${key}`);
   }
   const views = rows.filter((r) => r.context === "views");
@@ -24,7 +24,7 @@ test("the map names the spec's global keys, view-local bot-herdr keys and each p
   for (const key of ["J", "K", "Home", "End", "Space", "Enter", "Esc", "1", "9", "Ctrl+Enter"]) {
     assert.ok(work.some((r) => r.keys.includes(key)), `the work map names ${key}`);
   }
-  assert.equal(overlayRows().length, 11);
+  assert.equal(overlayRows().length, 12);
   for (const r of overlayRows()) assert.ok(r.action.length > 0, `a row has an action: ${r.keys}`);
 });
 

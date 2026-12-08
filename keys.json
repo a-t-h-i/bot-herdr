@@ -1,6 +1,7 @@
 {
   "global": {
     "ctrl-shift-m": "bot-herdr.focus",
-    "ctrl-.": "bot-herdr.goal"
+    "ctrl-.": "bot-herdr.goal",
+    "ctrl-k": "bot-herdr.jump"
   }
 }

@@ -18,6 +18,7 @@ import { alpha, breatheFor } from "./working.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { bh, bhJson, projectDir } from "./bh.js";
 import { focusTarget, setFocusTarget } from "./focus.js";
+import { openJump } from "./jump.js";
 
 /** ctrl+shift+m: the keyboard to the box of the page on screen and its open thread; from Terminals, the Chat's. */
 function focusHere() {
@@ -256,7 +257,7 @@ export class Switch {
     }
     // ctrl+shift+m (keys.json: "bot-herdr.focus") puts the keyboard in the box of the page and
     // thread on screen (the Chat from Terminals); ctrl+. (keys.json: "bot-herdr.goal") pauses or
-    // resumes the current goal.
+    // resumes the current goal; ctrl+k ("bot-herdr.jump") opens Quick Jump (jump.js).
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -264,6 +265,7 @@ export class Switch {
         else if (command === "chat") showPage("chat");
         else if (command === "map") setShared(KEYMAP_OPEN, true);
         else if (command === "goal") this.goal(cx);
+        else if (command === "jump") openJump();
         else if (PAGES.some((p) => p.id === command)) showPage(command);
         cx.notify();
       }
