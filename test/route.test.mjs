@@ -150,3 +150,19 @@ test("/goal: listed with its own hue, marks the message [goal] and needs words a
   assert.equal(plan({ text: "/task fix it", tokens: [] }, { agents: [claude], target: "t1", space: "s1" }).steps[0].text, "[task] fix it");
   assert.equal(plan({ text: "/plan think", tokens: [] }, { agents: [claude], target: "t1", space: "s1" }).steps[0].text, "[plan] think");
 });
+
+test("thread agents without space metadata keep their real handles, clean hints, and @all targets every agent", () => {
+  const workers = [
+    { address: "t1", name: "lead-abcd", status: "idle" },
+    { address: "t2", name: "dev-fix-login", status: "working" },
+  ];
+  const rows = mentionRows("", { agents: workers, children: [], known: [], space: "s1", names: {} });
+  assert.deepEqual(rows.map((r) => [r.id, r.name, r.label]), [
+    ["agent:t1", "lead-abcd", "lead-abcd"],
+    ["agent:t2", "dev-fix-login", "dev-fix-login"],
+    ["all", "all", "Everyone"],
+  ]);
+  for (const r of rows) assert.doesNotMatch(r.hint, /undefined/);
+  const toAll = plan({ text: "@all status check", tokens: [] }, { agents: workers, space: "s1", target: "t1" });
+  assert.deepEqual(toAll.steps.map((s) => s.address), ["t1", "t2"]);
+});

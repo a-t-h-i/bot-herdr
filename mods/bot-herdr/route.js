@@ -60,10 +60,33 @@ export function slashRows(query) {
 /** A short handle for an agent: its program's key ("claude"), or its name in one word. */
 export function handle(agent) {
   const key = agent.program?.key && agent.program.key !== "program" && agent.program.key !== "agent" ? agent.program.key : null;
-  return (key ?? agent.app ?? agent.program?.name ?? "agent").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-");
+  return (key ?? agent.name ?? agent.app ?? agent.program?.name ?? "agent").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-");
 }
 
 const slugOf = (name) => String(name).trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "") || "agent";
+const inHere = (a, space) => a.space == null || a.space === space;
+const statusHint = (a) => (a.status === "working" ? " · working" : a.status === "blocked" || a.status === "error" ? " · needs you" : "");
+
+function agentRow(a, { lead, leadName, names, space }) {
+  if (a.parent) {
+    return {
+      id: `agent:${a.address}`, kind: "agent", name: a.name || handle(a), label: a.name || a.program?.name || "Agent",
+      hint: `child of ${a.parentName ?? a.parent}${statusHint(a)}`, tag: "child", color: a.program?.tile ?? null, address: a.address, space: a.space ?? null,
+    };
+  }
+  const given = names[a.address] ?? a.name ?? null;
+  const place = !inHere(a, space) && a.space_name ? ` · ${a.space_name}` : "";
+  const hint = a === lead
+    ? `Leads this space · ${a.program?.name ?? "agent"}${statusHint(a)}`
+    : `${a.tab_name ? `tab ${a.tab_name}` : a.address}${place}${statusHint(a)}`;
+  return {
+    id: `agent:${a.address}`, kind: "agent",
+    name: a === lead ? slugOf(leadName ?? ORCHESTRATOR_TAB) : given ? slugOf(given) : handle(a),
+    label: a === lead ? leadName ?? ORCHESTRATOR_TAB : given ?? a.program?.name ?? a.app ?? "Agent",
+    hint, tag: a === lead ? "lead" : a.status === "blocked" ? "waiting" : a.status === "working" ? "busy" : "agent",
+    color: a.program?.tile ?? null, address: a.address, space: a.space,
+  };
+}
 
 /**
  * The `@` rows: running agents (this space first, then the rest), then installed agents that
@@ -73,31 +96,11 @@ const slugOf = (name) => String(name).trim().toLowerCase().replace(/[^a-z0-9_.-]
 export function mentionRows(query, { agents = [], children = [], known = [], space = null, mode = null, leadName = ORCHESTRATOR_TAB, names = {} } = {}) {
   const startOnly = mode === "start";
   const lead = orchestratorOf(agents, space, leadName);
-  const here = [...agents.filter((a) => a.space === space && a === lead), ...agents.filter((a) => a.space === space && a !== lead)];
-  const there = agents.filter((a) => a.space !== space);
+  const here = [...agents.filter((a) => inHere(a, space) && a === lead), ...agents.filter((a) => inHere(a, space) && a !== lead)];
+  const there = agents.filter((a) => !inHere(a, space));
   // Child agents (started by an agent with `hc run`) sit right under their parent.
   const withKids = (list) => list.flatMap((a) => [a, ...childrenOf(children, a.address)]);
-  const running = startOnly ? [] : [...withKids(here), ...withKids(there)].map((a) => a.parent ? ({
-    id: `agent:${a.address}`,
-    kind: "agent",
-    name: a.name || handle(a),
-    label: a.name || a.program?.name || "Agent",
-    hint: `child of ${a.parentName ?? a.parent}${a.status === "working" ? " · working" : a.status === "blocked" || a.status === "error" ? " · needs you" : ""}`,
-    tag: "child",
-    color: a.program?.tile ?? null,
-    address: a.address,
-    space: a.space ?? null,
-  }) : ({
-    id: `agent:${a.address}`,
-    kind: "agent",
-    name: a === lead ? slugOf(leadName ?? ORCHESTRATOR_TAB) : names[a.address] ? slugOf(names[a.address]) : handle(a),
-    label: a === lead ? leadName ?? ORCHESTRATOR_TAB : names[a.address] ?? a.program?.name ?? a.app ?? "Agent",
-    hint: a === lead ? `Leads this space · ${a.program?.name ?? "agent"}${a.status === "working" ? " · working" : a.status === "blocked" ? " · needs you" : ""}` : `${a.tab_name ? `tab ${a.tab_name}` : a.address}${a.space !== space ? ` · ${a.space_name}` : ""}${a.status === "working" ? " · working" : a.status === "blocked" ? " · needs you" : ""}`,
-    tag: a === lead ? "lead" : a.status === "blocked" ? "waiting" : a.status === "working" ? "busy" : "agent",
-    color: a.program?.tile ?? null,
-    address: a.address,
-    space: a.space,
-  }));
+  const running = startOnly ? [] : [...withKids(here), ...withKids(there)].map((a) => agentRow(a, { lead, leadName, names, space }));
   const all = startOnly ? [] : (here.length > 1 ? [{ id: "all", kind: "all", name: "all", label: "Everyone", hint: "Every agent in this space", tag: "command" }] : []);
   const start = known.filter((k) => k.installed).map((k) => ({
     id: `start:${k.key}`,
@@ -196,7 +199,7 @@ export function plan(content, ctx) {
   const starts = [];
   for (const id of ids) {
     if (id === "all") {
-      for (const a of agents.filter((a) => a.space === ctx.space)) recipients.push(a.address);
+      for (const a of agents.filter((a) => inHere(a, ctx.space))) recipients.push(a.address);
     } else if (id.startsWith("agent:")) recipients.push(id.slice(6));
     else if (id.startsWith("start:")) {
       const k = (ctx.known ?? []).find((k) => k.key === id.slice(6));

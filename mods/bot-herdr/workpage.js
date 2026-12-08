@@ -22,7 +22,7 @@ import { KEYMAP_OPEN } from "./keymap.js";
 import { arrivedIds, newlyDone } from "./signals.js";
 import { PeekDrawer, PEEK_WIDTH } from "./peek.js";
 import { composerFor, openComposer } from "./composers.js";
-import { setFocusTarget } from "./focus.js";
+import { focusTarget, setFocusTarget, setRouteThread } from "./focus.js";
 import { ThreadPane, skeleton } from "./threadpane.js";
 import { threadRows, groupThreads, drawnOrder, rowMeta, leadAddress } from "./threadview.js";
 
@@ -49,8 +49,9 @@ function rememberKinds(rows) {
 
 /** The live terminals working in a thread (the wake daemon left out): who @ reaches from its box. */
 function threadTerminals(id) {
-  return filterWake(terminals()).filter((t) => t?.labels?.["bot-herdr.thread"] === id && t?.state !== "dead")
-    .map((t) => ({ address: t.address, name: t.name ?? t.address, status: t.status ?? null }));
+  return filterWake(terminals())
+    .filter((t) => t?.labels?.["bot-herdr.thread"] === id && t?.state !== "dead" && t?.state !== "finished" && t?.state !== "exited")
+    .map((t) => ({ ...t, name: t.name ?? t.tab_name ?? t.address, status: t.status ?? null }));
 }
 
 export class WorkPage {
@@ -98,6 +99,10 @@ export class WorkPage {
 
   setSearching(on, cx) {
     this.searching = on;
+    if (on) setFocusTarget({ route: this.view, threadId: this.selected, field: "input" });
+    else if (focusTarget().route === this.view && focusTarget().field === "input") {
+      setFocusTarget({ route: this.view, threadId: this.selected, field: "composer" });
+    }
     cx.notify();
   }
 
@@ -201,6 +206,7 @@ export class WorkPage {
       hooks: { answered: (q, answers, cx, opts) => this.pane.answerQuestion(q, answers, cx, opts) },
     });
     this.pane.show(id, cx, sub);
+    setRouteThread(this.view, id);
     if (focus) setFocusTarget({ route: this.view, threadId: id, field: "composer" });
     cx.notify();
   }
@@ -208,6 +214,7 @@ export class WorkPage {
   /** Narrow window: back from the thread to the list. */
   back(cx) {
     this.listShown = true;
+    setRouteThread(this.view, null);
     this.handle.focus();
     this.load(cx);
     cx.notify();

@@ -49,6 +49,7 @@ import * as Drawer from "./drawer.js";
 import { alpha } from "./working.js";
 import { mockupFile, fromClipboard, previews, isImage, openInBrowser } from "./media.js";
 import { openLightbox, CHOSEN } from "./lightbox.js";
+import { mayFocus } from "./focus.js";
 
 /** Every agent running now: herdr's, and the terminals of harnesses that never report a status. */
 export const liveAgents = () => withQuiet({ agents: reported(), panes: panes(), spaces: spaces(), terminals: terminals() });
@@ -776,15 +777,24 @@ export class Composer {
   }
 
   mentionContext(mode = this.mode) {
+    const scoped = Boolean(this.scope?.agents);
+    const list = this.reachable();
+    const names = scoped ? Object.fromEntries(list.filter((a) => a?.name).map((a) => [a.address, a.name])) : this.names();
     return {
-      agents: this.reachable(),
-      children: this.children(),
-      known: this.startables(),
+      agents: list,
+      children: scoped ? [] : this.children(),
+      known: scoped ? [] : this.startables(),
       space: this.space()?.id ?? null,
       mode,
-      leadName: this.leadEntry()?.name,
-      names: this.names(),
+      leadName: scoped ? null : this.leadEntry()?.name,
+      names,
     };
+  }
+
+  /** Whether this composer still owns the focus target (guards async post-send refocus). */
+  mayRefocus() {
+    const k = this.threadKey || "main";
+    return k === "main" ? mayFocus("chat", "main") : (mayFocus("tasks", k) || mayFocus("goals", k));
   }
 
   /** The agent a typed @word names exactly (a running agent, or one of the team to start), or null. */
@@ -1379,17 +1389,18 @@ export class Composer {
 
   /** Plans and dispatches one message (`fromInput: false` for queued sends; `steer: true` interrupts first). */
   dispatchContent(content, keptFiles, { fromInput = false, steer = false } = {}, cx) {
-    const all = agents();
+    const scoped = Boolean(this.scope?.agents);
+    const all = scoped ? this.reachable() : agents();
     const target = this.target();
     if (this.sleeping(target) && !(content.tokens ?? []).length && !/^\s*\//.test(content.text ?? "")) {
       return this.wakeThread(content, keptFiles, { fromInput }, cx);
     }
     const result = plan(content, {
-      agents: this.scope?.agents ? this.reachable() : all,
-      known: this.startables(),
+      agents: all,
+      known: scoped ? [] : this.startables(),
       space: this.space()?.id ?? null,
       target: target?.address ?? null,
-      lead: this.lead(),
+      lead: scoped ? null : this.lead(),
       starting: this.starts.some((s) => s.lead && s.space === (this.space()?.id ?? null)),
       files: keptFiles.map((f) => f.path),
     });
@@ -1446,7 +1457,7 @@ export class Composer {
       const failed = [];
       const to = [];
       let steps = result.steps;
-      if (plain && shared(ROUTING_KEY)) {
+      if (plain && !this.scope?.target && shared(ROUTING_KEY)) {
         const routed = await this.reroute(first);
         if (routed) {
           steps = routed.steps;
@@ -1483,7 +1494,7 @@ export class Composer {
         }
         this.say(failed[0], cx, "error");
       }
-      if (fromInput) this.input.focus();
+      if (fromInput && this.mayRefocus()) this.input.focus();
       cx.notify();
       this.flushOutbox(cx);
     });

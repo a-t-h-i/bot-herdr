@@ -131,14 +131,22 @@ export function milestoneOf(goal) {
   return { at: Math.min(all.length, shipped + 1), total: all.length };
 }
 
+/** Goal status + heartbeat without repeating the leading state word (e.g. "Sleeping · next in 42m"). */
+function goalStatusMeta(word, beat) {
+  if (!beat) return word;
+  const low = beat.toLowerCase();
+  const w = word.toLowerCase();
+  if (low === w || low.startsWith(`${w} ·`) || low.startsWith(`${w} `) || (w === "working" && low.startsWith("running"))) return beat;
+  return `${word} · ${beat}`;
+}
+
 /** A list row's second line: "2/5 steps · Working" for a task, "Milestone 2 of 4 · Sleeping · next in 42m" for a goal. */
 export function rowMeta(row) {
   const word = GROUP_LABELS[stateOf(get(row, "state"))] ?? "Idle";
   if (get(row, "kind") === "goal") {
     const m = get(row, "milestone");
     const at = m ? `Milestone ${num(get(m, "at"))} of ${num(get(m, "total"))}` : "";
-    const beat = text(get(row, "heartbeat"));
-    return [at, word, beat && beat.toLowerCase() !== word.toLowerCase() ? beat : ""].filter(Boolean).join(" · ");
+    return [at, goalStatusMeta(word, text(get(row, "heartbeat")))].filter(Boolean).join(" · ");
   }
   const steps = text(get(row, "steps"));
   return [steps ? `${steps} steps` : "", word].filter(Boolean).join(" · ");

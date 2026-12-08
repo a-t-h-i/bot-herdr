@@ -17,7 +17,7 @@ import { isTiledLayout, withTiledPanes, tileAddresses } from "./signals.js";
 import { alpha, breatheFor } from "./working.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { bh, bhJson, projectDir } from "./bh.js";
-import { focusTarget, setFocusTarget } from "./focus.js";
+import { focusTarget, routeThread, setFocusTarget } from "./focus.js";
 import { openJump } from "./jump.js";
 
 /** ctrl+shift+m: the keyboard to the box of the page on screen and its open thread; from Terminals, the Chat's. */
@@ -25,7 +25,9 @@ function focusHere() {
   const page = activeStage() === "terminals" ? "chat" : activePage() || "chat";
   if (page === "chat") return showPage("chat");
   const t = focusTarget();
-  const threadId = (page === "tasks" || page === "goals") && t.route === page ? t.threadId : null;
+  const threadId = page === "tasks" || page === "goals"
+    ? (t.route === page && t.threadId ? t.threadId : routeThread(page))
+    : null;
   setFocusTarget({ route: page, threadId, field: "composer" });
 }
 

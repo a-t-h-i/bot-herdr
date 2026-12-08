@@ -65,6 +65,12 @@ test("a sleeping goal groups between Working and Paused, and each row says where
   assert.equal(nap.state, "sleeping");
   assert.deepEqual(nap.milestone, { at: 2, total: 4 });
   assert.equal(TV.rowMeta(nap), "Milestone 2 of 4 · Sleeping · next in 42m");
+  const pref = TV.threadRow({ id: "g-pref", kind: "goal", title: "Nap 2", state: "idle", heartbeat: "Sleeping · next in 42m", goal: { state: "sleeping", milestones: [{ n: 1, status: "done" }, { n: 2, status: "active" }, { n: 3 }, { n: 4 }] } });
+  assert.equal(TV.rowMeta(pref), "Milestone 2 of 4 · Sleeping · next in 42m", "no duplicated Sleeping · Sleeping");
+  const runGoal = TV.threadRow({ id: "g-run", kind: "goal", title: "Run 2", state: "working", heartbeat: "Running · cycle 2", goal: { state: "running", milestones: [{ n: 1, status: "active" }, { n: 2 }] } });
+  assert.equal(TV.rowMeta(runGoal), "Milestone 1 of 2 · Running · cycle 2");
+  const pausedGoal = TV.threadRow({ id: "g-p2", kind: "goal", title: "Paused 2", state: "paused", heartbeat: "Paused · 3 failed cycles in a row", goal: { state: "paused" } });
+  assert.equal(TV.rowMeta(pausedGoal), "Paused · 3 failed cycles in a row");
   assert.equal(TV.rowMeta(TV.threadRow({ id: "t-1", state: "working", steps: { done: 2, total: 5 } })), "2/5 steps · Working");
   assert.equal(TV.rowMeta(TV.threadRow({ id: "t-2", state: "idle" })), "Idle");
   assert.equal(TV.threadRow({ id: "t-3", state: "idle", goal: { state: "sleeping" } }).state, "sleeping", "only the engine's idle becomes sleeping");

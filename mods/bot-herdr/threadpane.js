@@ -27,7 +27,7 @@ import { renderDiffView } from "./diffreview.js";
 import { renderThreadMap, renderForkOrigin } from "./threadmap.js";
 import { OpenQuestions, publishCounts } from "./questions.js";
 import { composerFor } from "./composers.js";
-import { focusTarget, mayFocus } from "./focus.js";
+import { focusTarget, mayFocus, setFocusTarget } from "./focus.js";
 import { openFile } from "./viewer.js";
 import { hash } from "./feed.js";
 import { alpha } from "./working.js";
@@ -146,10 +146,14 @@ export class ThreadPane {
     state.on("submit", (_e, cx) => onSubmit(cx));
     state.on("focus", (_e, cx) => {
       this.typing++;
+      setFocusTarget({ route: this.owner.route, threadId: this.threadId, field: "input" });
       cx.notify();
     });
     state.on("blur", (_e, cx) => {
       this.typing = Math.max(0, this.typing - 1);
+      if (this.typing === 0 && focusTarget().route === this.owner.route && focusTarget().field === "input") {
+        setFocusTarget({ route: this.owner.route, threadId: this.threadId, field: "composer" });
+      }
       cx.notify();
     });
     return state;
@@ -336,12 +340,10 @@ export class ThreadPane {
     });
   }
 
-  /** Pause or Resume: a Goal through bh goal (resume wakes it), a Task through its status. */
+  /** Pause or Resume: a Goal through bh goal (resume wakes it directly), a Task through its status. */
   pauseResume(t, id, cx) {
     if (t.kind === "goal") {
-      return this.busyRun(id, ["goal", id, t.id, ...(id === "resume" ? ["--wake"] : []), "--json"], cx, (r) => {
-        if (r.code === 0 && id === "resume") wakeGoal({ id: t.id, title: t.title });
-      });
+      return this.busyRun(id, ["goal", id, t.id, ...(id === "resume" ? ["--wake"] : []), "--json"], cx);
     }
     this.busy = id;
     this.actTask(["task", "status", t.id, id === "pause" ? "paused" : "active"], cx, () => {

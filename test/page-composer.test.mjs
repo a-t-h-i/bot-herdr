@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { messageText } from "../mods/bot-herdr/route.js";
+import { messageText, mentionRows, plan } from "../mods/bot-herdr/route.js";
 
 test("a page composer sends attached file paths with the comment, as the chat does", () => {
   const src = readFileSync(fileURLToPath(new URL("../mods/bot-herdr/composer.js", import.meta.url)), "utf8");
@@ -166,4 +166,40 @@ test("a message to a thread's lead is logged with bh say and tagged; a sleeping 
   const chat = src("chat.js");
   assert.match(chat, /this\.composer = openComposer\("main", cx, \{/);
   assert.doesNotMatch(chat, /new Composer\(/);
+});
+
+test("scoped thread composers resolve real worker @mentions and @all without leaking roster starts or smart routing", async () => {
+  const cx = fakeCx();
+  const workers = [
+    { address: "t1", name: "lead-abcd", status: "idle" },
+    { address: "t2", name: "dev-fix-login", status: "working" },
+  ];
+  const comp = openComposer("t-20261208-ffff", cx, { target: () => "t1", agents: () => workers });
+  comp.live = () => workers;
+  comp.space = () => ({ id: "s1" });
+  comp.known = [{ key: "dev", name: "Dev", installed: true, run: ["claude"] }];
+  comp.children = () => [{ address: "t9", name: "other-kid", parent: "t0" }];
+  const mctx = comp.mentionContext();
+  assert.deepEqual(mctx.known, []);
+  assert.deepEqual(mctx.children, []);
+  const rows = mentionRows("", mctx);
+  assert.deepEqual(rows.map((r) => [r.id, r.name]), [["agent:t1", "lead-abcd"], ["agent:t2", "dev-fix-login"], ["all", "all"]]);
+  assert.equal(rows.some((r) => r.kind === "start"), false);
+  const sent = plan({ text: "@all ping", tokens: [] }, { agents: comp.reachable(), known: [], space: "s1", target: "t1" });
+  assert.deepEqual(sent.steps.map((s) => s.address), ["t1", "t2"]);
+  // Smart routing never hijacks plain messages in a thread composer, and async refocus checks mayRefocus().
+  let rerouted = false;
+  const ran = [];
+  comp.reroute = async () => { rerouted = true; return null; };
+  comp.runStep = async (step) => { ran.push(step); };
+  const tasks = [];
+  const spawnCx = { ...cx, spawn: (fn) => tasks.push(fn(cx)) };
+  comp.dispatchContent({ text: "continue step 2", tokens: [] }, [], { fromInput: false }, spawnCx);
+  await Promise.all(tasks);
+  assert.equal(rerouted, false);
+  assert.deepEqual(ran.map((s) => s.address), ["t1"]);
+  const c = src("composer.js");
+  assert.match(c, /if \(plain && !this\.scope\?\.target && shared\(ROUTING_KEY\)\)/);
+  assert.match(c, /if \(fromInput && this\.mayRefocus\(\)\) this\.input\.focus\(\);/);
+  closeComposer("t-20261208-ffff");
 });

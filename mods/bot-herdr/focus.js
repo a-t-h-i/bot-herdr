@@ -6,6 +6,23 @@
 import { shared, setShared } from "herdr";
 
 export const FOCUS_TARGET = "bot-herdr.focus-target";
+export const ROUTE_THREADS = "bot-herdr.route-threads";
+
+/** Remembers which thread a work route ("tasks" | "goals") currently has open (null when none). */
+export function setRouteThread(route, threadId = null) {
+  const key = String(route ?? "");
+  const prev = /** @type {Record<string, string | null> | null} */ (shared(ROUTE_THREADS));
+  const value = threadId == null ? null : String(threadId);
+  setShared(ROUTE_THREADS, { ...(prev && typeof prev === "object" ? prev : {}), [key]: value });
+  return value;
+}
+
+/** The thread currently open on `route`, or null when none. */
+export function routeThread(route) {
+  const all = /** @type {Record<string, string | null> | null} */ (shared(ROUTE_THREADS));
+  const id = all && typeof all === "object" ? all[String(route ?? "")] : null;
+  return typeof id === "string" && id ? id : null;
+}
 
 /** Names the box that should hold the keyboard next: a route ("chat", "tasks", "goals"), its thread and field. */
 export function setFocusTarget({ route, threadId = null, field = "composer" }) {

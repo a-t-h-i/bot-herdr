@@ -28,7 +28,7 @@ export async function load(url, ctx, next) {
 }
 `;
 register(`data:text/javascript,${encodeURIComponent(HOOK)}`);
-const { FOCUS_TARGET, setFocusTarget, focusTarget, mayFocus } = await import("../mods/bot-herdr/focus.js");
+const { FOCUS_TARGET, ROUTE_THREADS, setFocusTarget, focusTarget, mayFocus, setRouteThread, routeThread } = await import("../mods/bot-herdr/focus.js");
 const { showPage, openWork, openThread } = await import("../mods/bot-herdr/pages.js");
 const herdr = await import("herdr");
 
@@ -77,7 +77,30 @@ test("the old FOCUS stamp and OPEN_THREAD are gone, and ctrl+shift+m targets the
   assert.match(sw, /if \(command === "focus"\) focusHere\(\);/);
   const here = sw.slice(sw.indexOf("function focusHere()"), sw.indexOf("export function stateView"));
   assert.match(here, /activeStage\(\) === "terminals" \? "chat"/);
+  assert.match(here, /routeThread\(page\)/);
   assert.match(here, /setFocusTarget\(\{ route: page, threadId, field: "composer" \}\)/);
+});
+
+test("routeThread remembers the open thread on Tasks/Goals so Ctrl+Shift+M reaches it after showPage or auto-select", () => {
+  assert.equal(ROUTE_THREADS, "bot-herdr.route-threads");
+  assert.equal(routeThread("tasks"), null);
+  setRouteThread("tasks", "t-20261208-open");
+  assert.equal(routeThread("tasks"), "t-20261208-open");
+  // showPage("tasks") clears focusTarget().threadId to null; focusHere falls back to routeThread("tasks").
+  showPage("tasks");
+  assert.equal(focusTarget().threadId, null);
+  const resolved = focusTarget().route === "tasks" && focusTarget().threadId ? focusTarget().threadId : routeThread("tasks");
+  setFocusTarget({ route: "tasks", threadId: resolved, field: "composer" });
+  assert.equal(mayFocus("tasks", "t-20261208-open"), true);
+  setRouteThread("tasks", null);
+  assert.equal(routeThread("tasks"), null);
+  // WorkPage and ThreadPane record routeThread and mark field: "input" on inline/search inputs.
+  const wp = modSrc("workpage.js");
+  assert.match(wp, /setRouteThread\(this\.view, id\)/);
+  assert.match(wp, /setRouteThread\(this\.view, null\)/);
+  assert.match(wp, /field: "input"/);
+  const tp = modSrc("threadpane.js");
+  assert.match(tp, /setFocusTarget\(\{ route: this\.owner\.route, threadId: this\.threadId, field: "input" \}\)/);
 });
 
 test("foldRegion is no tab stop and folds on no key; keepPress lives in look.js alone", () => {
