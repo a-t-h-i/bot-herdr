@@ -53,7 +53,7 @@ import { KEYMAP, collisions } from "../mods/bot-herdr/keymap.js";
 
 const { approvalAnswerError } = await import("../mods/bot-herdr/peek.js");
 const { composerIsFolded } = await import("../mods/bot-herdr/composer.js");
-const { entryIsOpen, toggleEntryOpen } = await import("../mods/bot-herdr/workpage.js");
+const { entryIsOpen, toggleEntryOpen } = await import("../mods/bot-herdr/threadpane.js");
 
 test("approval card choices, key mapping, filtering by task, and command args", () => {
   assert.deepEqual(APPROVAL_CHOICES.map((c) => c.id), ["once", "project", "deny"]);

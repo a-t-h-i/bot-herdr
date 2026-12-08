@@ -14,7 +14,7 @@ import { setSub, subOf, showPage } from "./pages.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { appKeyAction } from "./rowkeys.js";
 import { safeRender } from "./render-safe.js";
-import { Work } from "./work.js";
+import { Knowledge } from "./knowledge.js";
 import { Learning } from "./learning.js";
 import { Issues } from "./issues.js";
 import { Scripts } from "./scripts.js";
@@ -46,8 +46,8 @@ export class Library {
   /** The chosen sub-tab's own view, initialised with the props it expects. */
   mount(sub, cx) {
     this.typingCount = 0;
-    const view = sub === "learning" ? new Learning() : sub === "issues" ? new Issues() : sub === "scripts" ? new Scripts() : new Work();
-    const props = sub === "knowledge" ? { view: "work", tab: "knowledge" } : {};
+    const view = sub === "learning" ? new Learning() : sub === "issues" ? new Issues() : sub === "scripts" ? new Scripts() : new Knowledge();
+    const props = {};
     try {
       view.init(props, cx);
       for (const field of SUB_INPUTS) {

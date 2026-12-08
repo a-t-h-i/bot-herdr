@@ -110,12 +110,13 @@ bot-herdr, dune, fern, harbor, plum × light/dark; the audit checks all 16 prese
   opens on `chat`, the Orchestrator's chat) and `terminals` column (`panes` →
   `main` `{tab:"active"}` with a `pane` header), then `status` block `{view:"status"}`.
 - **One mod, many views** (`main.js` `VIEWS`, picked by `props.view`): `switch`, `tasks`, `goals`,
-  `library`, `scripts`, `status`, `chat`, `work`, `issues`, `learning`, `settings`,
+  `library`, `scripts`, `status`, `chat`, `issues`, `learning`, `settings`,
   `metrics`, plus dialogs (`pick`, `settings-more`, `lightbox`, `file`, `plan`, `note`) and the
   layout's `toast`. Key files: `sidebar.js`, `pages.js` (destinations, `showPage`, `openWork`, `openThread`, `shownPlace`, shared keys
   `bot-herdr.open-work`/`thread-kinds`/`open-task`/`focus`/`sub`), `workpage.js` (Tasks and Goals), `peek.js`, `threadview.js`
   (pure models), `statusbar.js`, `library.js`, `composer.js`, `chat.js`,
-  `work.js` (step cards reused by a thread's Steps), `look.js`, `theme.js`, `rowkeys.js`.
+  `threadpane.js` (one thread: header, tabs, step cards, composer), `knowledge.js` (Library ›
+  Knowledge), `look.js`, `theme.js`, `rowkeys.js`.
 - **Engine** (`engine/bh.mjs`, run with `exec`): `bh nav --json`, `bh thread list|show|peek
   [<id>] --json`, `bh goal progress <id> --json`, `bh goal pause|resume|stop <id>`, `bh plan show`,
   `bh task show`, `bh scripts list`, `bh metrics`, `bh resilience status`. Thread and nav are

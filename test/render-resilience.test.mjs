@@ -412,11 +412,13 @@ test("the M4b views draw through their render-safe boundary and read data only t
   const work = src("workpage.js");
   assert.match(work, /safeRender\(part, cx/, "workpage.js draws its list and thread pages inside safeRender");
   assert.match(work, /from "\.\/threadview\.js"/);
+  assert.match(work, /new ThreadPane\(/, "workpage.js draws the chosen thread with threadpane.js");
+  assert.match(src("threadpane.js"), /from "\.\/threadview\.js"/, "threadpane.js reads its data through threadview.js");
   assert.match(src("peek.js"), /peekModel\(/, "the peek reads bh thread peek through peekModel");
   assert.match(src("statusbar.js"), /statusModel\(/, "the status bar reads herdr through statusModel");
   const pure = src("threadview.js");
   assert.equal(/from\s+["'](?:gpui-kit|gpui-base|herdr)["']/.test(pure), false, "threadview.js stays pure");
-  for (const name of ["workpage.js", "peek.js", "statusbar.js", "threadview.js"]) {
+  for (const name of ["workpage.js", "threadpane.js", "knowledge.js", "peek.js", "statusbar.js", "threadview.js"]) {
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src(name)), false, `${name}: tokens only, no hex colours`);
   }
 });

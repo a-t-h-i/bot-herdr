@@ -1,6 +1,6 @@
 // Step 5 UI pure view-model & GPUI static guard tests: Goal row/detail view-models, Start menu
 // presets, Settings General & Resilience responsive 2-column grid breakpoint, zero global banners,
-// and GPUI runtime invariants across work.js, plandoc.js, pages.js, settings.js, tasksview.js.
+// and GPUI runtime invariants across threadpane.js, plandoc.js, pages.js, settings.js, tasksview.js.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -84,7 +84,7 @@ test("settingsGridColumns switches cleanly between 2 columns (>= 860px) and 1 co
 });
 
 test("GPUI static guards: no forbidden APIs, zero global top banners, Settings 2-column grids, and Goal UI hooks wired", () => {
-  const uiFiles = ["work.js", "plandoc.js", "pages.js", "settings.js", "tasksview.js", "issues.js", "issuesview.js", "library.js", "scripts.js", "workpage.js", "sidebar.js", "rowkeys.js", "peek.js", "threadview.js", "statusbar.js"];
+  const uiFiles = ["threadpane.js", "knowledge.js", "plandoc.js", "pages.js", "settings.js", "tasksview.js", "issues.js", "issuesview.js", "library.js", "scripts.js", "workpage.js", "sidebar.js", "rowkeys.js", "peek.js", "threadview.js", "statusbar.js"];
   for (const name of uiFiles) {
     const src = readFileSync(join(ROOT, "mods", "bot-herdr", name), "utf8");
     const codeOnly = src.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -94,19 +94,19 @@ test("GPUI static guards: no forbidden APIs, zero global top banners, Settings 2
     assert.doesNotMatch(codeOnly, /\.(?:rotate|transform)\s*\(/, `${name}: .rotate/.transform unsupported in GPUI`);
   }
 
-  const workSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "work.js"), "utf8");
+  const paneSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "threadpane.js"), "utf8");
   const chatSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "chat.js"), "utf8");
-  assert.doesNotMatch(workSrc, /statusstrip\.js|StatusStrip/, "work.js must have zero global top status banners");
+  assert.doesNotMatch(paneSrc, /statusstrip\.js|StatusStrip/, "threadpane.js must have zero global top status banners");
   assert.doesNotMatch(chatSrc, /statusstrip\.js|StatusStrip/, "chat.js must have zero global top status banners");
-  assert.match(workSrc, /goalCriteriaStrip/);
-  assert.match(workSrc, /taskIterationsTab/);
-  assert.match(workSrc, /approve-amend/);
-  assert.match(workSrc, /reject-amend/);
-  assert.match(workSrc, /wakeGoal/);
+  assert.match(paneSrc, /goalCriteriaStrip/);
+  assert.match(paneSrc, /this\.iterations\(c, t\)/);
+  assert.match(paneSrc, /approve-amend/);
+  assert.match(paneSrc, /reject-amend/);
+  assert.match(paneSrc, /wakeGoal/);
 
   // A ready plan keeps its Start button although bh plan new links plan.task to its planning Task.
   const plandocSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "plandoc.js"), "utf8");
-  for (const [name, src] of [["work.js", workSrc], ["plandoc.js", plandocSrc]]) {
+  for (const [name, src] of [["threadpane.js", paneSrc], ["plandoc.js", plandocSrc]]) {
     assert.doesNotMatch(src, /===\s*"ready"\s*&&\s*!p\.task/, `${name}: a ready plan with task set must still render ready`);
   }
 

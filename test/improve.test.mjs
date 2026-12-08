@@ -228,7 +228,7 @@ test("checkDiffSafety protects the guard files, the gate's own dependencies, the
     assert.ok(v.violations.some((x) => x.rule === rule), `${file}: ${JSON.stringify(v.violations)}`);
   }
   assert.equal(Object.isFrozen(IM.PROTECTED_FILE_PATTERNS[0]), true, "entries are deep-frozen");
-  const eligible = ["mods/bot-herdr/engine/lib/tasks.mjs", "mods/bot-herdr/work.js", "mods/bot-herdr/engine/roles/worker.md", "mods/bot-herdr/engine/classifier/rules.json", "mods/bot-herdr/engine/scripts/locate.mjs", ".bot-herdr/scripts/my_job.mjs"];
+  const eligible = ["mods/bot-herdr/engine/lib/tasks.mjs", "mods/bot-herdr/workpage.js", "mods/bot-herdr/engine/roles/worker.md", "mods/bot-herdr/engine/classifier/rules.json", "mods/bot-herdr/engine/scripts/locate.mjs", ".bot-herdr/scripts/my_job.mjs"];
   const fine = IM.checkDiffSafety({ files: [...eligible.map((f) => `M\t${f}`), "A\ttest/new-regression.test.mjs"] });
   assert.deepEqual(fine.violations, [], "the rest of the mod stays open to eval-gated improvement");
 });
@@ -443,8 +443,8 @@ test("a failing install rolls the merge back by itself and records it", () => {
 });
 
 test("the tsc gate runs when a GPUI mod js changed", () => {
-  const dir = repo({ "install.mjs": "// install\n", "mods/bot-herdr/work.js": "export const page = 1;\n" });
-  const branch = improvement(dir, "ui", { "mods/bot-herdr/work.js": "export const page = 2;\n" });
+  const dir = repo({ "install.mjs": "// install\n", "mods/bot-herdr/workpage.js": "export const page = 1;\n" });
+  const branch = improvement(dir, "ui", { "mods/bot-herdr/workpage.js": "export const page = 2;\n" });
   const calls = [];
   const result = IM.applyExperiment(dir, {
     branch,
@@ -456,13 +456,13 @@ test("the tsc gate runs when a GPUI mod js changed", () => {
   assert.equal(result.ok, true);
   assert.deepEqual(calls, ["tests", "check", "tsc", "install"]);
   assert.equal(result.experiment.evals.tsc.ok, true);
-  const red = improvement(dir, "ui-red", { "mods/bot-herdr/work.js": "export const page = 3;\n" });
+  const red = improvement(dir, "ui-red", { "mods/bot-herdr/workpage.js": "export const page = 3;\n" });
   IM.setPaused(dir, false, null, null);
   const rejected = IM.applyExperiment(dir, {
     branch: red,
     runTests: passing,
     runCheck: passing,
-    runTsc: () => ({ ok: false, out: "mods/bot-herdr/work.js: unresolved names outside the engine" }),
+    runTsc: () => ({ ok: false, out: "mods/bot-herdr/workpage.js: unresolved names outside the engine" }),
     runInstall: () => { calls.push("install"); return { ok: true }; },
   });
   assert.equal(rejected.verdict, "rejected");

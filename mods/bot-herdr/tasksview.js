@@ -1,4 +1,4 @@
-// Pure view-model helpers for the Tasks workbench (mods/bot-herdr/work.js).
+// Pure view-model helpers for a thread's step cards and goal criteria (mods/bot-herdr/threadpane.js).
 // Zero gpui-kit, gpui-base, herdr, or Intl imports so `node --test` imports and verifies
 // every state transition, filter, grouping, progress model, and terminal lookup directly.
 

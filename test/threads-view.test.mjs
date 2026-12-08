@@ -42,11 +42,80 @@ test("search and the one state filter narrow the list; counts leave zeros out", 
   assert.deepEqual(TV.stateCounts(rows), { done: 1, working: 1, needsYou: 1, idle: 1 });
 });
 
-test("a thread's breadcrumb and sub-tabs: Conversation | Plan | Steps | Changes", () => {
-  assert.deepEqual(TV.SUB_TABS.map((t) => t.label), ["Conversation", "Plan", "Steps", "Changes"]);
+test("a thread's tabs: Plan only while planning, Milestones in place of Steps on a Goal, Agents last", () => {
+  assert.deepEqual(TV.SUB_TABS.map((t) => t.label), ["Plan", "Conversation", "Steps", "Changes", "Agents"]);
+  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "build" }).map((t) => t.label), ["Conversation", "Steps", "Changes", "Agents"]);
+  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "planning" }).map((t) => t.id), ["plan", "conversation", "steps", "changes", "agents"]);
+  assert.deepEqual(TV.threadTabs({ kind: "goal", stage: "build" }).map((t) => t.label), ["Conversation", "Milestones", "Changes", "Agents"]);
+  assert.deepEqual(TV.threadTabs(null).map((t) => t.id), ["conversation", "steps", "changes", "agents"]);
   assert.deepEqual(TV.breadcrumb("Quiet pass", "plan"), ["Threads", "Quiet pass", "Plan"]);
   assert.deepEqual(TV.breadcrumb("Orchestrator", null), ["Threads", "Orchestrator"]);
   assert.equal(TV.subOrDefault("board"), "conversation");
+  assert.equal(TV.subOrDefault("agents"), "agents");
+});
+
+test("a sleeping goal groups between Working and Paused, and each row says where it stands", () => {
+  const rows = TV.threadRows({ threads: [
+    { id: "g-p", kind: "goal", title: "Paused", state: "paused", goal: { state: "paused" } },
+    { id: "g-s", kind: "goal", title: "Nap", state: "idle", heartbeat: "next in 42m", goal: { state: "sleeping", milestones: [{ n: 1, status: "done" }, { n: 2, status: "active" }, { n: 3 }, { n: 4 }] } },
+    { id: "g-w", kind: "goal", title: "Run", state: "working", goal: { state: "running" } },
+  ] });
+  assert.deepEqual(TV.groupThreads(rows).map((g) => g.label), ["Working", "Sleeping", "Paused"]);
+  const nap = rows.find((r) => r.id === "g-s");
+  assert.equal(nap.state, "sleeping");
+  assert.deepEqual(nap.milestone, { at: 2, total: 4 });
+  assert.equal(TV.rowMeta(nap), "Milestone 2 of 4 · Sleeping · next in 42m");
+  assert.equal(TV.rowMeta(TV.threadRow({ id: "t-1", state: "working", steps: { done: 2, total: 5 } })), "2/5 steps · Working");
+  assert.equal(TV.rowMeta(TV.threadRow({ id: "t-2", state: "idle" })), "Idle");
+  assert.equal(TV.threadRow({ id: "t-3", state: "idle", goal: { state: "sleeping" } }).state, "sleeping", "only the engine's idle becomes sleeping");
+});
+
+test("the conversation keeps you and the lead as bubbles and folds each run of worker turns into one activity row", () => {
+  const entries = TV.conversation({ conversation: { entries: [
+    { role: "user", from: "You", text: "Ship the pane", at: "2026-12-08T00:00:00Z" },
+    { role: "lead", from: "sub-orchestrator", text: "On it.", at: "2026-12-08T00:00:01Z" },
+    { role: "worker", from: "dev", text: "Read src/route.js", at: "2026-12-08T00:00:02Z" },
+    { kind: "board", boardKind: "decision", from: "dev", text: "Use one pane", at: "2026-12-08T00:00:03Z" },
+    { kind: "comment", from: "You", text: "Keep it quiet", at: "2026-12-08T00:00:04Z" },
+  ] } });
+  const rows = TV.foldActivity(entries);
+  assert.deepEqual(rows.map((r) => r.kind), ["turn", "turn", "activity", "turn"]);
+  assert.equal(rows[2].items.length, 2);
+  assert.equal(rows[2].line, "dev · 2 updates · Use one pane");
+  assert.equal(rows[3].entry.role, "user", "a comment of yours is your turn");
+  assert.deepEqual(TV.foldActivity(null), []);
+});
+
+test("header actions follow the thread: a task pauses, resolves and reopens; a goal pauses, wakes and archives", () => {
+  const ids = (show) => TV.threadActions(show).map((a) => a.id);
+  assert.deepEqual(ids({ kind: "task", status: "active" }), ["pause", "resolve"]);
+  assert.deepEqual(ids({ kind: "task", status: "paused" }), ["resume", "resolve"]);
+  assert.deepEqual(ids({ kind: "task", status: "resolved" }), ["reopen"]);
+  assert.deepEqual(ids({ kind: "task", status: "done" }), []);
+  assert.deepEqual(ids({ kind: "goal", status: "active", goal: { state: "sleeping" } }), ["pause", "wake", "archive"]);
+  assert.deepEqual(ids({ kind: "goal", status: "paused", goal: { state: "paused" } }), ["resume", "wake", "archive"]);
+  assert.deepEqual(ids({ kind: "goal", status: "active", goal: { state: "archived" } }), []);
+  assert.deepEqual(ids(null), ["pause", "resolve"]);
+  assert.equal(TV.spendLine({ costUsd: 0.42, contextPct: 38.4 }), "$0.42 · 38% context");
+  assert.equal(TV.spendLine(null), "");
+  assert.deepEqual(TV.branchChip({ branch: "bh/t-1-dev", path: "/w/t-1" }), { label: "bh/t-1-dev", path: "/w/t-1" });
+  assert.equal(TV.branchChip({}), null);
+});
+
+test("the Agents tab lists the thread's own agents, live terminals labelled with it, and finds its lead", () => {
+  const show = { children: [{ name: "dev-pane", agent: "dev", step: 2, state: "open" }], agents: ["qa"], steps: { items: [{ n: 2, title: "Build the pane" }] } };
+  const live = [
+    { name: "sub-t1", address: "t9", status: "working", state: "live", title: "Reading the plan", labels: { "bot-herdr.thread": "t-1", "bot-herdr.role": "sub" } },
+    { name: "dev-pane", address: "t8", status: "idle", state: "live", labels: { "bot-herdr.thread": "t-1" } },
+    { name: "other", address: "t7", status: "working", state: "live", labels: { "bot-herdr.thread": "t-2" } },
+  ];
+  const rows = TV.threadAgentRows(show, live, "t-1");
+  assert.deepEqual(rows.map((r) => [r.name, r.status, r.address]), [["dev-pane", "Idle", "t8"], ["qa", "Idle", ""], ["sub-t1", "Working", "t9"]]);
+  assert.equal(rows[0].agent, "dev");
+  assert.equal(rows[2].lead, true);
+  assert.equal(TV.leadAddress(live, "t-1"), "t9");
+  assert.equal(TV.leadAddress(live, "t-2"), null);
+  assert.deepEqual(TV.threadAgentRows(null, null, null), []);
 });
 
 test("a board entry shows its type word, author and first line, and knows when it expands", () => {

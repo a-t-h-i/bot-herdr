@@ -122,7 +122,7 @@ test("working indicators: five per role, every motion drawn, one agent at a time
 });
 
 test("every icon the views name is shipped", () => {
-  for (const file of ["composer.js", "chat.js", "work.js", "lightbox.js", "toast.js"]) {
+  for (const file of ["composer.js", "chat.js", "threadpane.js", "knowledge.js", "workpage.js", "lightbox.js", "toast.js"]) {
     const source = readFileSync(join(MOD, file), "utf8");
     for (const m of source.matchAll(/ICON\("([a-z-]+)"\)/g)) assert.ok(existsSync(join(MOD, "icons", `${m[1]}.svg`)), `${file}: missing icon ${m[1]}`);
   }

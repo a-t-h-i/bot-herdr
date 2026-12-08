@@ -148,9 +148,6 @@ export function openThread(id, kind = null) {
   openWork(kind ?? known ?? (String(id ?? "").startsWith("g-") ? "goal" : "task"), id);
 }
 
-/** The thread Threads has open now: "orchestrator" for the chat, an id, or null for the list. */
-export const THREAD_SHOWN = "bot-herdr.thread-shown";
-
 /** What the sidebar marks as open: "terminals" or a page id. */
 export function shownPlace(root = layout()) {
   if (activeStage(root) === "terminals") return "terminals";

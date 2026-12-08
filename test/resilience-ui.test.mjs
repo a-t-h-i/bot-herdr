@@ -232,7 +232,7 @@ test("static GPUI guard: pure module has no runtime imports and UI files avoid f
     { name: ".rotate(", re: /\.rotate\(/ },
     { name: ".transform(", re: /\.transform\(/ },
   ];
-  for (const file of ["settings.js", "statusstrip.js", "chat.js", "work.js"]) {
+  for (const file of ["settings.js", "statusstrip.js", "chat.js", "threadpane.js", "workpage.js", "knowledge.js"]) {
     const src = modSrc(file);
     for (const rule of forbidden) {
       assert.doesNotMatch(src, rule.re, `${file} must not use forbidden API ${rule.name}`);

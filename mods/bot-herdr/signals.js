@@ -1,6 +1,6 @@
 // The small signals the tab bar and the pages show about work in flight, without drawing: how
 // many questions are open where, what the panel's seats are doing, and how long a resume ask
-// stands. Pure, so `npm test` checks them; switch.js, questions.js, chat.js and work.js use them.
+// stands. Pure, so `npm test` checks them; switch.js, questions.js, chat.js, workpage.js and threadpane.js use them.
 
 import { slug } from "./roster.js";
 

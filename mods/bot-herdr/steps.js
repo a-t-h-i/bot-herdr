@@ -1,5 +1,5 @@
 // A task's steps and what they cost, without drawing: the agents a step names and a task or step's
-// usage in one line. Pure, so `npm test` checks it; work.js draws both.
+// usage in one line. Pure, so `npm test` checks it; threadpane.js draws both.
 //
 // Today's `bh task show --json` has steps (status, agent, workedMs, started, report) and the task's
 // `board`; step 14 adds `steps[].events`, `agentName`, `elapsedMs` and the task's `done`/`total`.

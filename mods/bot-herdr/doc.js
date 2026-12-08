@@ -1,6 +1,6 @@
 // A plan's markdown in pieces you can comment on: each heading, list item, paragraph, table or
 // code block, with the line it starts on (1-based, as `bh plan comment --line` takes it). Tested
-// without herdr; work.js draws each piece with a way to comment on it.
+// without herdr; plandoc.js draws each piece with a way to comment on it.
 
 const ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s+/;
 const HEADING = /^\s{0,3}#{1,6}\s/;

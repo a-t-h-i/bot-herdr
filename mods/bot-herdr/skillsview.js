@@ -1,6 +1,6 @@
 // The skills an agent may use, in words, without drawing: the search over its skills and MCP
 // servers, what was picked for the running task, a step's skills line and the harnesses that
-// support picking. Pure, so `npm test` checks them; settings.js and work.js draw them.
+// support picking. Pure, so `npm test` checks them; settings.js and threadpane.js draw them.
 
 /** More than this many skills and servers together, and a search box shows above them. */
 export const SEARCH_OVER = 8;

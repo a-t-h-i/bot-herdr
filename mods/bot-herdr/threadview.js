@@ -5,26 +5,28 @@
 
 import { machineKind } from "./machinefold.js";
 
-/** The seven states, in the order the thread list groups them: what needs you first. */
-export const STATE_ORDER = ["needsYou", "review", "working", "paused", "done", "failed", "idle"];
+/** The states, in the order the thread list groups them: what needs you first; a Goal between cycles sleeps. */
+export const STATE_ORDER = ["needsYou", "review", "working", "sleeping", "paused", "done", "failed", "idle"];
 
 /** Each group's heading in the thread list. */
 export const GROUP_LABELS = {
   needsYou: "Needs you",
   review: "Review",
   working: "Working",
+  sleeping: "Sleeping",
   paused: "Paused",
   done: "Done",
   failed: "Failed",
   idle: "Idle",
 };
 
-/** A thread's second row, in order. */
+/** A thread's tabs, in order (threadTabs drops Plan outside planning and names Steps Milestones on a Goal). */
 export const SUB_TABS = [
-  { id: "conversation", label: "Conversation" },
   { id: "plan", label: "Plan" },
+  { id: "conversation", label: "Conversation" },
   { id: "steps", label: "Steps" },
   { id: "changes", label: "Changes" },
+  { id: "agents", label: "Agents" },
 ];
 
 /** The Orchestrator's chat, pinned at the top of the thread list. */
@@ -94,11 +96,12 @@ export function threadRow(raw) {
   const steps = get(raw, "steps");
   const summary = get(raw, "summary");
   const kind = text(get(raw, "kind"));
+  const goal = get(raw, "goal");
   return {
     id,
     kind: kind === "plan" || kind === "goal" ? kind : "task",
     title: text(get(raw, "title")) || id,
-    state: stateOf(get(raw, "state")),
+    state: rowState(get(raw, "state"), goal),
     agents: list(get(raw, "agents")).map(text).filter(Boolean),
     steps: fraction(get(steps, "done"), get(steps, "total")),
     age: text(get(raw, "age")),
@@ -107,7 +110,47 @@ export function threadRow(raw) {
     planId: text(get(raw, "planId")),
     stage: text(get(raw, "stage")),
     heartbeat: text(get(raw, "heartbeat")),
+    status: text(get(raw, "status")),
+    milestone: milestoneOf(goal),
+    branch: text(get(raw, "branch")),
+    path: text(get(raw, "path")),
   };
+}
+
+/** A row's state: the engine's, except that a Goal between cycles reads as sleeping, not idle. */
+function rowState(state, goal) {
+  const s = stateOf(state);
+  return s === "idle" && text(get(goal, "state")) === "sleeping" ? "sleeping" : s;
+}
+
+/** A Goal's milestone in hand, { at, total } (at counts from 1), or null without milestones. */
+export function milestoneOf(goal) {
+  const all = list(get(goal, "milestones"));
+  if (!all.length) return null;
+  const shipped = all.filter((m) => ["done", "shipped", "resolved"].includes(text(get(m, "status")))).length;
+  return { at: Math.min(all.length, shipped + 1), total: all.length };
+}
+
+/** A list row's second line: "2/5 steps · Working" for a task, "Milestone 2 of 4 · Sleeping · next in 42m" for a goal. */
+export function rowMeta(row) {
+  const word = GROUP_LABELS[stateOf(get(row, "state"))] ?? "Idle";
+  if (get(row, "kind") === "goal") {
+    const m = get(row, "milestone");
+    const at = m ? `Milestone ${num(get(m, "at"))} of ${num(get(m, "total"))}` : "";
+    const beat = text(get(row, "heartbeat"));
+    return [at, word, beat && beat.toLowerCase() !== word.toLowerCase() ? beat : ""].filter(Boolean).join(" · ");
+  }
+  const steps = text(get(row, "steps"));
+  return [steps ? `${steps} steps` : "", word].filter(Boolean).join(" · ");
+}
+
+/** The tabs a thread shows: Plan only while it is being planned, Milestones in place of Steps on a Goal. */
+export function threadTabs(row) {
+  const goal = get(row, "kind") === "goal";
+  const planning = text(get(row, "stage")) === "planning";
+  return SUB_TABS
+    .filter((t) => t.id !== "plan" || planning)
+    .map((t) => (t.id === "steps" && goal ? { id: "steps", label: "Milestones" } : t));
 }
 
 /** Every keyable thread row in an answer (or a bare list), once each. */
@@ -187,7 +230,44 @@ export function conversationEntry(raw, i) {
     more: hasMore(body),
     machine: Boolean(machineKind(body)),
     text: body,
+    role: entryRole(raw),
   };
+}
+
+/** Who speaks an entry: the user and the thread's lead talk in bubbles; workers, notes and the board are activity. */
+function entryRole(raw) {
+  const role = text(get(raw, "role"));
+  if (role === "user" || role === "lead") return role;
+  if (text(get(raw, "kind")) === "comment") return "user";
+  return role === "system" ? "system" : "worker";
+}
+
+/**
+ * The conversation as the thread view draws it: user and lead turns stay bubbles, and each run
+ * of worker or board turns folds into one activity row ({ kind: "activity", key, items, line }).
+ */
+export function foldActivity(entries) {
+  const out = [];
+  for (const e of list(entries).filter(Boolean)) {
+    if (e.role === "user" || e.role === "lead") {
+      out.push({ kind: "turn", key: e.key, entry: e });
+      continue;
+    }
+    const last = out.at(-1);
+    if (last?.kind === "activity") last.items.push(e);
+    else out.push({ kind: "activity", key: `act-${e.key}`, items: [e] });
+  }
+  return out.map((r) => (r.kind === "activity" ? { ...r, line: activityLine(r.items) } : r));
+}
+
+/** An activity row's one line: who, how many turns, the newest line ("Dev · 3 updates · Read src/route.js"). */
+export function activityLine(items) {
+  const all = list(items);
+  const last = all.at(-1);
+  if (!last) return "";
+  const who = [...new Set(all.map((e) => text(get(e, "from"))).filter(Boolean))];
+  const many = all.length > 1 ? `${all.length} updates` : text(get(last, "word"));
+  return [who.slice(0, 2).join(", ") + (who.length > 2 ? ` +${who.length - 2}` : ""), many, text(get(last, "first"))].filter(Boolean).join(" · ");
 }
 
 /** The thread's conversation, newest last, the last `max` entries. */
@@ -566,4 +646,81 @@ export function forkArgs(id, carry) {
   const tid = text(id).trim();
   const body = text(carry).trim();
   return tid && body ? ["thread", "fork", tid, body] : null;
+}
+
+// ---- Phase 4: the unified thread pane's header and Agents tab ----------------------------------
+
+/** The header's actions for a thread: Task Pause|Resume, Resolve, Reopen once resolved; Goal Pause|Resume, Wake now, Archive. */
+export function threadActions(show) {
+  const status = text(get(show, "status"));
+  const goal = get(show, "kind") === "goal";
+  const paused = status === "paused" || text(get(get(show, "goal"), "state")) === "paused";
+  const pause = paused ? { id: "resume", label: "Resume" } : { id: "pause", label: "Pause" };
+  if (goal) {
+    const over = ["done", "archived"].includes(status) || ["archived", "resolved"].includes(text(get(get(show, "goal"), "state")));
+    return over ? [] : [pause, { id: "wake", label: "Wake now" }, { id: "archive", label: "Archive", danger: true }];
+  }
+  if (status === "resolved") return [{ id: "reopen", label: "Reopen" }];
+  if (status === "done" || status === "abandoned") return [];
+  return [pause, { id: "resolve", label: "Resolve" }];
+}
+
+/** "$0.42 · 38% context" from a cost record (context only when the engine reports it); "" when nothing is known. */
+export function spendLine(cost, price = (n) => `$${n.toFixed(2)}`) {
+  const usd = num(get(cost, "costUsd"));
+  const pct = num(get(cost, "contextPct"));
+  return [usd ? price(usd) : "", pct ? `${Math.round(pct)}% context` : ""].filter(Boolean).join(" · ");
+}
+
+/** The branch chip: its label ("bh/<branch>" as the engine names it) and the full worktree path for its tooltip. */
+export function branchChip(show) {
+  const branch = text(get(show, "branch")) || text(get(get(show, "changes"), "branch"));
+  if (!branch) return null;
+  return { label: branch, path: text(get(show, "path")) || branch };
+}
+
+/** A live terminal's state word for the Agents tab. */
+function liveWord(t) {
+  const s = text(get(t, "status")).toLowerCase();
+  if (s === "working" || s === "busy") return "Working";
+  if (s === "blocked" || s === "waiting") return "Waiting";
+  return "Idle";
+}
+
+/** A child record's state word for the Agents tab. */
+const childWord = (raw) => GROUP_LABELS[childStateOf(raw)] ?? "Idle";
+
+/**
+ * The thread's own agents, one row each: its children and named agents from `bh thread show`,
+ * then every live terminal labelled `bot-herdr.thread=<id>` (the caller drops the wake daemon).
+ * Each row: { name, agent, status, activity, address }.
+ */
+export function threadAgentRows(show, terminals, threadId) {
+  const id = text(threadId);
+  const rows = new Map();
+  const put = (name, patch) => {
+    const key = text(name).toLowerCase();
+    if (!key) return;
+    rows.set(key, { name: text(name), agent: text(name), status: "Idle", activity: "", address: "", ...(rows.get(key) ?? {}), ...patch });
+  };
+  const steps = list(get(get(show, "steps"), "items"));
+  for (const c of list(get(show, "children"))) {
+    const step = steps.find((s) => num(get(s, "n")) === num(get(c, "step")));
+    put(get(c, "name") || get(c, "agent"), { agent: text(get(c, "agent")) || text(get(c, "name")), status: childWord(get(c, "state")), activity: step ? `Step ${num(get(step, "n"))} · ${text(get(step, "title"))}` : "" });
+  }
+  for (const a of list(get(show, "agents"))) if (!rows.has(text(a).toLowerCase())) put(a, {});
+  for (const t of list(terminals)) {
+    const labels = get(t, "labels");
+    if (!id || text(get(labels, "bot-herdr.thread")) !== id) continue;
+    const role = text(get(labels, "bot-herdr.role"));
+    put(get(t, "name") || get(t, "address"), { status: liveWord(t), address: text(get(t, "address")), activity: firstLine(get(t, "title"), 90) || (role === "sub" ? "Leads this thread" : ""), ...(role === "sub" ? { lead: true } : {}) });
+  }
+  return [...rows.values()];
+}
+
+/** The address of the thread's live lead (its terminal labelled role=sub), or null while it sleeps. */
+export function leadAddress(terminals, threadId) {
+  const id = text(threadId);
+  const t = list(terminals).find((x) => text(get(get(x, "labels"), "bot-herdr.thread")) === id && text(get(get(x, "labels"), "bot-herdr.role")) === "sub" && text(get(x, "state")) !== "dead");
+  return t ? text(get(t, "address")) || null : null;
 }

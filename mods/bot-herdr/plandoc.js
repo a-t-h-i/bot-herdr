@@ -176,6 +176,25 @@ export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false
     .child(at("delete", "Delete", actions.delete, danger ? c.danger : c.faint));
 }
 
+/**
+ * Reads a plan by id (`bh plan show <id> --json`), then opens it in the plan sheet; returns null
+ * when it opened, else the one line that says why it could not.
+ */
+export async function openFullPlan(planId) {
+  if (!planId) return "This thread has no plan.";
+  const r = await bh(["plan", "show", String(planId), "--json"], { cwd: projectDir() });
+  try {
+    const got = JSON.parse(r.stdout);
+    if (got && !Array.isArray(got)) {
+      openPlan(got);
+      return null;
+    }
+  } catch {
+    // no plan: say why below
+  }
+  return (r.stderr || r.stdout || "").trim().split("\n")[0] || "Couldn't open that plan.";
+}
+
 /** Opens the plan as a sheet over the whole window: the page stays behind it, and a click beside the sheet closes it. */
 export function openPlan(plan) {
   return openOverlay({

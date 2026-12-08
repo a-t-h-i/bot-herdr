@@ -161,7 +161,7 @@ test("matchAdopted(): matches by tab/agent name instead of blindly grabbing an u
   assert.equal(matchAdopted(start, [target], new Set(["t2"])), null);
 });
 
-test("structural invariants: no this.page shadowing, no render-time adopt/working timers, activePage guard in work.js", () => {
+test("structural invariants: no this.page shadowing, no render-time adopt/working timers, viewShown guard on the thread pane's questions", () => {
   const chatSrc = modSrc("chat.js");
   assert.doesNotMatch(chatSrc, /\bthis\.page\s*=/);
   assert.match(chatSrc, /\bthis\.lastPage\s*=/);
@@ -179,11 +179,12 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.match(sendTextBlock, /outboxQueue/);
   assert.doesNotMatch(sendTextBlock, /this\.input\.set_value/);
 
-  const workSrc = modSrc("work.js");
-  // Polling only while the page is the one on screen: viewShown resolves its destination and,
-  // when the work view lives in a sub-tab (Library › Knowledge), that sub-tab too.
-  assert.match(workSrc, /cx\.timer\.every\(QUESTIONS_MS,\s*\(cx\)\s*=>\s*\{\s*if\s*\(viewShown\(/);
-  assert.match(workSrc, /import \{[^}]*viewShown[^}]*\} from "\.\/pages\.js"/);
+  const paneSrc = modSrc("threadpane.js");
+  // Polling only while a thread is shown on the page on screen (viewShown resolves its destination).
+  assert.match(paneSrc, /cx\.timer\.every\(QUESTIONS_MS,\s*\(cx\)\s*=>\s*\{\s*if\s*\(this\.threadId && viewShown\(/);
+  assert.match(paneSrc, /import \{[^}]*viewShown[^}]*\} from "\.\/pages\.js"/);
+  // Library › Knowledge reads its files only while that sub-tab is the one showing.
+  assert.match(modSrc("knowledge.js"), /if \(viewShown\("knowledge"\)\) this\.reload\(cx\)/);
 });
 
 test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of its agents", () => {

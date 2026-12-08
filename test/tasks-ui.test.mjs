@@ -406,12 +406,12 @@ test("chipForTask() & nextOpenedOnChip(): opened tasks land under their own chip
   assert.equal(nextOpenedOnChip([], null, false), null);
 });
 
-test("static GPUI guards: tasksview.js is pure and work.js obeys runtime & Tasks workbench invariants", () => {
+test("static GPUI guards: tasksview.js is pure and threadpane.js obeys runtime & step-card invariants", () => {
   const pureSrc = modSrc("tasksview.js");
   assert.doesNotMatch(pureSrc, /from\s+["'](?:gpui-kit|gpui-base|herdr)["']/);
   assert.doesNotMatch(pureSrc, /\bIntl\./);
 
-  const workSrc = modSrc("work.js");
+  const paneSrc = modSrc("threadpane.js");
   const forbidden = [
     { name: "Checkbox", re: /\bCheckbox\b/ },
     { name: "Intl.", re: /\bIntl\./ },
@@ -420,37 +420,18 @@ test("static GPUI guards: tasksview.js is pure and work.js obeys runtime & Tasks
     { name: ".transform(", re: /\.transform\(/ },
   ];
   for (const rule of forbidden) {
-    assert.doesNotMatch(workSrc, rule.re, `work.js must not use forbidden API ${rule.name}`);
+    assert.doesNotMatch(paneSrc, rule.re, `threadpane.js must not use forbidden API ${rule.name}`);
   }
 
-  assert.match(workSrc, /\breloadQueued\b/);
-  assert.match(workSrc, /"--summary"/);
-  assert.match(workSrc, /"task",\s*"show"/);
-  assert.match(workSrc, /"--if-updated"/);
-  assert.doesNotMatch(workSrc, /\brenderStatusStrip\b/);
+  assert.match(paneSrc, /"task",\s*"show"/);
+  assert.match(paneSrc, /"--if-updated"/);
+  assert.doesNotMatch(paneSrc, /\brenderStatusStrip\b/);
   assert.doesNotMatch(modSrc("chat.js"), /\brenderStatusStrip\b/);
   // Mutations ask for the structured payload, so a stale write is a conflict, not a guess at stderr.
-  assert.match(workSrc, /actTask\(args, cx, done = null, updated = null\) \{\s*this\.run\(this\.withIfUpdated\(\[\.\.\.args, "--json"\]/);
-  assert.match(workSrc, /this\.remove\(this\.withIfUpdated\(\["task", "delete", t\.id, "--json"\]/);
-  // A failed mutation is kept in its own field: the list reload may not erase it.
-  assert.match(workSrc, /this\.taskActionError = message \|\| null/);
-  const loadFrom = workSrc.indexOf("async loadTasks(dir) {");
-  assert.ok(loadFrom > 0, "loadTasks is still there");
-  const loadBody = workSrc.slice(loadFrom, workSrc.indexOf("\n  /**", loadFrom));
-  assert.doesNotMatch(loadBody, /this\.taskActionError\s*=/, "loadTasks() must not wipe a mutation error");
-  // The chip click no longer teleports into a task on a narrow window.
-  assert.match(workSrc, /nextOpenedOnChip\(next, this\.opened, this\.width < NARROW\)/);
-  // A request starting with `--` rides in `--data=…` instead of being split into a flag.
-  assert.match(workSrc, /bhJson\(\["task", "new", `--data=\$\{enc\(text\)\}`\]/);
-  // Skills follow the real { picked, added } schema, and task-level checks are not invisible.
-  assert.match(workSrc, /formatTaskSkills\(t\.skills\)/);
-  assert.match(workSrc, /\.filter\(\(r\) => r\?\.step == null\)/);
-  assert.match(workSrc, /this\.checkLine\(lastCheck\)/);
-  // Chat's OPEN_TASK lands on the task's own chip, and unarchiving keeps a done task under Done.
-  assert.match(workSrc, /this\.taskChip = chipForTask\(found\)/);
-  assert.match(workSrc, /this\.taskChip = chipForTask\(\{ \.\.\.t, archived: false \}\)/);
-  assert.match(workSrc, /\bopenWanted\b/);
-  // The composer's Hide row belongs to the open box, not to a toast over the folded bar.
-  assert.match(workSrc, /\.when\(!this\.taskComposer\.isFolded\(\),/);
-  assert.doesNotMatch(workSrc, /\bresumeAsks\b/);
+  assert.match(paneSrc, /actTask\(args, cx, done = null\) \{[\s\S]*?\[\.\.\.args, "--json", \.\.\.\(updated \? \["--if-updated"/);
+  assert.match(paneSrc, /const \{ message \} = mutationError\(r\);/);
+  // Step cards keep their live terminal, their moves, and the active steps open first.
+  assert.match(paneSrc, /terminalForStep\(s, t\.children \?\? \[\], live\)/);
+  assert.match(paneSrc, /stepActions\(s\)/);
+  assert.match(paneSrc, /s\.status === "active"\)\.map\(\(s\) => s\.n\)/);
 });
