@@ -117,9 +117,17 @@ function whereLines(root, task, threadId) {
     `Base: ${String(task.git?.base ?? task.base ?? "unknown").slice(0, 7)}`,
     `Last bh check: ${check ? `${check.exit === 0 ? "passed" : `failed (exit ${check.exit})`} on ${String(check.head ?? "?").slice(0, 7)}` : "none yet"}`,
     ...(task.steps ?? []).map((s) => `${s.n}. ${s.title} — ${s.status}`),
+    ...milestoneLines(task),
   ];
   const goal = task.mode === "goal" ? tryRead(() => G.goalHandoff(root, threadId), "") : "";
   return goal ? [...lines, goal] : lines;
+}
+
+/** A Goal's milestones, one line each (the active one is the one the lead works on). */
+function milestoneLines(task) {
+  const list = Array.isArray(task.goal?.milestones) ? task.goal.milestones : [];
+  if (!list.length) return [];
+  return ["Milestones:", ...list.map((m) => `M${m.n}. ${m.title} — ${m.status}${m.doneWhen ? ` (done when: ${m.doneWhen})` : ""}`)];
 }
 
 const decisionLines = (root, task) => (task ? tryRead(() => T.board(root, task.id, { kinds: ["decision", "rejected"] }), []).slice(-DECISIONS).map(T.boardLine) : []);

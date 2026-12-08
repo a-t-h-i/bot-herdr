@@ -29,6 +29,7 @@ import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
 import * as SHIP from "./lib/ship.mjs";
+import * as WT from "./lib/workthread.mjs";
 import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
@@ -62,22 +63,32 @@ Tasks
   bh metrics [--window today|7d|30d|all]   how much each agent worked: time, turns, tokens, cost, tasks, steps (JSON)
 
 Plans
-  bh plan new "<idea>"            bh plan list            bh plan show <id>
+  bh plan new "<idea>"            (also makes the plan's thread: a Task in its planning stage)
+  bh plan list            bh plan show <id>   (a plan answers to its id or its planning Task's)
   bh plan write <id> --file draft.md [--status grilling|ready]
   bh plan comment <id> [--line N] "<text>"  [--edit <cid> "<text>" | --delete <cid>]
   bh plan resolve <id> [--comment <cid>]
-  bh plan task <id> [--as task|goal] [--max-spend USD] [--branch|--worktree]
-                                  start a Ready plan as a simple task or a relentless Goal loop
+  bh plan task <id> [--as task|goal] [--max-spend USD] [--branch|--worktree] [--lead|--no-lead]
+                                  start a Ready plan: its planning Task runs (or becomes a Goal) in place
   bh plan archive <id>            bh plan delete <id>
   bh plan seat <id> <seat> --off|--on   (the user leaves a panel seat out, or brings it back)
 
-Goals (autonomous verification loops)
+Goals (long-horizon threads in their own worktree; ids g-YYYYMMDD-xxxx)
+  bh goal new "<objective>" --title T [--finite|--perpetual] [--milestone "<title> :: <done when>"]…
+              [--every 30m|2h|1d | --continuous | --on git-push,test-fail,issue-new] [--max-daily-usd N]
+              [--max-spend-usd N] [--max-failures N] [--no-pause-on-ambiguity] [--verify-criteria <file>]
+              [--branch] [--lead|--no-lead]           (git isolation is required: no --no-git)
+  bh goal list [--all] [--json]              bh goal show <id> [--json]
+  bh goal milestone <id> add "<title> :: <done when>" | ready <n> --summary-file <file|-> | skip <n> --reason R
+                                  ready runs the resolution gate on the milestone and queues it for bh ship
+  bh goal wake <id> [--reason R] [--message M]
+  bh goal pause|resume|archive <id> [--reason R]   archive: lead stopped, worktree and branch gone, rollback ref kept
   bh goal status [<task>] [--json]           criteria verdicts, budget, ratchet checkpoint, next round
   bh goal verify [<task>] [--hypothesis H]   verify frozen DONE criteria, apply monotonic ratchet
   bh goal log [<task>] [--limit N] [--json]  Gap Ledger iteration history
   bh goal progress [<task>] [--sync] [--json]  the goal row: gate, elapsed, retries left, the last reason
                                   (--sync writes the task's progress.md checks table from it)
-  bh goal pause|resume|stop|recover [<task>] [--reason R]
+  bh goal stop|recover [<task>] [--reason R]
   bh goal propose-amend <task> --criterion ID --action edit|drop|add [--text T] --reason R
   bh goal approve-amend|reject-amend <task>  (the user's to approve or reject)
 
@@ -314,9 +325,8 @@ async function wakeCli(root, id, flags) {
  * A new task's own lead: its kickoff handover kept at .bot-herdr/threads/<id>/kickoff.md, a
  * launch line in Main's conversation, and the Sub-Orchestrator started there from it.
  */
-async function launchLead(root, task, flags) {
-  const kickoff = buildHandover(root, { threadId: task.id, kind: "kickoff", sourceThread: "main", sinceTurn: Number(flags["since-turn"] ?? 0) || 0 });
-  writeText(store(root, "threads", task.id, "kickoff.md"), kickoff);
+async function launchLead(root, task, flags, written = null) {
+  const kickoff = written ?? writeKickoff(root, task, flags);
   convo.appendTurn(root, "main", { role: "system", from: "bot-herdr", text: `Started task ${task.id}: ${task.title}. Its lead takes it from here.`, tools: [], ref: task.id });
   const { startLead } = await import("./lib/thread.mjs");
   try {
@@ -324,6 +334,247 @@ async function launchLead(root, task, flags) {
   } catch (e) {
     return { error: e.message };
   }
+}
+
+/** The thread's kickoff handover (with `extra` at its end), kept at .bot-herdr/threads/<id>/kickoff.md. */
+function writeKickoff(root, task, flags, extra = "") {
+  const handover = buildHandover(root, { threadId: task.id, kind: "kickoff", sourceThread: "main", sinceTurn: Number(flags["since-turn"] ?? 0) || 0 });
+  const kickoff = extra ? `${handover}\n\n${extra}` : handover;
+  writeText(store(root, "threads", task.id, "kickoff.md"), kickoff);
+  return kickoff;
+}
+
+/** The plan's `### Steps` as the kickoff carries them, or "" when it has none. */
+function planStepsText(plan) {
+  const steps = T.stepsFromMarkdown(plan.markdown);
+  return steps.length ? `## Plan steps (${plan.id})\n${steps.map((s, i) => `${i + 1}. ${s}`).join("\n")}` : "";
+}
+
+/** The plan's own Task, still in its planning stage; null when it has none (an older plan). */
+function planningTaskOf(root, plan) {
+  if (!plan.task) return null;
+  try {
+    const task = T.loadTask(root, plan.task);
+    return task.stage === "planning" ? task : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A Goal's record from the legacy DONE contract initGoal froze: the WorkThread defaults, one milestone. */
+function plannedGoal(work, maxSpendUsd) {
+  const milestones = [{ n: 1, title: WT.LEGACY_MILESTONE, status: "active", doneWhen: "", shippedAt: null }];
+  return { ...WT.defaultGoal({ type: "finite", maxSpendUsd }), ...work.goal, milestones, state: "running" };
+}
+
+/**
+ * `bh plan task`: the plan's planning Task (made now for an older plan without one) moves to
+ * running in place, or becomes a Goal: git isolation, the plan's steps and skills. Returns { task, isolation }.
+ */
+function startPlanned(root, plan, draft, { flags, asMode, criteria }) {
+  const thread = draft ?? WT.createThread(root, { kind: "task", stage: "planning", plan: plan.id, title: plan.title, request: plan.idea, by: myAddress() });
+  if (!draft) P.savePlan(root, Object.assign(plan, { task: thread.id }));
+  const work ={ ...thread, title: plan.title, base: git(root, ["rev-parse", "HEAD"]).out.trim() || thread.base || null };
+  const isoFlags = asMode === "goal" && !flags.branch && !flags.worktree ? { ...flags, worktree: true } : flags;
+  const isolation = work.git ? "" : isolate(root, work, isoFlags);
+  if (asMode === "goal" && !work.git?.branch) throw new Error(`Goals require git isolation (worktree or branch): ${isolation || "could not create git workspace"}.`);
+  if (asMode === "goal") {
+    const maxSpendUsd = G.spendCeiling(flags["max-spend"] ?? plan.goal?.maxSpendUsd);
+    G.initGoal(root, work, { criteria, maxSpendUsd, maxIterations: Number(flags["max-iterations"] ?? 0) });
+    work.goal = plannedGoal(work, maxSpendUsd);
+  }
+  const github = plan.issues?.length ? { repo: plan.repo ?? null, issues: plan.issues, prUrl: null, prNumber: null, closedIssues: [], screenshot: null } : null;
+  const task = T.updateTask(root, thread.id, (t) => {
+    Object.assign(t, { request: `${plan.idea}\n\nThe agreed plan: bh plan show ${plan.id}`, title: plan.title, track: "planned", base: work.base, kind: asMode, mode: asMode, stage: "running", status: "active" });
+    Object.assign(t, { git: work.git ?? t.git, goal: asMode === "goal" ? work.goal : null, ...(github ? { github } : {}) });
+    // The plan's picks come with it; an agent the plan did not cover starts from its pins.
+    t.skills = plannedSkills(plan, team.team().agents);
+    T.setSteps(t, T.stepsFromMarkdown(plan.markdown));
+    return t;
+  });
+  return { task, isolation };
+}
+
+// ── bh goal: WorkThread Goals ────────────────────────────────────────────────────────────
+
+const GOAL_NEW_USAGE = 'bh goal new "<objective>" --title T [--finite|--perpetual] [--milestone "<title> :: <done when>"]… [--every 30m|--continuous|--on git-push,test-fail,issue-new] [--max-daily-usd N] [--max-spend-usd N] [--max-failures N] [--no-pause-on-ambiguity] [--verify-criteria <file>] [--lead|--no-lead]';
+const flagText = (flags, key) => (typeof flags[key] === "string" && flags[key].trim() ? flags[key].trim() : null);
+
+/** The Goal object `bh goal new`'s flags ask for (validated: one type, one trigger, good milestones). */
+function goalFromFlags(objective, flags) {
+  if (flags.finite && flags.perpetual) throw new UsageError(`${GOAL_NEW_USAGE}\n--finite and --perpetual are one or the other.`);
+  const triggers = [flags.every !== undefined, Boolean(flags.continuous), flags.on !== undefined].filter(Boolean).length;
+  if (triggers > 1) throw new UsageError(`${GOAL_NEW_USAGE}\n--every, --continuous and --on are one or the other.`);
+  return WT.defaultGoal({
+    type: flags.perpetual ? "perpetual" : "finite",
+    objective,
+    milestones: (flags.milestone ?? []).map(String),
+    every: flags.every === undefined ? null : String(flags.every),
+    on: flags.on === undefined ? null : String(flags.on),
+    maxDailyUsd: flags["max-daily-usd"],
+    maxSpendUsd: flags["max-spend-usd"],
+    maxFailures: flags["max-failures"],
+    pauseOnAmbiguity: !flags["no-pause-on-ambiguity"],
+  });
+}
+
+/** The DONE criteria `--verify-criteria <file>` names (its `### Done criteria`), or [] when none is given. */
+function verifyCriteriaOf(flags) {
+  const file = flagText(flags, "verify-criteria");
+  if (!file) return [];
+  const criteria = P.criteriaFromMarkdown(readFileSync(file, "utf8"));
+  if (!criteria.length) throw new Error(`${file} has no DONE criteria: add a \`### Done criteria\` list.`);
+  return criteria;
+}
+
+/** A Goal's own worktree (or branch with --branch); refuses --no-git and a folder git cannot isolate. */
+function goalWorkspace(root, title, flags) {
+  if (flags["no-git"]) throw new Error("Goals require git isolation: --no-git is not allowed.");
+  const made = W.createWorkspace({ cwd: root, root, name: title, mode: flags.branch ? "branch" : "worktree" });
+  if (typeof made === "string") throw new Error(`Goals require git isolation, and none could be made: ${made}.`);
+  return made;
+}
+
+/** `bh goal new`: a g- Goal in its own worktree, its DONE contract frozen when given, its lead started when asked. */
+async function goalNew(root, args, flags) {
+  const objective = need(bodyText(flags, args), GOAL_NEW_USAGE);
+  const title = flagText(flags, "title") ?? undefined;
+  const goal = goalFromFlags(objective, flags);
+  const criteria = verifyCriteriaOf(flags);
+  const space = goalWorkspace(root, title ?? objective, flags);
+  const thread = WT.createThread(root, { kind: "goal", title, request: objective, goal, by: myAddress() });
+  const work = { ...thread, git: space, base: space.base ?? null };
+  if (criteria.length) {
+    G.initGoal(root, work, { criteria, maxSpendUsd: goal.limits.maxSpendUsd || G.DEFAULT_MAX_SPEND_USD });
+    work.goal = { ...work.goal, ...goal, verify: { contractDigest: work.goal.contractDigest, criteria: work.goal.criteria.map((c) => c.id) } };
+  }
+  const task = T.updateTask(root, thread.id, (t) => Object.assign(t, { git: space, base: work.base, goal: work.goal, mode: "goal", kind: "goal", stage: work.goal.state }));
+  const leadOn = Boolean(flags.lead) || (process.env.BH_ROLE === "main" && !flags["no-lead"]);
+  const lead = leadOn ? await launchLead(root, task, flags, writeKickoff(root, task, flags, milestonesText(task))) : null;
+  return { ...task, ...(lead && !lead.error ? { lead } : {}), ...(lead?.error ? { leadError: lead.error } : {}) };
+}
+
+/** The Goal's milestones as the kickoff carries them. */
+function milestonesText(task) {
+  const list = task.goal?.milestones ?? [];
+  return list.length ? `## Milestones\n${list.map((m) => `M${m.n}. ${m.title} — ${m.status}${m.doneWhen ? ` (done when: ${m.doneWhen})` : ""}`).join("\n")}` : "";
+}
+
+/** A Goal by id, refused when the thread is not one. */
+function loadGoal(root, id) {
+  const task = T.loadTask(root, id);
+  if (!WT.isGoalThread(task)) throw new Error(`${id} is not a Goal.`);
+  return task;
+}
+
+/** One Goal as `bh goal list|show` gives it: the normalized record and its heartbeat. */
+function goalView(task) {
+  const t = WT.normalizeThread(task);
+  return { id: t.id, title: t.title, status: t.status, archived: Boolean(t.archived), heartbeat: WT.heartbeatText(t), goal: t.goal, git: t.git ?? null, lead: t.lead ?? null, created: t.created, updated: t.updated };
+}
+
+const goalLine = (g) => `${g.id}  ${String(g.goal.state).padEnd(9)} ${g.goal.type.padEnd(9)} ${g.title} — ${g.heartbeat}`;
+
+function goalShowText(g) {
+  const lines = [`# ${g.title}`, `${g.id} · ${g.goal.type} · ${g.heartbeat}${g.git?.branch ? ` · ${g.git.branch}` : ""}`];
+  if (g.goal.objective) lines.push(`Objective: ${g.goal.objective}`);
+  lines.push(`Trigger: ${g.goal.trigger.kind}${g.goal.trigger.every ? ` every ${g.goal.trigger.every}` : ""}${g.goal.trigger.events?.length ? ` on ${g.goal.trigger.events.join(", ")}` : ""}`);
+  lines.push(`Limits: $${g.goal.limits.maxDailyUsd}/day, $${g.goal.limits.maxSpendUsd} total, ${g.goal.limits.maxConsecutiveFailures} failures`);
+  lines.push("", "## Milestones", ...(g.goal.milestones.length ? g.goal.milestones.map((m) => `M${m.n}. [${m.status}] ${m.title}${m.doneWhen ? ` — done when: ${m.doneWhen}` : ""}`) : ["(none yet: bh goal milestone <id> add)"]));
+  return lines.join("\n");
+}
+
+/** `bh goal milestone <id> add "<title> :: <done when>" | ready <n> --summary-file <file|-> | skip <n> --reason R`. */
+async function goalMilestone(root, args, flags) {
+  const usage = 'bh goal milestone <id> add "<title> :: <done when>" | ready <n> --summary-file <file|-> | skip <n> --reason R';
+  const [id, action, what] = [need(args[0], usage), need(args[1], usage), args.slice(2).join(" ")];
+  loadGoal(root, id);
+  if (action === "add") return milestoneAdd(root, id, need(what, usage));
+  const n = Number(need(args[2], usage));
+  if (!Number.isInteger(n) || n < 1) throw new UsageError(usage);
+  if (action === "skip") return milestoneSkip(root, id, n, need(flagText(flags, "reason"), usage));
+  if (action === "ready") return milestoneReady(root, id, n, flags);
+  throw new UsageError(usage);
+}
+
+function milestoneAdd(root, id, spec) {
+  return T.updateTask(root, id, (t) => {
+    const list = [...(t.goal.milestones ?? [])];
+    const m = WT.parseMilestone(spec, list.length + 1);
+    if (!list.some((x) => x.status === "active" || x.status === "pending")) m.status = "active";
+    t.goal.milestones = [...list, m];
+    return m;
+  });
+}
+
+/** The milestone `n` of a Goal record, or an error naming how many it has. */
+function milestoneAt(t, n) {
+  const m = (t.goal?.milestones ?? []).find((x) => x.n === n);
+  if (!m) throw new Error(`${t.id} has no milestone ${n}. It has ${(t.goal?.milestones ?? []).length}.`);
+  return m;
+}
+
+function milestoneSkip(root, id, n, reason) {
+  return T.updateTask(root, id, (t) => {
+    const m = milestoneAt(t, n);
+    if (m.status === "shipped" || m.status === "shipping") throw new Error(`Milestone ${n} is ${m.status}: it can't be skipped.`);
+    const wasActive = m.status === "active";
+    Object.assign(m, { status: "skipped", reason, skippedAt: now() });
+    const next = wasActive ? t.goal.milestones.find((x) => x.status === "pending") : null;
+    if (next) next.status = "active";
+    return m;
+  });
+}
+
+/** `bh goal milestone <id> ready <n>`: the Phase 2 resolution gate (gate 1 on the milestone's steps); a pass queues the milestone for bh ship. */
+async function milestoneReady(root, id, n, flags) {
+  refuseFor(["child", "panel", "review"], "bh goal milestone ready");
+  refuseWrongThread(id, "bh goal milestone ready");
+  const task = loadGoal(root, id);
+  const m = milestoneAt(task, n);
+  if (m.status !== "active" && m.status !== "pending") throw new Error(`Milestone ${n} is ${m.status}: only an active milestone ships.`);
+  const gates = await resolveGates(root, task, flags, { milestone: n });
+  if (gates.failures.length) {
+    process.exitCode = 1;
+    return { resolved: false, milestone: n, failures: gates.failures };
+  }
+  return recordMilestone(root, task, gates, n);
+}
+
+const milestoneReadyText = (x) => (x.resolved ? `Milestone ${x.milestone} of ${x.resolution.thread} is shipping: queued for bh ship${x.notified.notified ? " and Main told" : "; Main sees it in the ship queue"}.` : `Not ready: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
+
+/** `bh goal pause|resume <id>`: the Goal's state (and a legacy Goal's status) with the reason; resume clears the failure count. */
+function goalPauseResume(root, id, action, flags) {
+  const task = loadGoal(root, id);
+  const reason = flagText(flags, "reason");
+  if (task.goal?.status !== undefined) G.setGoalState(root, id, action, { reason });
+  return T.updateTask(root, id, (t) => {
+    t.goal = { ...WT.normalizeThread(t).goal, ...t.goal };
+    if (action === "pause") Object.assign(t.goal, { state: "paused", reason: reason || "paused", breaker: false, nextWakeAt: null });
+    else Object.assign(t.goal, { state: "running", reason: null, breaker: false, consecutiveFailures: 0 });
+    t.stage = t.goal.state;
+    if (action === "pause" && t.status === "active") T.setStatus(t, "paused");
+    if (action === "resume" && t.status !== "active") T.setStatus(t, "active");
+    return t;
+  });
+}
+
+/** `bh goal wake <id>`: the Goal's lead hears the message (and reason), or starts from a cycle handover. */
+function goalWake(root, id, flags) {
+  const task = loadGoal(root, id);
+  const woke = WT.wakeThread(root, task, { reason: flagText(flags, "reason") ?? "", message: typeof flags.message === "string" ? flags.message : "", handoverKind: "cycle" });
+  if (WT.normalizeThread(task).goal.state === "sleeping") T.updateTask(root, id, (t) => Object.assign(t.goal, { state: "running", nextWakeAt: null }));
+  return woke;
+}
+
+/** The WorkThread `bh goal` subcommands; null when `sub` is a legacy one. */
+async function goalCli(root, sub, args, flags) {
+  if (sub === "new") return out(flags, await goalNew(root, args, flags), (t) => [`${t.id}: ${t.title} (${t.goal.type} Goal${t.goal.milestones.length ? `, ${t.goal.milestones.length} milestone(s)` : ""})`, W.gitLine(t.git), t.lead ? `Its lead ${t.lead.name} started from .bot-herdr/threads/${t.id}/kickoff.md.` : t.leadError ? `Its lead did not start: ${t.leadError}` : ""].filter(Boolean).join("\n"));
+  if (sub === "list") return out(flags, T.listTasks(root, { all: Boolean(flags.all) }).filter(WT.isGoalThread).map(goalView), (l) => l.map(goalLine).join("\n") || "No Goals yet.");
+  if (sub === "show") return out(flags, goalView(loadGoal(root, need(args[0], "bh goal show <id>"))), goalShowText);
+  if (sub === "milestone") return out(flags, await goalMilestone(root, args, flags), (x) => (x.resolved !== undefined ? milestoneReadyText(x) : `Milestone ${x.n} is ${x.status}: ${x.title}`));
+  if (sub === "archive") return out(flags, SHIP.archiveGoal(root, loadGoal(root, need(args[0], "bh goal archive <id>")).id), (x) => `Archived ${x.archived}.${x.rollback ? ` Its work is kept at ${x.rollback}.` : ""}`);
+  return null;
 }
 
 /** One inbox line: the task and entry, whose step, who reported, and where the report is. */
@@ -721,8 +972,18 @@ function readSummary(flags) {
   }
 }
 
-function stepsGate(task) {
-  const open = (task.steps ?? []).filter((s) => !(s.status === "done" || (s.status === "skipped" && String(s.note ?? "").trim())));
+/**
+ * The steps gate 1 reads: all of them, or for a Goal milestone `n` the steps tagged with it (all
+ * steps when none carries a milestone tag).
+ */
+function gateSteps(task, milestone = null) {
+  const steps = task.steps ?? [];
+  if (milestone == null || !steps.some((s) => s.milestone != null)) return steps;
+  return steps.filter((s) => Number(s.milestone) === Number(milestone));
+}
+
+function stepsGate(task, milestone = null) {
+  const open = gateSteps(task, milestone).filter((s) => !(s.status === "done" || (s.status === "skipped" && String(s.note ?? "").trim())));
   return open.length ? `Steps: ${open.map((s) => `${s.n} is ${s.status}${s.status === "skipped" ? " without a note" : ""}`).join(", ")}.` : "";
 }
 
@@ -771,25 +1032,49 @@ function cleanGate(task, cwd) {
   return dirty.length ? `Clean worktree: uncommitted ${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? " …" : ""}; bh task commit first.` : "";
 }
 
-/** Every gate of `bh task resolve`, each failure kept: { head, summary, check, gate, failures }. */
-async function resolveGates(root, task, flags) {
+/**
+ * Every gate of `bh task resolve` (and of `bh goal milestone ready`, with `milestone` scoping gate 1
+ * to its steps), each failure kept: { head, summary, check, gate, failures }.
+ */
+async function resolveGates(root, task, flags, { milestone = null } = {}) {
   const cwd = W.taskCwd(task, root);
   const head = task.git ? git(cwd, ["rev-parse", "HEAD"]).out.trim() : "";
   const summary = readSummary(flags);
   const check = T.checks(root, task.id).at(-1) ?? null;
   const gate = (task.gates ?? []).at(-1) ?? null;
   const level = await qaLevel(task, cwd);
-  const failures = [stepsGate(task), checkGate(task, head, check), qaGate(level, head, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check), qaGate(level, head, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
+}
+
+/** The resolution receipt `bh ship` reads; a Goal milestone's names its number. */
+function writeResolution(root, task, r, milestone = null) {
+  const resolution = { thread: task.id, at: now(), head: r.head || null, branch: task.git?.branch ?? null, base: task.git?.base ?? task.base ?? null, noGit: !task.git, check: r.check, gate: r.gate ?? null, summary: r.summary, ...(milestone == null ? {} : { kind: "goal", milestone }) };
+  writeJson(store(root, "tasks", task.id, "resolution.json"), resolution);
+  return resolution;
 }
 
 /** All gates passed: resolution.json, the task resolved, a ready entry in the ship queue, and Main told. */
 function recordResolution(root, task, r) {
-  const resolution = { thread: task.id, at: now(), head: r.head || null, branch: task.git?.branch ?? null, base: task.git?.base ?? task.base ?? null, noGit: !task.git, check: r.check, gate: r.gate ?? null, summary: r.summary };
-  writeJson(store(root, "tasks", task.id, "resolution.json"), resolution);
+  const resolution = writeResolution(root, task, r);
   T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
-  const queued = SHIP.enqueueShip(root, { thread: task.id, kind: task.mode === "goal" ? "goal" : "task" });
+  const queued = SHIP.enqueueShip(root, { thread: task.id, kind: WT.isGoalThread(task) ? "goal" : "task" });
   return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
+}
+
+/** A Goal milestone passed its gates: resolution.json, the milestone and the Goal shipping, queued, and Main told. */
+function recordMilestone(root, task, r, n) {
+  const resolution = writeResolution(root, task, r, n);
+  const updated = T.updateTask(root, task.id, (t) => {
+    const m = (t.goal?.milestones ?? []).find((x) => x.n === n);
+    if (m) m.status = "shipping";
+    t.goal.state = "shipping";
+    t.stage = "shipping";
+    return t;
+  });
+  const queued = SHIP.enqueueShip(root, { thread: task.id, kind: "goal", milestone: n });
+  const notified = SHIP.notifyMain(root, { ...updated, title: `${updated.title} — milestone ${n}` });
+  return { resolved: true, milestone: n, resolution, queued, notified };
 }
 
 const resolvedText = (x) => (x.resolved ? `Resolved ${x.resolution.thread}: queued for bh ship${x.notified.notified ? " and Main told" : "; Main sees it in the ship queue"}.` : `Not resolved: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
@@ -797,6 +1082,7 @@ const resolvedText = (x) => (x.resolved ? `Resolved ${x.resolution.thread}: queu
 const shipLine = (x) => `${x.thread}  ${String(x.state).padEnd(8)} ${x.kind}${x.milestone ? ` ${x.milestone}` : ""}  ${x.at}${x.note ? `  ${x.note.split("\n")[0]}` : ""}`;
 
 function shipText(r) {
+  if (r.ok && r.milestone != null) return `Shipped milestone ${r.milestone}: main is at ${short(r.head)} (${r.stat.files} files, +${r.stat.added} −${r.stat.removed}); rollback ref ${r.rollback}.${r.resolved ? " The Goal is resolved." : " The Goal keeps its worktree for the next milestone."}`;
   if (r.ok) return r.noGit ? "Shipped (no git: nothing to merge)." : `Shipped: main is at ${short(r.head)} (${r.stat.files} files, +${r.stat.added} −${r.stat.removed}); rollback ref ${r.rollback}.`;
   return `Not shipped${r.state ? ` (${r.state})` : ""}: ${r.reason}`;
 }
@@ -824,8 +1110,10 @@ async function main(argv) {
   const c = C.makeClassifier();
   const { flags, rest } = parseArgs(
     argv.slice(1),
-    ["option", "kinds", "skill", "issue", "source", "allow-outside"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task"]
+    ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity"]
+      // `bh goal new --on git-push,…` takes a value; elsewhere `--on` stays a bare switch (bh plan seat).
+      .filter((name) => !(cmd === "goal" && name === "on"))
   );
   const args = rest.slice(1);
 
@@ -864,7 +1152,7 @@ async function main(argv) {
         return out(flags, T.listTasks(root, { all: Boolean(flags.all) }), (l) => l.map(T.taskLine).join("\n") || "No tasks yet.");
       }
       if (sub === "current") return out(flags, T.currentTask(root), (t) => t?.id ?? "No task.");
-      const id = /^t-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
+      const id = /^[tg]-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
       need(id, `bh task ${sub} <id>`);
       const rest2 = args[0] === id ? args.slice(1) : args;
       if (sub === "wake") return wakeCli(root, id, flags);
@@ -1069,10 +1357,16 @@ async function main(argv) {
         const roles = c.enabled("skills") ? skillRoles(seats, root).map((r) => ({ ...r, does: `${r.does} — a read-only planning seat: no write or deploy skills` })) : [];
         const picks = roles.length ? await C.pickSkills(c, idea, roles) : null;
         const plan = P.newPlan(root, { idea, title: flags.title, skills: skillRecord(seats.map((a) => team.knowledgeName(a)), picks) });
-        return out(flags, plan, (p) => `${p.id}: ${p.title}\n${pickedLine(p.skills)}`);
+        // The plan's thread: a Task waiting in its planning stage until `bh plan task` starts it.
+        const task = WT.createThread(root, { kind: "task", stage: "planning", plan: plan.id, title: plan.title, request: idea, by: myAddress() });
+        plan.task = task.id;
+        const saved = P.savePlan(root, plan);
+        return out(flags, saved, (p) => `${p.id}: ${p.title} (thread ${p.task})\n${pickedLine(p.skills)}`);
       }
       if (sub === "list") return out(flags, P.listPlans(root, { all: Boolean(flags.all) }), (l) => l.map(P.planLine).join("\n") || "No plans yet.");
-      const id = need(args[0], `bh plan ${sub} <id>`);
+      // A plan answers to its own id or to its planning Task's.
+      const given = need(args[0], `bh plan ${sub} <id>`);
+      const id = WT.THREAD_ID_RE.test(given) ? need(T.loadTask(root, given).plan, `${given} has no plan: bh plan ${sub} <plan id>`) : given;
       const plan = P.loadPlan(root, id);
       if (sub === "seat") {
         // The user leaves a panel seat out of this plan, or brings it back.
@@ -1120,50 +1414,54 @@ async function main(argv) {
           if (!criteria.length) throw new Error(`Plan ${plan.id} has no DONE criteria: add \`### Done criteria\` or start it as a simple task.`);
           if (flags["no-git"]) throw new Error("Goals require git isolation (--worktree or --branch); --no-git is not allowed.");
         }
-        const steps = T.stepsFromMarkdown(plan.markdown);
-        const github = plan.issues?.length ? { repo: plan.repo ?? null, issues: plan.issues, prUrl: null, prNumber: null, closedIssues: [], screenshot: null } : null;
-        const task = T.newTask(root, { request: `${plan.idea}\n\nThe agreed plan: bh plan show ${plan.id}`, title: plan.title, plan: plan.id, track: "planned", by: myAddress(), steps, mode: asMode, github });
-        // The plan's picks come with it; an agent the plan did not cover starts from its pins.
-        task.skills = plannedSkills(plan, team.team().agents);
-        task.base = git(root, ["rev-parse", "HEAD"]).out.trim() || null;
-        const isoFlags = asMode === "goal" && !flags.branch && !flags.worktree ? { ...flags, worktree: true } : flags;
-        const isolation = isolate(root, task, isoFlags);
-        if (asMode === "goal" && !task.git?.branch) {
-          T.setStatus(task, "abandoned");
-          T.saveTask(root, task);
-          T.deleteTask(root, task.id);
-          throw new Error(`Goals require git isolation (worktree or branch): ${isolation || "could not create git workspace"}.`);
-        }
-        if (asMode === "goal") {
-          const maxSpendUsd = G.spendCeiling(flags["max-spend"] ?? plan.goal?.maxSpendUsd);
-          const maxIterations = Number(flags["max-iterations"] ?? 0);
-          G.initGoal(root, task, { criteria, maxSpendUsd, maxIterations });
-        }
-        T.saveTask(root, task);
+        const draft = planningTaskOf(root, plan);
+        if (!draft && plan.status === "task" && plan.task) throw new Error(`Plan ${plan.id} already became ${plan.task}: it is not started twice.`);
+        const { task, isolation } = startPlanned(root, plan, draft, { flags, asMode, criteria });
         plan.status = "task";
         plan.task = task.id;
         P.savePlan(root, plan);
         compactPending(root, { kind: "planned", plan: plan.id, reason: `plan ${plan.id} became ${asMode} ${task.id}`, task: task.id });
-        return out(flags, { ...task, isolation }, (t) => [
+        const kickoff = writeKickoff(root, task, flags, planStepsText(plan));
+        const leadOn = Boolean(flags.lead) || (process.env.BH_ROLE === "main" && !flags["no-lead"]);
+        const lead = leadOn ? await launchLead(root, task, flags, kickoff) : null;
+        return out(flags, { ...task, isolation, ...(lead && !lead.error ? { lead } : {}), ...(lead?.error ? { leadError: lead.error } : {}) }, (t) => [
           `${t.id}: ${t.title} (${asMode === "goal" ? `goal · ${t.goal.criteria.length} DONE criteria · $${t.goal.maxSpendUsd} ceiling` : `${t.steps.length} steps from the plan`})`,
           W.gitLine(t.git) || isolation,
+          lead ? (lead.error ? `Its lead did not start: ${lead.error}` : `Its lead ${lead.name} started from .bot-herdr/threads/${t.id}/kickoff.md.`) : "",
         ].filter(Boolean).join("\n"));
       }
       if (sub === "archive" || sub === "unarchive") {
         plan.status = sub === "archive" ? "archived" : "grilling";
         P.savePlan(root, plan);
+        // A plan's planning Task leaves the thread list with it, and comes back with it.
+        const draft = planningTaskOf(root, plan);
+        if (draft) T.updateTask(root, draft.id, (t) => Object.assign(t, { archived: sub === "archive" }));
         return out(flags, plan, () => `${plan.id} ${plan.status}.`);
       }
       if (sub === "delete") {
+        const draft = planningTaskOf(root, plan);
         const gone = P.deletePlan(root, id);
-        return out(flags, gone, (g) => `Discarded ${g.deleted}.`);
+        // A planning Task holds nothing but the plan: it goes too. A started one stays.
+        if (draft) T.deleteTask(root, draft.id);
+        return out(flags, draft ? { ...gone, task: draft.id } : gone, (g) => `Discarded ${g.deleted}.`);
       }
       throw new UsageError("bh plan new|list|show|write|comment|resolve|task|archive|delete");
     }
 
     case "goal": {
-      const taskArg = /^t-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
-      if (sub === "wake") return wakeCli(root, need(taskArg, 'bh goal wake [<task>] [--message "<text>"]'), flags);
+      const handled = await goalCli(root, sub, args, flags);
+      if (handled !== null) return handled;
+      const taskArg = WT.THREAD_ID_RE.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
+      if (sub === "wake") {
+        const woke = goalWake(root, need(taskArg, 'bh goal wake <id> [--reason R] [--message "<text>"]'), flags);
+        return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a cycle handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
+      }
+      if (sub === "pause" || sub === "resume") {
+        const t = goalPauseResume(root, need(taskArg, `bh goal ${sub} <id> [--reason R]`), sub, flags);
+        if (sub === "resume") compactPending(root, { kind: "goal", task: t.id, iteration: t.goal.iteration ?? t.goal.cycle ?? 0, reason: `goal ${t.id} resumed` });
+        const woke = sub === "resume" && (flags.wake || typeof flags.message === "string") ? goalWake(root, t.id, flags) : null;
+        return out(flags, { ...t.goal, ...(woke ? { woke } : {}) }, () => `Goal ${t.id} is ${t.goal.state}${t.goal.status ? ` (${t.goal.status})` : ""} (task ${t.status}).`);
+      }
       if (sub === "progress") {
         const { runGoalProgressCli } = await import("./lib/goal-progress.mjs");
         return runGoalProgressCli({ root, task: args[0] ?? taskArg, flags, out });
@@ -1196,7 +1494,7 @@ async function main(argv) {
         const rows = T.iterations(root, taskArg, { limit: Number(flags.limit ?? 20) });
         return out(flags, rows, (l) => l.map(G.iterationLine).join("\n") || "No goal iterations yet.");
       }
-      if (sub === "pause" || sub === "stop" || sub === "resume") {
+      if (sub === "stop") {
         need(taskArg, `bh goal ${sub} [<task>]`);
         const t = G.setGoalState(root, taskArg, sub, { reason: typeof flags.reason === "string" ? flags.reason : null });
         if (sub === "resume") compactPending(root, { kind: "goal", task: t.id, iteration: t.goal.iteration, reason: `goal ${t.id} resumed` });
@@ -1233,7 +1531,7 @@ async function main(argv) {
         const res = G.rejectAmend(root, id, { reason: typeof flags.reason === "string" ? flags.reason : "" });
         return out(flags, res, () => `Rejected amendment on Goal ${id}; original DONE contract remains frozen.`);
       }
-      throw new UsageError("bh goal status|verify|log|pause|resume|stop|recover|propose-amend|approve-amend|reject-amend");
+      throw new UsageError("bh goal new|list|show|milestone|wake|pause|resume|archive|status|verify|log|progress|stop|recover|propose-amend|approve-amend|reject-amend");
     }
 
     case "issues":
@@ -1313,7 +1611,7 @@ async function main(argv) {
         return out(flags, shot, (s) => (s.ok ? `Screenshot saved: ${s.file} (preview: ${s.image})` : `Screenshot failed: ${s.error}`));
       }
       if (sub === "finish") {
-        const taskId = /^t-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
+        const taskId = /^[tg]-\d{8}-\w+$/.test(args[0] ?? "") ? args[0] : T.currentTask(root)?.id;
         need(taskId, "bh issues finish <taskId> [--screenshot P] [--draft-pr] [--no-close] [--base B]");
         const delivery = await GH.finishIssuesTask(root, taskId, {
           screenshot: typeof flags.screenshot === "string" ? flags.screenshot : null,
@@ -1960,7 +2258,9 @@ async function main(argv) {
         const usage = 'bh ship reopen <thread> --reason "<why>"';
         const id = T.loadTask(root, need(args[0], usage)).id;
         const reason = need(typeof flags.reason === "string" ? flags.reason.trim() : "", usage);
-        return out(flags, SHIP.reopenShip(root, id, reason), (x) => `Reopened ${id}: ${reason}${x.woke?.error ? `\nIts lead was not woken: ${x.woke.error}` : ""}`);
+        const resolution = readJson(store(root, "tasks", id, "resolution.json"), null);
+        const milestone = resolution?.kind === "goal" && resolution.milestone != null ? Number(resolution.milestone) : undefined;
+        return out(flags, SHIP.reopenShip(root, id, reason, { milestone }), (x) => `Reopened ${id}: ${reason}${x.woke?.error ? `\nIts lead was not woken: ${x.woke.error}` : ""}`);
       }
       const id = need(sub, 'bh ship <thread> [--no-push]   bh ship list   bh ship reopen <thread> --reason "<why>"');
       const shipped = SHIP.shipThread(root, id, { push: flags["no-push"] ? false : null });

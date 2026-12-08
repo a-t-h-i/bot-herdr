@@ -233,13 +233,20 @@ export function currentTask(root) {
   return tasks.find((t) => t.status === "active") ?? tasks[0] ?? null;
 }
 
-export function newTask(root, { request, title, plan = null, track = "full", by = null, steps = [], mode = "task", goal = null, github = null, forkOf = null }) {
+/**
+ * A new task.json. `kind` ("task" | "goal", default from `mode`) picks the id prefix (g- for a Goal,
+ * t- for a Task) unless `idPrefix` or `id` is given; `stage` and `status` are kept as passed.
+ */
+export function newTask(root, { request, title, plan = null, track = "full", by = null, steps = [], mode = "task", goal = null, github = null, forkOf = null, kind = null, stage = null, status = "active", id = null, idPrefix = null }) {
+  const isGoal = (kind ?? mode) === "goal";
   const task = {
-    id: newId("t"),
+    id: id ?? newId(idPrefix ?? (isGoal ? "g" : "t")),
     title: title?.trim() || titleFrom(request),
     request: String(request ?? "").trim(),
-    status: "active",
-    mode: mode === "goal" ? "goal" : "task",
+    status: STATUSES.includes(status) ? status : "active",
+    mode: isGoal ? "goal" : "task",
+    kind: isGoal ? "goal" : "task",
+    ...(stage ? { stage } : {}),
     goal: goal ?? null,
     ...(github ? { github } : {}),
     ...(forkOf ? { forkOf } : {}),

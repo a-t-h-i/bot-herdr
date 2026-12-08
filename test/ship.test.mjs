@@ -238,3 +238,14 @@ test("the queue keeps one entry per thread: enqueueing again replaces it, and on
   assert.deepEqual(SHIP.readShipQueue(dir).map((x) => [x.thread, x.state]), [["t-20260101-bbbb", "shipped"], ["t-20260101-aaaa", "ready"]]);
   assert.deepEqual(SHIP.readyShipItems(dir).map((x) => x.thread), ["t-20260101-aaaa"]);
 });
+
+test("a Goal's milestones are queue entries of their own: an update names its milestone and leaves the others", () => {
+  const dir = mkdtempSync(join(tmp, "queue-ms-"));
+  SHIP.enqueueShip(dir, { thread: "g-20260101-gggg", kind: "goal", milestone: 1 });
+  SHIP.enqueueShip(dir, { thread: "g-20260101-gggg", kind: "goal", milestone: 2 });
+  SHIP.updateShipItem(dir, "g-20260101-gggg", { state: "shipped" }, { milestone: 1 });
+  assert.deepEqual(SHIP.readShipQueue(dir).map((x) => [x.milestone, x.state]), [[1, "shipped"], [2, "ready"]]);
+  SHIP.updateShipItem(dir, "g-20260101-gggg", { state: "failed" }, { milestone: 3 });
+  assert.deepEqual(SHIP.readShipQueue(dir).at(-1), { ...SHIP.readShipQueue(dir).at(-1), thread: "g-20260101-gggg", kind: "goal", milestone: 3, state: "failed" }, "an unknown milestone gets its own entry");
+  assert.equal(SHIP.readShipQueue(dir).find((x) => x.milestone === 2).state, "ready");
+});

@@ -10,6 +10,8 @@ import * as Q from "./ask.mjs";
 import { todaySpend } from "./metrics.mjs";
 import { readyShipItems } from "./ship.mjs";
 import { compactNumber, liveTerminals, logSkipped, oneLine, listThreads } from "./thread.mjs";
+import * as T from "./tasks.mjs";
+import { breakerPaused, migratePlans } from "./workthread.mjs";
 
 const asList = (value) => (Array.isArray(value) ? value : []);
 
@@ -103,11 +105,12 @@ export function rankNeeds(items) {
     .sort((a, b) => (NEED_RANK[a.kind] ?? 9) - (NEED_RANK[b.kind] ?? 9) || String(b.at ?? "").localeCompare(String(a.at ?? "")));
 }
 
-const isGoal = (row) => row.kind === "goal" || row.mode === "goal" || Boolean(row.goal);
+const isGoal = (row) => row.kind === "goal";
 const count = (rows, test) => rows.filter(test).length;
-const isPaused = (row) => row.state === "paused" || row.goal?.status === "paused" || row.goal?.status === "waiting";
-const isRunning = (row) => row.goal?.status === "running" || row.state === "working";
-const ENDED = ["reached", "done", "stopped", "archived"];
+const goalState = (row) => row.goal?.state ?? "running";
+const ENDED = ["resolved", "archived"];
+const isBreakerPaused = (row) => goalState(row) === "paused" && Boolean(row.breaker);
+const goalNeedsYou = (row) => row.state === "needsYou" || ["needsYou", "budgetCap"].includes(goalState(row)) || isBreakerPaused(row);
 
 function taskCounts(rows) {
   return {
@@ -118,30 +121,38 @@ function taskCounts(rows) {
   };
 }
 
+/** Goals counted by `goal.state`; needsYou counts needsYou, budgetCap and a breaker's pause. */
 function goalCounts(rows) {
-  const settled = (r) => r.state === "done" || r.state === "needsYou" || r.state === "paused";
+  const needs = (r) => goalNeedsYou(r);
   return {
-    open: count(rows, (r) => r.state !== "done"),
-    needsYou: count(rows, (r) => r.state === "needsYou"),
-    running: count(rows, (r) => !settled(r) && isRunning(r)),
-    sleeping: count(rows, (r) => r.goal?.status === "sleeping"),
-    paused: count(rows, isPaused),
+    open: count(rows, (r) => !ENDED.includes(goalState(r))),
+    needsYou: count(rows, (r) => !ENDED.includes(goalState(r)) && needs(r)),
+    running: count(rows, (r) => !needs(r) && ["running", "shipping"].includes(goalState(r)) && r.state !== "paused"),
+    sleeping: count(rows, (r) => !needs(r) && goalState(r) === "sleeping"),
+    paused: count(rows, (r) => !needs(r) && (goalState(r) === "paused" || r.state === "paused")),
   };
 }
 
-const HEARTBEAT = { running: "Running", paused: "Paused", needsYou: "Needs you", sleeping: "Sleeping" };
-
 function activeGoal(row) {
-  const state = isPaused(row) ? "paused" : isRunning(row) ? "running" : row.state;
-  const beat = row.state === "needsYou" ? "needsYou" : row.goal?.status === "sleeping" ? "sleeping" : state;
-  return { id: row.id, title: row.title, state, heartbeat: HEARTBEAT[beat] ?? String(beat ?? "") };
+  const state = goalNeedsYou(row) ? "needsYou" : row.state === "paused" ? "paused" : goalState(row);
+  return { id: row.id, title: row.title, state, heartbeat: state === "needsYou" && goalState(row) !== "budgetCap" ? "Needs you" : row.heartbeat || state };
+}
+
+/** A Goal row with whether a circuit breaker paused it (the row itself does not say). */
+function withBreaker(root, row) {
+  try {
+    return { ...row, breaker: breakerPaused(T.loadTask(root, row.id)) };
+  } catch {
+    return row;
+  }
 }
 
 /** The nav payload: task and Goal counts, the Goals in play, what needs you, and today's spend. */
 export function navData(root, { at = new Date(), terminals = null } = {}) {
   const millis = at.getTime();
+  migratePlans(root);
   const { threads, skipped } = listThreads(root, { at: millis, terminals: terminals ?? liveTerminals() });
-  const goals = threads.filter(isGoal);
+  const goals = threads.filter(isGoal).map((row) => withBreaker(root, row));
   const tasks = threads.filter((row) => !isGoal(row));
   const needs = rankNeeds([...threadNeeds(threads), ...reviewNeeds(threads), ...questionNeeds(openAskQuestions(root)), ...approvalNeeds(root), ...issueNeeds(root)]);
   const spend = todaySpend(at, root);
@@ -150,7 +161,7 @@ export function navData(root, { at = new Date(), terminals = null } = {}) {
     at: new Date(millis).toISOString(),
     tasks: taskCounts(tasks),
     goals: goalCounts(goals),
-    activeGoals: goals.filter((r) => r.state !== "done" && !ENDED.includes(r.goal?.status)).map(activeGoal),
+    activeGoals: goals.filter((r) => r.state !== "done" && !ENDED.includes(goalState(r))).map(activeGoal),
     ship: { ready: readyShipItems(root).length },
     needs,
     today: { costUsd: spend.costUsd, tokens: spend.tokens },

@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -143,6 +143,41 @@ test("bh plan delete: prints Discarded, and --json gives { deleted, questions }"
   const two = P.newPlan(root, { idea: "Plan E" });
   assert.equal(bh(["plan", "delete", two.id], root).stdout.trim(), `Discarded ${two.id}.`);
   assert.notEqual(bh(["plan", "delete", two.id], root).status, 0, "a plan already gone is an error");
+});
+
+test("bh plan delete takes the plan's planning Task with it; a started Task stays", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const root = repo();
+  const made = JSON.parse(bh(["plan", "new", "Plan F", "--json"], root).stdout);
+  assert.equal(T.loadTask(root, made.task).stage, "planning");
+  const gone = JSON.parse(bh(["plan", "delete", made.id, "--json"], root).stdout);
+  assert.deepEqual(gone, { deleted: made.id, questions: 0, task: made.task });
+  assert.equal(existsSync(join(root, ".bot-herdr", "tasks", made.task)), false, "the planning Task's folder is gone");
+  const kept = JSON.parse(bh(["plan", "new", "Plan G", "--json"], root).stdout);
+  T.updateTask(root, kept.task, (t) => Object.assign(t, { stage: "running", status: "paused" }));
+  bh(["plan", "delete", kept.id], root);
+  assert.equal(T.loadTask(root, kept.task).id, kept.task, "a Task that already started is not the plan's to delete");
+});
+
+test("bh plan task starts the plan's own Task in place: no second Task, and a second start is refused", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const P = await lib("lib/plans.mjs");
+  const root = repo();
+  const made = JSON.parse(bh(["plan", "new", "Plan H", "--json"], root).stdout);
+  const plan = P.loadPlan(root, made.id);
+  P.writeDraft(plan, "## Status\nREADY\n\n## Plan\n\n### Steps\n1. Build it\n2. Check it\n");
+  P.savePlan(root, plan);
+  const before = readdirSync(join(root, ".bot-herdr", "tasks")).filter((d) => !d.endsWith(".lock"));
+  const started = bh(["plan", "task", made.task, "--no-git", "--json"], root);
+  assert.equal(started.status, 0, started.stderr);
+  const task = JSON.parse(started.stdout);
+  assert.equal(task.id, made.task, "the same Task, not a duplicate");
+  assert.deepEqual([task.stage, task.status, task.steps.map((s) => s.title)], ["running", "active", ["Build it", "Check it"]]);
+  assert.deepEqual(readdirSync(join(root, ".bot-herdr", "tasks")).filter((d) => !d.endsWith(".lock")), before);
+  assert.match(String(T.loadTask(root, made.task).request), new RegExp(`bh plan show ${made.id}`));
+  assert.match(readFileSync(join(root, ".bot-herdr", "threads", made.task, "kickoff.md"), "utf8"), /## Plan steps[\s\S]*1\. Build it\n2\. Check it/);
+  assert.equal(P.loadPlan(root, made.id).status, "task");
+  assert.notEqual(bh(["plan", "task", made.id, "--no-git"], root).status, 0, "a plan already started is not started twice");
 });
 
 test("delete refuses ids that are not plain names, so no folder outside the store can go", async () => {

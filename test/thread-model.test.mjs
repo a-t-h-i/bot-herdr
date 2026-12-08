@@ -96,9 +96,44 @@ test("thread list: one task is one thread, and a plan that became a task merges 
   const { threads } = Th.listThreads(PROJECT);
   const ids = threads.map((t) => t.id);
   assert.ok(ids.includes(work.id), "the task thread is listed");
-  assert.ok(ids.includes(planning.id), "a plan still being planned is its own thread");
+  assert.ok(!ids.includes(planning.id), "a plan is never a thread row of its own");
+  const folded = threads.find((t) => t.planId === planning.id);
+  assert.ok(folded, "a plan still being planned rides on its planning Task");
+  assert.equal(folded.kind, "task");
+  assert.equal(folded.stage, "planning");
+  assert.match(folded.id, /^t-\d{8}-\w+$/);
+  assert.equal(P.loadPlan(PROJECT, planning.id).task, folded.id, "the plan names its Task");
   assert.ok(!ids.includes(merged.id), "the plan that became the task is that thread, not another");
   assert.equal(ids.length, new Set(ids).size, "every thread id is unique");
+});
+
+test("migratePlans folds once: the marker holds, and listing again makes no second Task", async () => {
+  const before = Th.listThreads(PROJECT).threads.filter((t) => t.planId === planning.id);
+  const again = Th.listThreads(PROJECT).threads.filter((t) => t.planId === planning.id);
+  assert.equal(before.length, 1);
+  assert.deepEqual(again.map((t) => t.id), before.map((t) => t.id));
+  const { readFileSync } = await import("node:fs");
+  assert.equal(JSON.parse(readFileSync(join(PROJECT, ".bot-herdr", "migrations.json"), "utf8")).plansFolded, true);
+  const WT = await lib("lib/workthread.mjs");
+  assert.deepEqual(WT.migratePlans(PROJECT), { folded: [] });
+});
+
+test("rows carry kind, stage and heartbeat; a Goal's kind comes from its record, not its id", async () => {
+  const WT = await lib("lib/workthread.mjs");
+  const goal = WT.createThread(PROJECT, { kind: "goal", title: "Keep it green", request: "Keep it green", goalOpts: { on: "git-push,test-fail" } });
+  T.updateTask(PROJECT, goal.id, (t) => Object.assign(t.goal, { state: "sleeping" }));
+  const legacy = T.newTask(PROJECT, { request: "Legacy goal", title: "Legacy goal" });
+  T.updateTask(PROJECT, legacy.id, (t) => Object.assign(t, { mode: "goal", goal: { status: "running", iteration: 3, criteria: [] } }));
+  const { threads } = Th.listThreads(PROJECT);
+  const g = threads.find((t) => t.id === goal.id);
+  assert.deepEqual([g.kind, g.stage, g.heartbeat, g.state], ["goal", "sleeping", "Sleeping · waiting for git-push, test-fail", "idle"]);
+  const old = threads.find((t) => t.id === legacy.id);
+  assert.match(old.id, /^t-/, "a legacy Goal keeps its t- id");
+  assert.deepEqual([old.kind, old.stage, old.heartbeat], ["goal", "running", "Running · cycle 3"]);
+  assert.deepEqual(old.goal.milestones.map((m) => [m.title, m.status]), [["Pass all DONE criteria", "active"]]);
+  assert.ok(threads.filter((t) => t.kind === "task").every((t) => typeof t.stage === "string" && t.heartbeat === ""));
+  T.updateTask(PROJECT, goal.id, (t) => Object.assign(t, { archived: true }));
+  T.updateTask(PROJECT, legacy.id, (t) => Object.assign(t, { archived: true }));
 });
 
 test("thread list rows are the quiet form: state, agents, steps, age and a summary, no cost", async () => {
@@ -118,10 +153,11 @@ test("thread list rows are the quiet form: state, agents, steps, age and a summa
   assert.equal(row.planId, merged.id, "the plan that became the task is named on its row");
 });
 
-test("thread list: a plan thread names the planning agents and waits on the user's comment", async () => {
+test("thread list: a planning Task names the planning agents and waits on the user's comment on its plan", async () => {
   const { threads } = Th.listThreads(PROJECT);
-  const row = threads.find((t) => t.id === planning.id);
-  assert.equal(row.kind, "plan");
+  const row = threads.find((t) => t.planId === planning.id);
+  assert.equal(row.kind, "task");
+  assert.equal(row.stage, "planning");
   assert.equal(row.state, "needsYou");
   assert.deepEqual(row.steps, { done: 0, total: 0 });
   assert.deepEqual(row.agents, Object.keys(planning.skills ?? {}));

@@ -135,8 +135,9 @@ test("nav: goals count by state, and a reached Goal is not open", () => {
 test("nav: the Goals in play carry their state and heartbeat; a reached Goal is not among them", () => {
   const by = Object.fromEntries(nav.activeGoals.map((g) => [g.id, g]));
   assert.equal(nav.activeGoals.length, 4);
-  assert.deepEqual(by[runningGoal.id], { id: runningGoal.id, title: "Home page", state: "running", heartbeat: "Running" });
-  assert.deepEqual(by[pausedGoal.id], { id: pausedGoal.id, title: "Paused goal", state: "paused", heartbeat: "Paused" });
+  // A legacy Goal reads as a WorkThread Goal: its iteration is its cycle, a quota wait a pause.
+  assert.deepEqual(by[runningGoal.id], { id: runningGoal.id, title: "Home page", state: "running", heartbeat: "Running · cycle 2" });
+  assert.deepEqual(by[pausedGoal.id], { id: pausedGoal.id, title: "Paused goal", state: "paused", heartbeat: "Paused · waiting" });
   assert.equal(by[sleepingGoal.id].heartbeat, "Sleeping");
   assert.equal(by[askingGoal.id].heartbeat, "Needs you");
 });
@@ -287,4 +288,31 @@ test("nav: ship.ready counts the ship queue's ready entries only", async () => {
   SHIP.enqueueShip(dir, { thread: "t-20260101-bbbb" });
   SHIP.updateShipItem(dir, "t-20260101-bbbb", { state: "shipped" });
   assert.deepEqual(navData(dir, { terminals: [] }).ship, { ready: 1 });
+});
+
+test("nav: WorkThread Goals count by goal.state; needsYou takes a budget cap and a breaker's pause, not the user's", async () => {
+  const dir = join(tmp, "workthread");
+  mkdirSync(dir, { recursive: true });
+  const WT = await lib("lib/workthread.mjs");
+  const make = (title, patch) => {
+    const t = WT.createThread(dir, { kind: "goal", title, request: title, goalOpts: { every: "30m" } });
+    T.updateTask(dir, t.id, (x) => Object.assign(x.goal, patch));
+    return t;
+  };
+  const running = make("Runs", { state: "running", cycle: 4 });
+  const asleep = make("Sleeps", { state: "sleeping", nextWakeAt: new Date(Date.now() + 25 * 60_000).toISOString() });
+  const capped = make("Capped", { state: "budgetCap" });
+  const broke = make("Broke", { state: "paused", reason: "3 failures in a row", consecutiveFailures: 3 });
+  make("Held", { state: "paused", reason: "the user's call" });
+  make("Done", { state: "resolved" });
+  assert.match(running.id, /^g-\d{8}-\w+$/, "a new Goal gets a g- id");
+  const nav = N.navData(dir, { terminals: [] });
+  assert.deepEqual(nav.goals, { open: 5, needsYou: 2, running: 1, sleeping: 1, paused: 1 });
+  assert.deepEqual(nav.tasks, { open: 0, needsYou: 0, review: 0, working: 0 });
+  const by = Object.fromEntries(nav.activeGoals.map((g) => [g.id, g]));
+  assert.equal(by[running.id].heartbeat, "Running · cycle 4");
+  assert.match(by[asleep.id].heartbeat, /^Sleeping · next in 2[45]m$/);
+  assert.match(by[capped.id].heartbeat, /^Budget cap · \$\d+\.\d\d today$/);
+  assert.equal(by[broke.id].state, "needsYou");
+  assert.equal(nav.activeGoals.length, 5, "a resolved Goal is not in play");
 });

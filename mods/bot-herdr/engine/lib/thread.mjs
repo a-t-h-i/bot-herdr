@@ -1,5 +1,5 @@
-// bh thread: the Thread read model behind the redesign's Threads page and Peek drawer. One task is
-// one thread (a plan that became a task merges into it; a plan not yet a task is its own thread).
+// bh thread: the Thread read model behind the redesign's Threads page and Peek drawer. One task (a
+// Task or a Goal) is one thread; a plan rides on its Task, which waits in `stage: "planning"`.
 // Everything is derived from stores that already exist — .bot-herdr/tasks, .bot-herdr/plans,
 // DATA/replies, DATA/activity and git — so nothing new is written and older data keeps working.
 // A record that cannot be read is skipped with a line in DATA/logs/ui.jsonl and a calm fallback,
@@ -15,6 +15,7 @@ import * as Q from "./ask.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { runGit, taskCwd } from "./workspace.mjs";
+import { isGoalThread, migratePlans, normalizeThread, threadState } from "./workthread.mjs";
 
 /** The seven states of the design language's state table, in the order Home ranks them. */
 export const THREAD_STATES = ["needsYou", "review", "working", "done", "failed", "paused", "idle"];
@@ -132,25 +133,32 @@ const readPlan = (dir) => {
   return { ...plan, markdown: readText(join(dir, "plan.md")), comments: asList(readJson(join(dir, "comments.json"), [])) };
 };
 
-/** The tasks, and the plans that are threads of their own (a plan with a task is that thread). */
+/**
+ * The unarchived tasks (Tasks and Goals). A plan is never a thread of its own: `bh plan new` makes
+ * its planning Task, and migratePlans folds older plans into one, so every plan rides on its Task.
+ */
 function threadRecords(root) {
+  try {
+    migratePlans(root);
+  } catch (e) {
+    logSkipped("migration", "plans", e);
+  }
   const tasks = readStore(store(root, "tasks"), "task", readTask);
-  const plans = readStore(store(root, "plans"), "plan", readPlan);
-  const ids = new Set(tasks.records.map((t) => t.id));
-  return {
-    tasks: tasks.records.filter((t) => !t.archived),
-    plans: plans.records.filter((p) => p.status !== "archived" && !(p.task && ids.has(p.task))),
-    skipped: [...tasks.skipped, ...plans.skipped],
-  };
+  return { tasks: tasks.records.filter((t) => !t.archived), skipped: tasks.skipped };
 }
 
-/** One thread's record by id: a task, else a plan, else it says there is none. */
+/** A plan's id as a folder name, or null. */
+const planFolder = (id) => (id && /^[\w-]+$/.test(String(id)) ? String(id) : null);
+
+/** One thread's record by id: a task, else a plan (its own Task when it has one), else it says there is none. */
 function loadThread(root, id) {
   const name = String(id ?? "");
   if (!/^[\w-]+$/.test(name)) throw new Error(`No thread ${id}. \`bh thread list\` shows them.`);
   const task = readTask(store(root, "tasks", name));
   if (task) return { kind: "task", task };
   const plan = readPlan(store(root, "plans", name));
+  const linked = planFolder(plan?.task) ? readTask(store(root, "tasks", planFolder(plan.task))) : null;
+  if (linked) return { kind: "task", task: linked };
   if (plan) return { kind: "plan", plan };
   throw new Error(`No thread ${id}. \`bh thread list\` shows them.`);
 }
@@ -181,12 +189,14 @@ const boardEntries = (root, id) => readJsonl(join(store(root, "tasks", id), "boa
 export function taskState(task) {
   const steps = asList(task.steps);
   const goal = task.goal ?? null;
+  const gs = goal?.state ?? null; // a WorkThread Goal's state; legacy Goals only have goal.status
   const gate = asList(task.gates).at(-1) ?? null;
-  if (T.openComments(task).length || steps.some((s) => s.status === "blocked") || goal?.pendingAmendment || gate?.verdict === "BLOCKED") return "needsYou";
+  if (T.openComments(task).length || steps.some((s) => s.status === "blocked") || goal?.pendingAmendment || gate?.verdict === "BLOCKED" || gs === "needsYou" || gs === "budgetCap") return "needsYou";
   if (task.status === "abandoned" || goal?.status === "stopped") return "failed";
-  if (task.status === "paused" || goal?.status === "paused" || goal?.status === "waiting") return "paused";
+  if (task.status === "paused" || goal?.status === "paused" || goal?.status === "waiting" || gs === "paused") return "paused";
   if (task.status === "resolved" || goal?.awaitingQa || gate?.verdict === "CHANGES_REQUIRED" || steps.some((s) => s.status === "active" && isQaName(s.agent))) return "review";
-  if (task.status === "done" || goal?.status === "reached") return "done";
+  if (task.status === "done" || goal?.status === "reached" || gs === "resolved" || gs === "archived") return "done";
+  if (gs === "sleeping") return "idle";
   if (task.status === "active" || goal?.status === "running" || steps.some((s) => s.status === "active") || asList(task.children).some((c) => c.state === "open")) return "working";
   return "idle";
 }
@@ -273,28 +283,47 @@ function idleText(state, who) {
 
 /** The Goal a thread holds, in the row's words: progress, iteration and the ceiling. */
 export function goalRow(task) {
-  const goal = task.goal;
-  if (task.mode !== "goal" || !goal) return null;
+  if (!isGoalThread(task) || !task.goal) return null;
+  const goal = normalizeThread(task).goal;
   const criteria = asList(goal.criteria);
   return {
     status: goal.status ?? "running",
+    state: goal.state,
+    type: goal.type,
+    cycle: goal.cycle,
+    reason: goal.reason ?? null,
+    trigger: goal.trigger,
+    milestones: asList(goal.milestones).map((m) => ({ n: m.n, title: m.title, status: m.status, doneWhen: m.doneWhen ?? "", shippedAt: m.shippedAt ?? null })),
+    nextWakeAt: goal.nextWakeAt ?? null,
     passed: criteria.filter((c) => c.verdict === "PASS").length,
     total: criteria.length,
     iteration: Number(goal.iteration ?? 0),
-    maxSpendUsd: Number(goal.maxSpendUsd ?? 0) || null,
+    maxSpendUsd: Number(goal.maxSpendUsd ?? goal.limits?.maxSpendUsd ?? 0) || null,
     awaitingQa: Boolean(goal.awaitingQa),
   };
 }
 
-/** One task as a thread row: the quiet form; cost and tokens wait for the peek. */
-export function taskRow(root, task, { at = Date.now(), terminals = [] } = {}) {
+/** A planning Task's plan (with its comments) and the needs it waits on, or nulls when it has none. */
+function planningOf(root, task, questions) {
+  if (task.stage !== "planning" || !planFolder(task.plan)) return { plan: null, needs: [] };
+  const plan = readPlan(store(root, "plans", planFolder(task.plan)));
+  return plan ? { plan, needs: planNeeds(plan, questions.get?.(plan.id) ?? []) } : { plan: null, needs: [] };
+}
+
+/** One task (a Task or a Goal) as a thread row: the quiet form; cost and tokens wait for the peek. */
+export function taskRow(root, task, { at = Date.now(), terminals = [], questions = new Map() } = {}) {
   const facts = stepFacts(task);
-  const state = taskState(task);
-  const agents = threadAgents(task);
+  const thread = normalizeThread(task);
+  const planning = planningOf(root, thread, questions);
+  const needs = [...taskNeeds(task), ...planning.needs];
+  const { state, heartbeat } = threadState(thread, { now: at, planState: planning.plan ? planState(planning.plan, { needs: needs.length }) : null });
+  const agents = planning.plan ? [...new Set([...threadAgents(task), ...Object.keys(planning.plan.skills ?? {})])] : threadAgents(task);
   const ageMs = Math.max(0, at - (atMs(task.created) || at));
   return {
     id: task.id,
-    kind: "task",
+    kind: thread.kind,
+    stage: thread.stage,
+    heartbeat,
     title: String(task.title ?? task.id),
     state,
     glyph: STATE_GLYPH[state],
@@ -304,7 +333,7 @@ export function taskRow(root, task, { at = Date.now(), terminals = [] } = {}) {
     steps: facts.steps,
     blocked: facts.blocked,
     openComments: T.openComments(task).length,
-    needs: taskNeeds(task),
+    needs,
     activeAgents: facts.activeAgents,
     goal: goalRow(task),
     ageMs,
@@ -313,8 +342,14 @@ export function taskRow(root, task, { at = Date.now(), terminals = [] } = {}) {
     updated: task.updated ?? null,
     branch: task.git?.branch ?? null,
     path: task.git?.path ?? null,
-    summary: summarize({ state, agents, entries: summaryEntries(root, task, agents, terminals) }),
+    summary: summarize({ state, agents, entries: [...summaryEntries(root, task, agents, terminals), ...planEntries(planning.plan)] }),
   };
+}
+
+/** A plan's newest comment as a summary entry: what a planning thread last heard. */
+function planEntries(plan) {
+  const last = asList(plan?.comments).filter((c) => c.at && c.text).at(-1);
+  return last ? [{ at: last.at, text: last.text, source: "comment", agent: null }] : [];
 }
 
 /** One plan as a thread row: what the plan is still waiting for, and who planned it. */
@@ -323,11 +358,12 @@ export function planRow(plan, { at = Date.now(), questions = [] } = {}) {
   const state = planState(plan, { needs: needs.length });
   const agents = Object.keys(plan.skills ?? {});
   const ageMs = Math.max(0, at - (atMs(plan.created) || at));
-  const last = asList(plan.comments).filter((c) => c.at && c.text).at(-1);
-  const entries = last ? [{ at: last.at, text: last.text, source: "comment", agent: null }] : [];
+  const entries = planEntries(plan);
   return {
     id: plan.id,
     kind: "plan",
+    stage: "planning",
+    heartbeat: "",
     title: String(plan.title ?? plan.id),
     state,
     glyph: STATE_GLYPH[state],
@@ -356,15 +392,12 @@ function byRank(a, b) {
   return rank !== 0 ? rank : String(b.updated ?? "").localeCompare(String(a.updated ?? ""));
 }
 
-/** Every thread as a quiet row, ranked. A skipped record is listed, never thrown. */
+/** Every thread (Task or Goal; a plan through its planning Task) as a quiet row, ranked. A skipped record is listed, never thrown. */
 export function listThreads(root, { at = Date.now(), terminals = null } = {}) {
-  const { tasks, plans, skipped } = threadRecords(root);
+  const { tasks, skipped } = threadRecords(root);
   const live = terminals ?? liveTerminals();
   const questions = openQuestionsByPlan();
-  const rows = [
-    ...tasks.map((task) => taskRow(root, task, { at, terminals: live })),
-    ...plans.map((plan) => planRow(plan, { at, questions: questions.get(plan.id) ?? [] })),
-  ].sort(byRank);
+  const rows = tasks.map((task) => taskRow(root, task, { at, terminals: live, questions })).sort(byRank);
   return { threads: rows, skipped };
 }
 
@@ -384,6 +417,8 @@ function common(row, sub) {
     at: now(),
     id: row.id,
     kind: row.kind,
+    stage: row.stage,
+    heartbeat: row.heartbeat,
     title: row.title,
     state: row.state,
     glyph: row.glyph,
@@ -531,9 +566,9 @@ function costOf(root, task) {
 const askPart = (q) => ({ id: q.id, title: q.title ?? null, from: q.fromName ?? q.from ?? null, at: q.created ?? null });
 
 function showTask(root, task, { at, terminals }) {
-  const row = taskRow(root, task, { at, terminals });
+  const row = taskRow(root, task, { at, terminals, questions: openQuestionsByPlan() });
   const planId = task.plan ?? null;
-  const linked = planId ? readPlan(store(root, "plans", planId)) : null;
+  const linked = planFolder(planId) ? readPlan(store(root, "plans", planFolder(planId))) : null;
   return {
     ...common(row, "show"),
     plan: linked ? planDoc(linked) : null,
@@ -615,7 +650,7 @@ export function threadSummary(root, id = null, { at = Date.now(), terminals = nu
   }
   const live = terminals ?? liveTerminals();
   const thread = loadThread(root, id);
-  const row = thread.kind === "task" ? taskRow(root, thread.task, { at, terminals: live }) : planRow(thread.plan, { at, questions: openQuestionsByPlan().get(thread.plan.id) ?? [] });
+  const row = thread.kind === "task" ? taskRow(root, thread.task, { at, terminals: live, questions: openQuestionsByPlan() }) : planRow(thread.plan, { at, questions: openQuestionsByPlan().get(thread.plan.id) ?? [] });
   return entry(row);
 }
 
@@ -673,7 +708,7 @@ export function wakeThread(root, id, { message = "", kind = null, hc = team.hc }
     if (r.code !== 0) throw new Error(`hc send failed: ${(r.err || r.out).trim()}`);
     return { id, woke: false, sent: Boolean(message), lead: { name: terminalName(live), address: live.address } };
   }
-  const handover = buildHandover(root, { threadId: id, kind: kind ?? (task.mode === "goal" ? "cycle" : "rotation") });
+  const handover = buildHandover(root, { threadId: id, kind: kind ?? (isGoalThread(task) ? "cycle" : "rotation") });
   const prompt = message ? `${handover}\n\n## Message\n${message}` : handover;
   return { id, woke: true, sent: Boolean(message), lead: startLead(root, task, prompt, { hc }) };
 }

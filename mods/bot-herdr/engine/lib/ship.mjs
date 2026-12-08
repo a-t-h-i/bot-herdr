@@ -12,7 +12,8 @@ import { canonicalProjectDir } from "./ask.mjs";
 import * as convo from "./convo.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
-import { liveTerminals, wakeThread } from "./thread.mjs";
+import { wakeThread } from "./thread.mjs";
+import { parseDurationMs, stopLead } from "./workthread.mjs";
 import { tail } from "../scripts/lib/common.mjs";
 
 export const SHIP_STATES = ["ready", "shipping", "shipped", "reopened", "failed"];
@@ -61,13 +62,17 @@ export function enqueueShip(root, { thread, kind = "task", milestone = null, not
   });
 }
 
-/** Changes a thread's newest queue entry (made when the thread was never queued). */
-export function updateShipItem(root, thread, patch) {
+/**
+ * Changes a thread's newest queue entry (made when the thread was never queued). With `milestone`
+ * (a Goal milestone's number, or null for the thread itself) only that entry matches.
+ */
+export function updateShipItem(root, thread, patch, { milestone } = {}) {
   const file = shipQueueFile(root);
   return withLock(file, () => {
     const list = readShipQueue(root);
-    let item = list.findLast((x) => x.thread === thread);
-    if (!item) list.push((item = { thread, kind: "task", milestone: null, at: now(), state: "ready", note: "" }));
+    const same = (x) => x.thread === thread && (milestone === undefined || (x.milestone ?? null) === milestone);
+    let item = list.findLast(same);
+    if (!item) list.push((item = { thread, kind: milestone == null ? "task" : "goal", milestone: milestone ?? null, at: now(), state: "ready", note: "" }));
     Object.assign(item, patch, { updatedAt: now() });
     writeJson(file, list);
     return item;
@@ -108,21 +113,6 @@ export function notifyMain(root, task, hc = team.hc) {
     return { notified: r.code === 0, address };
   } catch {
     return { notified: false, address: null };
-  }
-}
-
-/** Stops and removes the thread's lead terminal when it is alive; its conversation.jsonl stays. */
-function stopLead(task, hc) {
-  try {
-    const lead = task.lead ?? {};
-    const mine = (t) => (t.labels?.["bot-herdr.thread"] === task.id && t.labels?.["bot-herdr.role"] === "sub") || (lead.address && t.address === lead.address) || (lead.name && t.name === lead.name);
-    const live = liveTerminals(hc).find((t) => isLive(t) && mine(t));
-    if (!live) return false;
-    hc(["kill", live.address]);
-    hc(["rm", live.address]);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -167,20 +157,25 @@ export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push
     const task = T.loadTask(root, threadId);
     const resolution = readJson(store(root, "tasks", task.id, "resolution.json"), null);
     if (!resolution) return { ok: false, state: null, reason: `${task.id} has no resolution.json: its lead runs bh task resolve first.` };
-    updateShipItem(root, task.id, { state: "shipping", note: "" });
-    if (!task.git || resolution.noGit) return shipNoGit(root, task, hc);
-    return shipGit(root, task, resolution, { hc, runCheck, push });
+    const ms = milestoneOf(resolution);
+    const ship = { id: task.id, milestone: ms ?? undefined };
+    updateShipItem(root, task.id, { state: "shipping", note: "" }, { milestone: ship.milestone });
+    if (!task.git || resolution.noGit) return ms == null ? shipNoGit(root, task, hc) : failed(root, ship, `${task.id} has no git isolation: a Goal milestone ships from its own branch.`);
+    return shipGit(root, task, resolution, { hc, runCheck, push, ship });
   });
 }
 
-function failed(root, id, reason, extra = {}) {
-  updateShipItem(root, id, { state: "failed", note: reason });
+/** The Goal milestone a resolution ships, or null for a whole thread. */
+const milestoneOf = (resolution) => (resolution?.kind === "goal" && resolution.milestone != null ? Number(resolution.milestone) : null);
+
+function failed(root, ship, reason, extra = {}) {
+  updateShipItem(root, ship.id, { state: "failed", note: reason }, { milestone: ship.milestone });
   return { ok: false, state: "failed", reason, ...extra };
 }
 
 /** Marks the thread shipped and done, and says so in Main's conversation. */
-function finish(root, task, text) {
-  updateShipItem(root, task.id, { state: "shipped", note: "" });
+function finish(root, task, text, ship = { id: task.id }) {
+  updateShipItem(root, task.id, { state: "shipped", note: "" }, { milestone: ship.milestone });
   T.updateTask(root, task.id, (t) => T.setStatus(t, "done"));
   convo.appendTurn(root, "main", { role: "system", from: "ship", text, tools: [], ref: task.id });
 }
@@ -191,28 +186,28 @@ function shipNoGit(root, task, hc) {
   return { ok: true, state: "shipped", noGit: true };
 }
 
-function shipGit(root, task, resolution, { hc, runCheck, push }) {
-  const id = task.id;
+/** The rollback ref a ship saves: the thread's, or `<id>-m<n>` for a Goal milestone. */
+const shipRef = (ship) => rollbackRef(ship.milestone == null ? ship.id : `${ship.id}-m${ship.milestone}`);
+
+function shipGit(root, task, resolution, { hc, runCheck, push, ship }) {
   const main = mainBranchOf(root, task);
   const stale = staleResolution(root, task, resolution);
-  if (stale) return failed(root, id, stale);
+  if (stale) return failed(root, ship, stale);
   const remote = (push ?? accessOf().shipPush) ? remoteOf(root) : null;
   const diverged = remote ? remoteDivergence(root, remote, main) : "";
-  if (diverged) return failed(root, id, diverged);
+  if (diverged) return failed(root, ship, diverged);
   const merged = integrate(root, task, main, runCheck);
-  if (!merged.ok) return merged.reopen ? reopened(root, id, merged.reason, hc) : failed(root, id, merged.reason);
-  const refused = land(root, task, main, merged);
-  if (refused) {
-    dropWorktree(root, merged.path);
-    return failed(root, id, refused);
-  }
+  if (!merged.ok) return merged.reopen ? reopened(root, ship, merged.reason, hc) : failed(root, ship, merged.reason);
+  const refused = land(root, task, main, merged, shipRef(ship));
   dropWorktree(root, merged.path);
+  if (refused) return failed(root, ship, refused);
   const pushError = remote ? pushMain(root, remote, main) : "";
   if (pushError) {
     // The local merge, rollback ref and thread branch stay for a retry; no lead is left behind.
-    stopLead(task, hc);
-    return failed(root, id, pushError, { localMerged: true, head: merged.head, rollback: rollbackRef(id) });
+    if (ship.milestone == null) stopLead(task, hc);
+    return failed(root, ship, pushError, { localMerged: true, head: merged.head, rollback: shipRef(ship) });
   }
+  if (ship.milestone != null) return shippedMilestone(root, task, main, merged, { hc, ship });
   dropThread(root, task);
   return shipped(root, task, main, merged, hc);
 }
@@ -282,7 +277,7 @@ function statOf(text) {
 }
 
 /** Main's checkout fast-forwarded to the integration head, with a rollback ref; why not, or "". */
-function land(root, task, main, merged) {
+function land(root, task, main, merged, ref = rollbackRef(task.id)) {
   const dirty = dirtyFiles(root);
   if (dirty.length) return `main checkout is dirty (${dirty.slice(0, 5).join(", ")})`;
   if (gitOut(root, ["branch", "--show-current"]) !== main) {
@@ -291,7 +286,7 @@ function land(root, task, main, merged) {
   }
   const ff = git(root, ["merge", "--ff-only", merged.head]);
   if (ff.code !== 0) return `${main} could not fast-forward to ${merged.head.slice(0, 7)}: ${firstLine(ff)}`;
-  git(root, ["update-ref", rollbackRef(task.id), merged.head]);
+  git(root, ["update-ref", ref, merged.head]);
   return "";
 }
 
@@ -312,23 +307,127 @@ function pushMain(root, remote, main) {
   return r.code === 0 ? "" : `git push ${remote} ${main} failed (the merge is kept locally): ${firstLine(r)}`;
 }
 
+/** The `git-push` event Phase 3's event triggers read (DATA/events/<projectHash>/). */
+function pushEvent(root, main, head, thread, milestone = null) {
+  writeJson(join(DATA, "events", projectHash(root), `${Date.now()}-git-push.json`), { kind: "git-push", at: now(), project: root, branch: main, head, thread, ...(milestone == null ? {} : { milestone }) });
+}
+
 function shipped(root, task, main, merged, hc) {
   const { head, stat } = merged;
   stopLead(task, hc);
   finish(root, task, `Shipped ${task.title}: ${stat.files} files, +${stat.added} −${stat.removed}.`);
-  writeJson(join(DATA, "events", projectHash(root), `${Date.now()}-git-push.json`), { kind: "git-push", at: now(), project: root, branch: main, head, thread: task.id });
+  pushEvent(root, main, head, task.id);
   return { ok: true, state: "shipped", head, stat, rollback: rollbackRef(task.id) };
 }
 
-function reopened(root, id, reason, hc) {
-  reopenShip(root, id, reason, { hc });
+// ── Goal milestones ──────────────────────────────────────────────────────────────────────
+
+const OPEN_MILESTONE = (m) => m.status !== "shipped" && m.status !== "skipped";
+
+/** Whether the Goal goes on after milestone `n` ships: another open milestone, or a perpetual Goal. */
+function goalGoesOn(task, n) {
+  const milestones = Array.isArray(task.goal?.milestones) ? task.goal.milestones : [];
+  return task.goal?.type === "perpetual" || milestones.some((m) => m.n !== n && OPEN_MILESTONE(m));
+}
+
+/**
+ * A Goal milestone landed on main. More to do: the Goal keeps its worktree and branch, main comes
+ * back into its branch, the next milestone starts and the Goal sleeps (runs, when continuous). The
+ * last milestone of a finite Goal resolves it: its lead stops and its worktree and branch go.
+ */
+function shippedMilestone(root, task, main, merged, { hc, ship }) {
+  const n = ship.milestone;
+  const last = !goalGoesOn(task, n);
+  if (last) {
+    git(root, ["update-ref", rollbackRef(task.id), merged.head]);
+    stopLead(task, hc);
+    dropThread(root, task);
+  } else {
+    const synced = syncGoalBranch(root, task, main);
+    if (synced) T.post(root, task.id, { kind: "note", text: `Main did not come back into ${task.git.branch}: ${synced}`, from: "ship" });
+  }
+  T.updateTask(root, task.id, (t) => advanceGoal(t, n, last));
+  updateShipItem(root, task.id, { state: "shipped", note: "" }, { milestone: n });
+  const { stat, head } = merged;
+  convo.appendTurn(root, "main", { role: "system", from: "ship", text: `Shipped ${task.title} milestone ${n}: ${stat.files} files, +${stat.added} −${stat.removed}.${last ? " The Goal is resolved." : ""}`, tools: [], ref: task.id });
+  pushEvent(root, main, head, task.id, n);
+  return { ok: true, state: "shipped", milestone: n, resolved: last, head, stat, rollback: shipRef(ship) };
+}
+
+/** Main (now holding the milestone) brought back into the Goal's branch; why not, or "". */
+function syncGoalBranch(root, task, main) {
+  const cwd = task.git.mode === "worktree" && task.git.path && exists(task.git.path) ? task.git.path : null;
+  if (!cwd) {
+    const moved = git(root, ["branch", "-f", task.git.branch, main]);
+    return moved.code === 0 ? "" : firstLine(moved);
+  }
+  if (git(cwd, ["merge", "--ff-only", main]).code === 0) return "";
+  const merged = git(cwd, [...gitIdentity(cwd), "merge", "--no-edit", main]);
+  if (merged.code === 0) return "";
+  git(cwd, ["merge", "--abort"]);
+  return firstLine(merged);
+}
+
+/** Milestone `n` shipped on the record: the next pending one starts, and the Goal sleeps, runs or resolves. */
+function advanceGoal(t, n, last) {
+  const g = t.goal;
+  const milestone = (g.milestones ?? []).find((m) => m.n === n);
+  if (milestone) Object.assign(milestone, { status: "shipped", shippedAt: now() });
+  if (last) {
+    Object.assign(g, { state: "resolved", nextWakeAt: null });
+    t.stage = "resolved";
+    return T.setStatus(t, "done");
+  }
+  const next = (g.milestones ?? []).find((m) => m.status === "pending");
+  if (next && !(g.milestones ?? []).some((m) => m.status === "active")) next.status = "active";
+  const kind = g.trigger?.kind ?? "continuous";
+  const every = kind === "interval" ? parseDurationMs(g.trigger.every) : null;
+  Object.assign(g, { state: kind === "continuous" ? "running" : "sleeping", nextWakeAt: every ? new Date(Date.now() + every).toISOString() : null });
+  t.stage = g.state;
+  return T.setStatus(t, "active");
+}
+
+/** A milestone sent back to its lead: active again, the Goal running. */
+function reopenMilestone(t, n) {
+  const milestone = (t.goal?.milestones ?? []).find((m) => m.n === n);
+  if (milestone) milestone.status = "active";
+  if (t.goal) t.goal.state = "running";
+  t.stage = "running";
+  return T.setStatus(t, "active");
+}
+
+/**
+ * `bh goal archive`: the lead stops, a rollback ref keeps the branch's work, the worktree and branch
+ * go, and the Goal is archived (out of the lists). Returns { archived, rollback }.
+ */
+export function archiveGoal(root, id, { hc = team.hc } = {}) {
+  const task = T.loadTask(root, id);
+  stopLead(task, hc);
+  const branch = task.git?.branch ?? null;
+  const head = branch ? gitOut(root, ["rev-parse", "--verify", "-q", branch]) : "";
+  if (head) git(root, ["update-ref", rollbackRef(task.id), head]);
+  if (branch) dropThread(root, task);
+  T.updateTask(root, id, (t) => {
+    t.goal = { ...(t.goal ?? {}), state: "archived", nextWakeAt: null };
+    t.stage = "archived";
+    t.archived = true;
+    if (t.status === "active") T.setStatus(t, "paused");
+  });
+  return { archived: id, rollback: head ? rollbackRef(task.id) : null, head: head || null };
+}
+
+function reopened(root, ship, reason, hc) {
+  reopenShip(root, ship.id, reason, { hc, milestone: ship.milestone });
   return { ok: false, state: "reopened", reason };
 }
 
-/** Sends a thread back to its lead: queue entry reopened, task active, a blocker on its board, its lead woken. */
-export function reopenShip(root, threadId, reason, { hc = team.hc } = {}) {
-  const item = updateShipItem(root, threadId, { state: "reopened", note: reason });
-  T.updateTask(root, threadId, (t) => T.setStatus(t, "active"));
+/**
+ * Sends a thread back to its lead: queue entry reopened, task active, a blocker on its board, its
+ * lead woken. A Goal milestone (`milestone`) goes back to active and the Goal to running.
+ */
+export function reopenShip(root, threadId, reason, { hc = team.hc, milestone } = {}) {
+  const item = updateShipItem(root, threadId, { state: "reopened", note: reason }, { milestone });
+  T.updateTask(root, threadId, (t) => (milestone == null ? T.setStatus(t, "active") : reopenMilestone(t, milestone)));
   T.post(root, threadId, { kind: "blocker", text: reason, from: "ship" });
   let woke;
   try {
