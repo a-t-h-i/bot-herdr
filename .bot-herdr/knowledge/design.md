@@ -19,6 +19,9 @@
 - sendFromChat() writes a bounded monotonic queue to shared(OUTGOING) without calling showPage('chat'); Chat drains OUTGOING from poll(), a 300ms timer, and renderFrame() so cross-page sends work while Chat is hidden in the pages stack.
 - herdr-app check mods/bot-herdr can rewrite mods/bot-herdr/gpui-kit.d.ts; verify git status and revert unrelated gpui-kit.d.ts diffs before handoff.
 - Filter bot-herdr.role=wake / bh-wake via live.filterWake from UI lists (Composer rawTerminals/allTerminals stay unfiltered); ready plans always have plan.task set, so check plan.status !== task (never !p.task).
+- Focus rule: focus.js mayFocus(route, threadId) gates every .focus(), and setRouteThread/routeThread tracks the open thread per work route for Ctrl+Shift+M; never call .focus() inside render/renderFrame outside timer.after (enforced by test/focus.test.mjs).
+- ThreadPane (threadpane.js) is the unified thread view for Tasks and Goals, and knowledge.js owns Library Knowledge (work.js is deleted); openComposer and setFocusTarget run only from handlers/timers (WorkPage.select), never from render.
+- bh doctor exits 1 when a probe fails, so UI callers parse stdout from bh([... '--json']) instead of bhJson; bh scripts list --json (not bh scripts --json) returns the script array.
 
 ## Standards
 - When reusing the Composer for non-chat sends (e.g. plan comments), override send but reset input/files/pane state or the composer sticks (chosen by Design)
