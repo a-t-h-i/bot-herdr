@@ -18,6 +18,7 @@
 - work.js split tabs drop outer pb/overflow_y_scroll and size split panes to height - PAGE_CHROME - stripH for single-scroll; use openTerminal(address) from pages.js to jump to a live terminal.
 - sendFromChat() writes a bounded monotonic queue to shared(OUTGOING) without calling showPage('chat'); Chat drains OUTGOING from poll(), a 300ms timer, and renderFrame() so cross-page sends work while Chat is hidden in the pages stack.
 - herdr-app check mods/bot-herdr can rewrite mods/bot-herdr/gpui-kit.d.ts; verify git status and revert unrelated gpui-kit.d.ts diffs before handoff.
+- Filter bot-herdr.role=wake / bh-wake via live.filterWake from UI lists (Composer rawTerminals/allTerminals stay unfiltered); ready plans always have plan.task set, so check plan.status !== task (never !p.task).
 
 ## Standards
 - When reusing the Composer for non-chat sends (e.g. plan comments), override send but reset input/files/pane state or the composer sticks (chosen by Design)
