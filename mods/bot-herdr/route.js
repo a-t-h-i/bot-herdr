@@ -120,8 +120,10 @@ export const ORCHESTRATOR_TAB = "Orchestrator";
 
 /** The space's Orchestrator: the agent in the tab named "Orchestrator" (the oldest, if several). */
 export function orchestratorOf(agents, space, name = ORCHESTRATOR_TAB) {
+  const target = typeof name === "string" ? name.trim().toLowerCase() : "";
+  if (!target) return null;
   return agents
-    .filter((a) => a.space === space && (a.tab_name ?? "").trim().toLowerCase() === name.trim().toLowerCase())
+    .filter((a) => a.space === space && (a.tab_name ?? "").trim().toLowerCase() === target)
     .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))[0] ?? null;
 }
 

@@ -165,4 +165,9 @@ test("thread agents without space metadata keep their real handles, clean hints,
   for (const r of rows) assert.doesNotMatch(r.hint, /undefined/);
   const toAll = plan({ text: "@all status check", tokens: [] }, { agents: workers, space: "s1", target: "t1" });
   assert.deepEqual(toAll.steps.map((s) => s.address), ["t1", "t2"]);
+  // Scoped thread composers pass leadName: null even when agents share space ("s1" or null).
+  const sameSpace = mentionRows("", { agents: [{ address: "t1", name: "lead-abcd", space: "s1", status: "idle" }], space: "s1", leadName: null });
+  assert.deepEqual(sameSpace.map((r) => [r.id, r.name]), [["agent:t1", "lead-abcd"]]);
+  const nullSpace = mentionRows("", { agents: [{ address: "t1", name: "lead-abcd", space: null, status: "idle" }], space: null, leadName: null });
+  assert.deepEqual(nullSpace.map((r) => [r.id, r.name]), [["agent:t1", "lead-abcd"]]);
 });

@@ -98,6 +98,7 @@ test("routeThread remembers the open thread on Tasks/Goals so Ctrl+Shift+M reach
   const wp = modSrc("workpage.js");
   assert.match(wp, /setRouteThread\(this\.view, id\)/);
   assert.match(wp, /setRouteThread\(this\.view, null\)/);
+  assert.match(wp, /setFocusTarget\(\{ route: this\.view, threadId: null, field: "composer" \}\)/);
   assert.match(wp, /field: "input"/);
   const tp = modSrc("threadpane.js");
   assert.match(tp, /setFocusTarget\(\{ route: this\.owner\.route, threadId: this\.threadId, field: "input" \}\)/);

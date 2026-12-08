@@ -171,8 +171,8 @@ test("a message to a thread's lead is logged with bh say and tagged; a sleeping 
 test("scoped thread composers resolve real worker @mentions and @all without leaking roster starts or smart routing", async () => {
   const cx = fakeCx();
   const workers = [
-    { address: "t1", name: "lead-abcd", status: "idle" },
-    { address: "t2", name: "dev-fix-login", status: "working" },
+    { address: "t1", name: "lead-abcd", space: "s1", status: "idle" },
+    { address: "t2", name: "dev-fix-login", space: null, status: "working" },
   ];
   const comp = openComposer("t-20261208-ffff", cx, { target: () => "t1", agents: () => workers });
   comp.live = () => workers;

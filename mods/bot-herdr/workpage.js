@@ -215,6 +215,7 @@ export class WorkPage {
   back(cx) {
     this.listShown = true;
     setRouteThread(this.view, null);
+    setFocusTarget({ route: this.view, threadId: null, field: "composer" });
     this.handle.focus();
     this.load(cx);
     cx.notify();
