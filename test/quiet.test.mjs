@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withQuiet, isQuiet, quietStatus, QUIET_WORK_MS } from "../mods/bot-herdr/live.js";
+import { withQuiet, isQuiet, quietStatus, QUIET_WORK_MS, isWakeDaemon, filterWake } from "../mods/bot-herdr/live.js";
 import { withPrompt, promptFlag, runningAs } from "../mods/bot-herdr/roster.js";
 import { orchestratorOf } from "../mods/bot-herdr/route.js";
 
@@ -38,6 +38,25 @@ test("quiet agents: agy's pane is an agent, idle, in its tab and space; others a
   assert.equal(withQuiet({ agents: reported, panes: panes.slice(0, 1), spaces }), reported);
   // Listed by herdr already (agy reporting one day): not twice.
   assert.equal(withQuiet({ agents: [{ ...reported[0], address: "t2" }], panes, spaces }).length, 1);
+});
+
+test("wake daemon: found by label, name, tab name or its terminal, and left out of agent lists", () => {
+  assert.equal(isWakeDaemon({ labels: { "bot-herdr.role": "wake" } }), true);
+  assert.equal(isWakeDaemon({ name: "bh-wake" }), true);
+  assert.equal(isWakeDaemon({ tab_name: "bh-wake" }), true);
+  const terms = [{ address: "tw", labels: { "bot-herdr.role": "wake" } }, { address: "t1", name: "claude" }];
+  assert.equal(isWakeDaemon({ address: "tw" }, terms), true);
+  assert.equal(isWakeDaemon({ terminal: "tw" }, terms), true);
+  assert.equal(isWakeDaemon({ address: "t1" }, terms), false);
+  assert.equal(isWakeDaemon(null), false);
+  // No daemon: the same list back.
+  assert.equal(filterWake(reported, terms), reported);
+  assert.deepEqual(filterWake([...reported, { address: "tw" }], terms), reported);
+  // withQuiet leaves the daemon out, as an agent or as a quiet pane, and keeps agy.
+  const wakePane = { pane: "pw", terminal: "tw", tab: "tb3", title: "agy", status: null, program: agy };
+  const all = withQuiet({ agents: [...reported, { address: "tw", tab_name: "bh-wake" }], panes: [...panes, wakePane], spaces, terminals: terms });
+  assert.deepEqual(all.map((a) => a.address), ["t1", "t2"]);
+  assert.equal(withQuiet({ agents: reported, panes: panes.slice(0, 1), spaces, terminals: terms }), reported);
 });
 
 test("quiet agents: the Orchestrator and roster agents are found in them", () => {

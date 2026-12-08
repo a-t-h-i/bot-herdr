@@ -10,18 +10,36 @@ import { fileKey } from "./feed.js";
 /** Whether a terminal (or pane) runs a harness that never reports its status. */
 export const isQuiet = (t, quiet = QUIET) => Boolean(t?.program && !t.program.shell && quiet.has(t.program.key));
 
+const WAKE_NAME = "bh-wake";
+const isWakeTerminal = (t) => t?.labels?.["bot-herdr.role"] === "wake" || t?.name === WAKE_NAME;
+
+/** Whether an agent, pane or terminal is the `bh wake` daemon, which no agent list shows. */
+export function isWakeDaemon(item, terminals = []) {
+  if (isWakeTerminal(item) || item?.tab_name === WAKE_NAME) return true;
+  const address = item?.address ?? item?.terminal;
+  if (!address || !terminals?.length) return false;
+  return isWakeTerminal(terminals.find((t) => t?.address === address));
+}
+
+/** The list without the wake daemon: the same list back when it is not in it. */
+export function filterWake(list, terminals = []) {
+  if (!list?.some((x) => isWakeDaemon(x, terminals))) return list;
+  return list.filter((x) => !isWakeDaemon(x, terminals));
+}
+
 /**
  * herdr's agents, then every pane running a quiet harness that they leave out, as AgentInfo:
  * `{address, pane, space, space_name, tab, tab_index, tab_name, status, app, program, title, seq,
  * pinned, focused, quiet: true}`.
  */
-export function withQuiet({ agents = [], panes = [], spaces = [], quiet = QUIET } = {}) {
+export function withQuiet({ agents = [], panes = [], spaces = [], quiet = QUIET, terminals = [] } = {}) {
+  agents = filterWake(agents, terminals);
   const listed = new Set(agents.map((a) => a.address));
   const tabs = new Map();
   for (const s of spaces) for (const t of s.tabs ?? []) tabs.set(t.id, { space: s, tab: t });
   const extra = [];
   for (const p of panes) {
-    if (!p?.terminal || listed.has(p.terminal) || !isQuiet(p, quiet)) continue;
+    if (!p?.terminal || listed.has(p.terminal) || !isQuiet(p, quiet) || isWakeDaemon(p, terminals)) continue;
     const at = tabs.get(p.tab);
     if (!at) continue;
     listed.add(p.terminal);

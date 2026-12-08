@@ -39,7 +39,7 @@ import {
 import { ROSTER_KEY, HEADLESS_KEY, roster, argvOf, runnable, runningAs, slug, headless, withPrompt, modelsOf, effortsOf } from "./roster.js";
 import { harnessMark } from "./pick.js";
 import { mentionTone } from "./indicators.js";
-import { withQuiet, isQuiet } from "./live.js";
+import { withQuiet, isQuiet, filterWake } from "./live.js";
 import { enqueueOutbox, nextOutbox, matchAdopted } from "./feed.js";
 import { BRIEFED, teamBrief, orchestratorBrief, briefed } from "./brief.js";
 import { bh, bhJson, bhPath, enc, projectDir, ROUTING_KEY } from "./bh.js";
@@ -51,7 +51,7 @@ import { mockupFile, fromClipboard, previews, isImage, openInBrowser } from "./m
 import { openLightbox, CHOSEN } from "./lightbox.js";
 
 /** Every agent running now: herdr's, and the terminals of harnesses that never report a status. */
-export const liveAgents = () => withQuiet({ agents: reported(), panes: panes(), spaces: spaces() });
+export const liveAgents = () => withQuiet({ agents: reported(), panes: panes(), spaces: spaces(), terminals: terminals() });
 const agents = liveAgents;
 
 /** A terminal running `bh agent` (an agent run headless) carries this label. */
@@ -339,16 +339,25 @@ export class Composer {
     return list;
   }
 
+  /** Every terminal, the wake daemon included: read once per frame. */
+  rawTerminals() {
+    if (this._frame?.raw) return this._frame.raw;
+    const list = terminals();
+    if (this._frame) this._frame.raw = list;
+    return list;
+  }
+
+  /** Every terminal but the wake daemon. */
   allTerminals() {
     if (this._frame?.terminals) return this._frame.terminals;
-    const list = terminals();
+    const list = filterWake(this.rawTerminals());
     if (this._frame) this._frame.terminals = list;
     return list;
   }
 
   live() {
     if (this._frame?.live) return this._frame.live;
-    const list = withQuiet({ agents: reported(), panes: panes(), spaces: this.allSpaces() });
+    const list = withQuiet({ agents: reported(), panes: panes(), spaces: this.allSpaces(), terminals: this.rawTerminals() });
     if (this._frame) this._frame.live = list;
     return list;
   }

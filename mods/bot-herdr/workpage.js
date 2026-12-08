@@ -11,6 +11,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { terminals, settings, shared, setShared, run } from "herdr";
+import { filterWake } from "./live.js";
 import { SIZE, TYPE_SCALE, LINE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, stateTone, threadTone, clickable, activates, reducedMotion } from "./look.js";
 import { Composer } from "./composer.js";
 import { Work } from "./work.js";
@@ -655,7 +656,7 @@ export class WorkPage {
   /** Finds a live terminal for a child worker by address or name. */
   findChildTerminal(item) {
     const wanted = String(item.address || item.name || "").toLowerCase();
-    return terminals().find((t) => t?.state === "live" && (String(t.address ?? "").toLowerCase() === wanted || String(t.name ?? "").toLowerCase() === wanted)) ?? null;
+    return filterWake(terminals()).find((t) => t?.state === "live" && (String(t.address ?? "").toLowerCase() === wanted || String(t.name ?? "").toLowerCase() === wanted)) ?? null;
   }
 
   /** The breadcrumb, the second row (sub-tabs + view mode), optional thread map, and the sub-tab body. */

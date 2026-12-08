@@ -15,7 +15,7 @@ import { actionButton } from "./button.js";
 import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
 import { Composer, outboxDir, liveAgents } from "./composer.js";
-import { isQuiet, quietStatus, findWait, clearWait } from "./live.js";
+import { isQuiet, quietStatus, findWait, clearWait, isWakeDaemon, filterWake } from "./live.js";
 import { FOCUS, OUTGOING, OPEN_TASK, activePage, openTerminal, showPage } from "./pages.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
@@ -23,7 +23,7 @@ import {
   taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName,
 } from "./feed.js";
 import { openFile, openLink } from "./viewer.js";
-import { projectDir } from "./bh.js";
+import { bh, projectDir } from "./bh.js";
 import { roleWord, roleTone, mentionTone, alpha } from "./indicators.js";
 import { indicatorFor, roleOf, onTurn, TURN_MS } from "./working.js";
 import { findAgent } from "./roster.js";
@@ -53,6 +53,7 @@ function agentBadge(c, name, size = CONTROL) {
 }
 
 const POLL_MS = 2500;
+let wakeBooted = false; // `bh wake start` runs once per app session, not per Chat view
 const OUTGOING_MS = 300; // how often messages sent from other pages are picked up while Chat is hidden
 const KID_LINES = 3; // a child report's first lines, folded
 const KID_BADGES = 4; // child badges on a folded row before "+n"
@@ -238,6 +239,7 @@ export class Chat {
         // the brief also tells agents to create it
       }
     });
+    this.bootWake(cx);
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
     cx.timer.every(OUTGOING_MS, (cx) => this.drainOutgoing(cx));
     // The working line: one agent at a time, the next one's turn every few seconds; and a new
@@ -440,6 +442,19 @@ export class Chat {
     this.waits[address] = { name: name ?? this.composer.nameOf(address), space: agentSpace, worked: false, stopped: null, blocked: false, at: Date.now() };
   }
 
+  /** Starts the single `bh wake` daemon once on app boot; a missing or offline CLI is ignored. */
+  bootWake(cx) {
+    if (wakeBooted) return;
+    wakeBooted = true;
+    cx.spawn(async () => {
+      try {
+        await bh(["wake", "start"]);
+      } catch {
+        // no bh CLI or no project here: agents simply are not woken
+      }
+    });
+  }
+
   // ── In ─────────────────────────────────────────────────────────────────────────────────────
 
   /**
@@ -448,14 +463,14 @@ export class Chat {
    */
   live(space = null) {
     const now = Date.now();
-    const listed = this.composer?.live ? this.composer.live() : liveAgents();
+    const allTerminals = this.composer?.allTerminals ? this.composer.allTerminals() : filterWake(terminals());
+    const listed = filterWake(this.composer?.live ? this.composer.live() : liveAgents(), allTerminals);
     const byAddress = new Map(listed.map((a) => [a.address, a]));
     const statusOf = (a, quiet) => (quiet ? quietStatus(findWait(this.waits, a.address), now) : a.status ?? null);
     const out = listed.map((a) => ({ address: a.address, space: a.space, status: statusOf(a, a.quiet), tile: a.program?.tile ?? null, quiet: Boolean(a.quiet), name: a.program?.name ?? null }));
-    const allTerminals = this.composer?.allTerminals ? this.composer.allTerminals() : terminals();
     let fallbackSpace = space;
     for (const t of allTerminals) {
-      if (t.state !== "live" || byAddress.has(t.address) || !t.parent) continue;
+      if (t.state !== "live" || byAddress.has(t.address) || !t.parent || isWakeDaemon(t)) continue;
       const quiet = !t.status && isQuiet(t);
       if (!(t.program?.agent || t.status || quiet)) continue;
       let parentSpace = byAddress.get(t.parent)?.space;

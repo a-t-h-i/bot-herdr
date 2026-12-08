@@ -14,7 +14,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { agents, panes, spaces, settings, shared, setShared, knownAgents, notify, props, closeOverlay, openOverlay, run } from "herdr";
+import { agents, panes, spaces, terminals, settings, shared, setShared, knownAgents, notify, props, closeOverlay, openOverlay, run } from "herdr";
 import { SIZE, ICON, TYPE, LINE, SPACE, CONTROL, CHIP, TARGET, MARK, PIP, HAIR, GLYPH, clickable, pressable, focusable, textWidth, activatesOn, reducedMotion, springing, REDUCE_MOTION_KEY } from "./look.js";
 import { actionButton } from "./button.js";
 import { stateView, pill, avatar, segmented } from "./switch.js";
@@ -745,7 +745,7 @@ export class Settings {
     const content = Math.max(MIN_CARD, Math.min(MAX, this.width - SIZE.gutter * 2));
     const cols = content >= MIN_CARD * 3 + GAP * 2 ? 3 : content >= MIN_CARD * 2 + GAP ? 2 : 1;
     const cardW = Math.floor((content - GAP * (cols - 1)) / cols);
-    const running = withQuiet({ agents: agents(), panes: panes(), spaces: spaces() });
+    const running = withQuiet({ agents: agents(), panes: panes(), spaces: spaces(), terminals: terminals() });
     const space = currentSpace()?.id ?? null;
     const rows = [];
     for (let i = 0; i < list.length; i += cols) rows.push(list.slice(i, i + cols));

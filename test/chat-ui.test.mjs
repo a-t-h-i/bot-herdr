@@ -185,3 +185,15 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.match(workSrc, /cx\.timer\.every\(QUESTIONS_MS,\s*\(cx\)\s*=>\s*\{\s*if\s*\(viewShown\(/);
   assert.match(workSrc, /import \{[^}]*viewShown[^}]*\} from "\.\/pages\.js"/);
 });
+
+test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of its agents", () => {
+  const chatSrc = modSrc("chat.js");
+  assert.match(chatSrc, /^let wakeBooted = false;/m);
+  assert.match(chatSrc, /this\.bootWake\(cx\)/);
+  const boot = chatSrc.slice(chatSrc.indexOf("  bootWake(cx) {"), chatSrc.indexOf("  // ── In"));
+  assert.match(boot, /if \(wakeBooted\) return;\s*wakeBooted = true;/);
+  assert.match(boot, /cx\.spawn\(async[\s\S]*try \{\s*await bh\(\["wake", "start"\]\)/);
+  const live = chatSrc.slice(chatSrc.indexOf("  live(space = null) {"), chatSrc.indexOf("  drainOutgoing("));
+  assert.match(live, /filterWake\(/);
+  assert.match(live, /isWakeDaemon\(t\)/);
+});
