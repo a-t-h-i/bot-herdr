@@ -151,6 +151,8 @@ test("briefs: the lead learns how to start child agents; children, the panel and
   assert.match(child, /## Reporting/);
   assert.match(child, /reports\/qa\.md/);
   assert.match(child, /hc send t1/);
+  assert.match(child, /plain-English name and what was done/); // summaries a reader follows without section numbers
+  assert.match(lead, /kebab-case, at most 32 characters/); // descriptive child names, never codes
   const panel = team.brief({ id: "dev", role: "dev", name: "Dev", harness: "claude" }, { mode: "panel", root: PROJECT });
   assert.doesNotMatch(panel, /## Child agents/);
   for (const text of [lead, dev, child, panel]) assert.doesNotMatch(text, /bot[- ]lobby/i);

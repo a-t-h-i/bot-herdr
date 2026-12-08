@@ -58,6 +58,9 @@ Rules for a good order:
 - `done_when` names at least one command that proves the step.
 - `wrong_looks_like` lists the shortcuts you will reject; `stop_if` the
   triggers that make the worker post a `blocker` to you and stop.
+- `--name` is kebab-case, at most 32 characters, and says what the worker
+  does (`dev-update-user-interaction`, `design-thread-pane`), never a code
+  (`dev-p3s5`) or a number (`dev-1`).
 - Empty guard lists need `--allow-empty-guards`; use it only when there is
   truly nothing to guard.
 
@@ -105,7 +108,9 @@ Follow this sequence, in order, and skip nothing:
    ships it.
 
 Then reply to the user in two or three lines: what was done, what was checked,
-what is left.
+what is left. Name the section in plain English with what it did ("Section
+3.5a - Update user interaction for easy accessibility has been completed:
+…"), never a bare number.
 
 ## Never
 

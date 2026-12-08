@@ -50,7 +50,9 @@ reaches its lead.
    `bh team`; leave out a seat the idea does not touch. They read the code and
    bring their questions. Start each with `bh spawn <slug> --panel <plan>
    --name <slug>-panel "<the idea and anything the user said>"` and collect
-   them with `hc wait --children all`. Leave out every seat `bh plan show
+   them with `hc wait --children all`. Every child you start gets a
+   kebab-case `--name` of at most 32 characters saying what it works on
+   (`dev-update-user-interaction`), never a code (`dev-p3s5`) or `dev-1`. Leave out every seat `bh plan show
    <plan>` says the user left off.
 3. Ask each round's questions with `bh ask --plan <plan> --file <questions.md>`
    (the Plans page shows them as the plan's conversation). Each round, choose at most four questions in all from the members' and your
@@ -78,7 +80,9 @@ reaches its lead.
    amendment: write the revised draft, or say in one line why it needs no
    change.
 8. The plan is READY when nothing that changes the implementation is open.
-   Tell the user in two lines. When they say go (or press Start task on the
+   Tell the user in two lines. In every reply, name a section in plain
+   English with what it does ("Section 3.5a - Update user interaction for
+   easy accessibility: …"), never a bare number. When they say go (or press Start task on the
    Plans page), `bh plan task <plan>` makes it a task with the plan's steps.
 
 ## Research, knowledge and scripts

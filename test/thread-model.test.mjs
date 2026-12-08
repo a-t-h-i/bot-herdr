@@ -316,6 +316,26 @@ test("bh thread list --json and bh thread summary answer through the command lin
   assert.match(text.stdout, new RegExp(`◆ needsYou.*Thread model`));
 });
 
+test("thread list --kind keeps only Tasks or only Goals, on the library and the command line", async () => {
+  const WT = await lib("lib/workthread.mjs");
+  const goal = WT.createThread(PROJECT, { kind: "goal", title: "Kind filter goal", request: "Kind filter goal" });
+  const kinds = (opts) => new Set(Th.listThreads(PROJECT, opts).threads.map((t) => t.kind));
+  assert.deepEqual([...kinds({ kind: "task" })], ["task"]);
+  assert.deepEqual([...kinds({ kind: "GOAL" })], ["goal"]);
+  assert.ok(Th.listThreads(PROJECT, { kind: "goal" }).threads.some((t) => t.id === goal.id));
+  assert.equal(Th.listThreads(PROJECT).threads.length, Th.listThreads(PROJECT, { kind: null }).threads.length);
+  const run = (args) => spawnSync(process.execPath, [BH, ...args], { cwd: PROJECT, encoding: "utf8", env: env() });
+  for (const kind of ["task", "goal"]) {
+    const res = run(["thread", "list", "--kind", kind, "--json"]);
+    assert.equal(res.status, 0, res.stderr);
+    const json = JSON.parse(res.stdout);
+    assert.ok(json.count > 0 && json.threads.every((t) => t.kind === kind), kind);
+  }
+  const bad = run(["thread", "list", "--kind", "plan", "--json"]);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stdout + bad.stderr, /--kind task\|goal/);
+});
+
 test("two parallel tasks that both run a dev never see each other's replies", () => {
   const a = T.newTask(PROJECT, { request: "Task A", title: "Task A", steps: ["One"] });
   const b = T.newTask(PROJECT, { request: "Task B", title: "Task B", steps: ["One"] });

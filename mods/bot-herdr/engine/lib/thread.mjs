@@ -393,12 +393,21 @@ function byRank(a, b) {
 }
 
 /** Every thread (Task or Goal; a plan through its planning Task) as a quiet row, ranked. A skipped record is listed, never thrown. */
-export function listThreads(root, { at = Date.now(), terminals = null } = {}) {
+export function listThreads(root, { at = Date.now(), terminals = null, kind = null } = {}) {
+  const only = threadKind(kind);
   const { tasks, skipped } = threadRecords(root);
   const live = terminals ?? liveTerminals();
   const questions = openQuestionsByPlan();
   const rows = tasks.map((task) => taskRow(root, task, { at, terminals: live, questions })).sort(byRank);
-  return { threads: rows, skipped };
+  return { threads: only ? rows.filter((r) => r.kind === only) : rows, skipped };
+}
+
+/** The `--kind` filter: null when unset, "task" or "goal" (any case); anything else is a usage error. */
+function threadKind(kind) {
+  if (kind == null || kind === "") return null;
+  const k = String(kind).trim().toLowerCase();
+  if (k === "task" || k === "goal") return k;
+  throw new UsageError("bh thread list [--kind task|goal] [--json]");
 }
 
 // ── Show, peek, summary ──────────────────────────────────────────────────────────────────
@@ -746,7 +755,7 @@ function peekText(x) {
 export function runThreadCli({ root, sub, args, flags, out }) {
   const command = sub && !String(sub).startsWith("-") ? sub : "list";
   if (command === "list") {
-    const { threads, skipped } = listThreads(root);
+    const { threads, skipped } = listThreads(root, { kind: flags.kind ?? null });
     return out(flags, { command: "thread", sub: "list", at: now(), count: threads.length, threads, skipped }, (x) => x.threads.map(threadLine).join("\n") || "No threads yet.");
   }
   if (command === "summary") {

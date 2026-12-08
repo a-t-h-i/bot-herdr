@@ -105,7 +105,7 @@ Redesign foundation (nav and Threads are real; approvals and review land with M6
                                   baseline (exit 0 whenever the audit ran; pass:false is a result)
   bh nav [--json]                 the nav's counts: open tasks and Goals, Goals in play, what
                                   needs you, today's spend
-  bh thread list|show|peek|summary [<id>] [--json]
+  bh thread list|show|peek|summary [<id>] [--kind task|goal] [--json]
                                   one task is one thread: state, agents, steps, conversation,
                                   plan, changes, and the one-line live summary (peek: output,
                                   question, reply target)

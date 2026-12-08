@@ -95,6 +95,7 @@ function reportSection({ parent, task, name, step = null, stopIf = null }) {
   ];
   if (task) lines.push(`Then record it on the task, which is the record \`bh inbox\` reads: \`bh report ${task}${step ? ` --step ${step}` : ""}${parent ? ` --to ${parent}` : ""} --file ${file} "<one-line summary>"\`.`);
   lines.push(`Then send its path with a one-line summary to ${parent ? `\`${parent}\`` : "the agent that started you"}: \`hc send ${parent ?? "<its address>"} "<summary> — ${file}"\`. Report once, when done or stuck.`);
+  lines.push("Every summary (report, `bh report`, `hc send`, last chat message) opens with the section's plain-English name and what was done, e.g. `Section 3.5a - Update user interaction for easy accessibility has been completed: …`, never a bare section number.");
   lines.push("The user follows every agent in the bot-herdr chat: run headless, your last message of each turn shows there; otherwise save a short plain summary with `bh reply \"<text>\"`.");
   if (stopIf?.length) {
     lines.push("Your Work Order's stop_if triggers:", ...stopIf.map((s) => `- ${s}`));
@@ -218,7 +219,7 @@ function childAgents({ lead, members }) {
     "## Child agents",
     when,
     "",
-    "1. Start one with `bh spawn <agent> --name <short> [--task <id> --step <n>] \"<its whole brief>\"`: it starts with that agent's harness, model, effort and role, and reports to you. The team:",
+    "1. Start one with `bh spawn <agent> --name <short> [--task <id> --step <n>] \"<its whole brief>\"` (name: kebab-case, at most 32 characters, saying what it works on, e.g. `dev-update-user-interaction`; never a code like `dev-p3s5` or `dev-1`): it starts with that agent's harness, model, effort and role, and reports to you. The team:",
     ...(members.length ? members : ["- (nobody else is set up: `bh team` lists who is)"]),
     "   Outside the team: `hc run --bg --name <short> --cwd <repo> <command> \"<brief>. Report with hc send <your address> when done.\"` (`hc templates` lists what is ready); Antigravity, Gemini and Qwen Code take the brief after `-i` and otherwise answer once and exit, and Antigravity's `hc send` is its only report. A task with its own worktree: pass `--task <id>`, so the child starts there.",
     "2. Keep working while they work; collect reports with `hc wait --children any` (or `all`) and never sleep or poll. `hc read <name> --lines 100` reads a screen, `hc send <name> \"…\"` steers it, `hc interrupt <name>` stops its turn.",
