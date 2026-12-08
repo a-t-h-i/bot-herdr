@@ -181,6 +181,11 @@ test("autonomous triage declines risky/oversized issue with comment+close and bl
   // Safe criteria only: check + qa, NEVER executable [command] from untrusted issue text
   assert.equal(plan.goal.criteria.some((c) => c.kind === "command"), false);
   assert.equal(plan.goal.criteria.filter((c) => c.kind === "qa").length, 2);
+  // The bundled plan rides on its own planning Task, so it lists as a thread
+  const planning = T.loadTask(dir, plan.task);
+  assert.equal(planning.stage, "planning");
+  assert.equal(planning.plan, plan.id);
+  assert.equal(P.loadPlan(dir, plan.id).task, planning.id);
 });
 
 test("screenshot capture stores artifact+preview, and finishIssuesTask gates on verification, opens PR for manual merge, and closes issues", async () => {

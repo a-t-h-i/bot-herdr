@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
-import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, bodyText, compactMarkerPath, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
+import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
 import * as K from "./lib/knowledge.mjs";
@@ -30,6 +30,7 @@ import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
 import * as SHIP from "./lib/ship.mjs";
 import * as WT from "./lib/workthread.mjs";
+import * as SCH from "./lib/scheduler.mjs";
 import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
@@ -82,6 +83,11 @@ Goals (long-horizon threads in their own worktree; ids g-YYYYMMDD-xxxx)
   bh goal milestone <id> add "<title> :: <done when>" | ready <n> --summary-file <file|-> | skip <n> --reason R
                                   ready runs the resolution gate on the milestone and queues it for bh ship
   bh goal wake <id> [--reason R] [--message M]
+  bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--summary-file <file|->]
+                                  (the Goal's lead) ends the cycle: cycles.jsonl, a cycle handover, the
+                                  failure count, sleep (or needsYou/paused); the lead exits after this turn
+  bh wake run [--once]            the wake scheduler (one per machine; DATA/wake.lock)
+  bh wake start                   starts the hidden bh-wake terminal unless one runs
   bh goal pause|resume|archive <id> [--reason R]   archive: lead stopped, worktree and branch gone, rollback ref kept
   bh goal status [<task>] [--json]           criteria verdicts, budget, ratchet checkpoint, next round
   bh goal verify [<task>] [--hypothesis H]   verify frozen DONE criteria, apply monotonic ratchet
@@ -278,6 +284,9 @@ function changeOne(M, owner, flags, words) {
 
 /** Who a command speaks for: BH_AGENT (a child says its name), else the terminal it runs in. */
 const actor = () => process.env.BH_AGENT || myAddress() || null;
+
+/** Whether `dir` is one of bot-herdr's worktrees (a task's, a child's or a ship integration), not the main checkout. */
+const inWorktree = (dir) => /[\\/]\.bot-herdr[\\/]worktrees[\\/]/.test(`${dir}/`);
 
 /**
  * Between tasks the Orchestrator's session is compacted: its agent terminal consumes this file
@@ -567,6 +576,75 @@ function goalWake(root, id, flags) {
   return woke;
 }
 
+const CHECKPOINT_RESULTS = ["progress", "no-progress", "failed", "blocked"];
+const CHECKPOINT_USAGE = 'bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--summary-file <file|->]';
+
+/**
+ * `bh goal checkpoint <id>`: the Goal's lead ends a cycle safely. It never kills a terminal: it
+ * leaves stop-after-turn.json, and the lead's agent exits once its reply and usage are logged.
+ */
+function goalCheckpoint(root, id, flags) {
+  refuseFor(["child", "panel", "review"], "bh goal checkpoint");
+  refuseWrongThread(id, "bh goal checkpoint");
+  const result = need(flagText(flags, "result"), CHECKPOINT_USAGE);
+  if (!CHECKPOINT_RESULTS.includes(result)) throw new UsageError(CHECKPOINT_USAGE);
+  const next = need(flagText(flags, "next"), CHECKPOINT_USAGE);
+  const summary = readSummary(flags);
+  if (summary.error) throw new Error(`--summary-file: ${summary.error}`);
+  loadGoal(root, id);
+  return G.withGoalClaim(root, id, () => recordCheckpoint(root, id, { result, next, summary: summary.text.trim() }));
+}
+
+/** The Goal after a cycle that ended with `result`: failure count, state, why, and the next interval wake. */
+function afterCycle(g, result, next, nowMs) {
+  const failures = result === "progress" ? 0 : result === "blocked" ? Number(g.consecutiveFailures ?? 0) : Number(g.consecutiveFailures ?? 0) + 1;
+  const max = Number(g.limits?.maxConsecutiveFailures ?? 0);
+  const tripped = max > 0 && failures >= max;
+  const state = tripped ? "paused" : result === "blocked" ? "needsYou" : "sleeping";
+  const every = state === "sleeping" && g.trigger?.kind === "interval" ? WT.parseDurationMs(g.trigger.every) : null;
+  const reason = tripped ? `${failures} failed cycles in a row` : result === "blocked" ? `blocked: ${next}` : null;
+  return { consecutiveFailures: failures, state, reason, breaker: tripped, nextWakeAt: every ? new Date(nowMs + every).toISOString() : null };
+}
+
+function recordCheckpoint(root, id, { result, next, summary }) {
+  const at = now();
+  const cycle = Number(WT.normalizeThread(T.loadTask(root, id)).goal.cycle ?? 0);
+  const entry = { cycle, at, result, next, summary };
+  appendJsonl(store(root, "tasks", id, "cycles.jsonl"), entry);
+  const saved = T.updateTask(root, id, (t) => {
+    const g = { ...WT.normalizeThread(t).goal, ...t.goal };
+    t.goal = { ...g, lastCycle: { cycle, at, result, next }, ...afterCycle(g, result, next, Date.parse(at)) };
+    t.stage = t.goal.state;
+    return t;
+  });
+  const handover = store(root, "threads", id, `handover-${cycle}.md`);
+  writeText(handover, buildHandover(root, { threadId: id, kind: "cycle", next }));
+  writeJson(store(root, "threads", id, "stop-after-turn.json"), { at, cycle, result, by: actor() });
+  const g = saved.goal;
+  return { id, cycle, result, state: g.state, reason: g.reason, consecutiveFailures: g.consecutiveFailures, nextWakeAt: g.nextWakeAt, handover };
+}
+
+/**
+ * After `bh answer`: a Goal held in needsYou by this question, with no other question open for it,
+ * runs again and is woken. Returns { id, woke } or null; never fails the answer.
+ */
+function answeredGoal(root, q) {
+  try {
+    if (!q.thread || !WT.THREAD_ID_RE.test(q.thread)) return null;
+    const task = T.loadTask(root, q.thread);
+    if (!WT.isGoalThread(task) || WT.normalizeThread(task).goal.state !== "needsYou") return null;
+    if (Q.openQuestions().some((x) => x.thread === q.thread && x.id !== q.id)) return null;
+    T.updateTask(root, task.id, (t) => {
+      t.goal = { ...WT.normalizeThread(t).goal, ...t.goal, state: "running", reason: null };
+      t.stage = "running";
+    });
+    const woke = WT.wakeThread(root, task.id, { handoverKind: "cycle", message: "[wake] The user answered your question: continue this cycle." });
+    return { id: task.id, woke: woke.woke };
+  } catch (e) {
+    return { id: q.thread, error: e.message };
+  }
+}
+
 /** The WorkThread `bh goal` subcommands; null when `sub` is a legacy one. */
 async function goalCli(root, sub, args, flags) {
   if (sub === "new") return out(flags, await goalNew(root, args, flags), (t) => [`${t.id}: ${t.title} (${t.goal.type} Goal${t.goal.milestones.length ? `, ${t.goal.milestones.length} milestone(s)` : ""})`, W.gitLine(t.git), t.lead ? `Its lead ${t.lead.name} started from .bot-herdr/threads/${t.id}/kickoff.md.` : t.leadError ? `Its lead did not start: ${t.leadError}` : ""].filter(Boolean).join("\n"));
@@ -576,6 +654,9 @@ async function goalCli(root, sub, args, flags) {
   if (sub === "archive") return out(flags, SHIP.archiveGoal(root, loadGoal(root, need(args[0], "bh goal archive <id>")).id), (x) => `Archived ${x.archived}.${x.rollback ? ` Its work is kept at ${x.rollback}.` : ""}`);
   return null;
 }
+
+/** One wake tick as a log line: what woke, tripped, reset or failed. */
+const wakeTickLine = (r) => [`${r.at}`, r.woke.length ? `woke ${r.woke.map((w) => `${w.id}#${w.cycle}`).join(", ")}` : "", r.tripped.length ? `held ${r.tripped.map((t) => `${t.id} (${t.state})`).join(", ")}` : "", r.errors.length ? `errors: ${r.errors.map((e) => e.error).join("; ")}` : ""].filter(Boolean).join(" · ");
 
 /** One inbox line: the task and entry, whose step, who reported, and where the report is. */
 const inboxLine = (e) => `${e.task} #${e.n}${e.step ? ` step ${e.step}` : ""} ${e.from ?? "someone"}: ${e.text} — ${e.file}`;
@@ -627,6 +708,18 @@ function resilienceStatus(root, flags) {
   return { config, cooldowns: RZ.readCooldowns(nowMs), activeFailovers: RZ.readFailovers(nowMs), task: state };
 }
 
+const GOAL_HELD = ["budgetCap", "needsYou", "paused"];
+
+/** Why a Goal's circuit breakers hold it (saved on the Goal), or "": its workers can't spawn then. */
+function goalHeld(root, task) {
+  if (!WT.isGoalThread(task)) return "";
+  WT.maybeResetDailyBudget(root, task);
+  const res = WT.checkGoalBreakers(root, task.id);
+  if (!res.ok) return `Goal ${task.id} is held (${res.state}): ${res.reason}.`;
+  const g = WT.normalizeThread(T.loadTask(root, task.id)).goal;
+  return GOAL_HELD.includes(g.state) ? `Goal ${task.id} is ${g.state}${g.reason ? `: ${g.reason}` : ""}.` : "";
+}
+
 /**
  * The engine's own limits on spawning: how many children may be open, how deep spawns may nest,
  * the task's budget, and git isolation in autonomous mode. Returns { ok, reason, depth }.
@@ -638,6 +731,8 @@ function guardSpawn(root, taskId, config = RZ.resilienceConfig(), { readOnly = f
   const task = taskId ? T.loadTask(root, taskId) : null;
   // `bh resilience pause` (and the status strip's Pause) stops the work where it stands.
   if (task?.status === "paused") return { ok: false, reason: `${task.id} is paused: resume it with bh task status ${task.id} active before starting another agent.` };
+  const held = goalHeld(root, task);
+  if (held) return { ok: false, reason: held };
   const limits = RZ.checkSpawnLimits(root, task, config, { depth });
   if (!limits.ok) return { ok: false, reason: limits.reason };
   if (task) {
@@ -1111,7 +1206,7 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity"]
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once"]
       // `bh goal new --on git-push,…` takes a value; elsewhere `--on` stays a bare switch (bh plan seat).
       .filter((name) => !(cmd === "goal" && name === "on"))
   );
@@ -1462,6 +1557,10 @@ async function main(argv) {
         const woke = sub === "resume" && (flags.wake || typeof flags.message === "string") ? goalWake(root, t.id, flags) : null;
         return out(flags, { ...t.goal, ...(woke ? { woke } : {}) }, () => `Goal ${t.id} is ${t.goal.state}${t.goal.status ? ` (${t.goal.status})` : ""} (task ${t.status}).`);
       }
+      if (sub === "checkpoint") {
+        const res = goalCheckpoint(root, need(args[0], CHECKPOINT_USAGE), flags);
+        return out(flags, res, (x) => `Cycle ${x.cycle} of ${x.id} checkpointed (${x.result}): ${x.state}${x.nextWakeAt ? `, next wake ${x.nextWakeAt}` : ""}${x.reason ? ` (${x.reason})` : ""}. This lead exits after this turn.`);
+      }
       if (sub === "progress") {
         const { runGoalProgressCli } = await import("./lib/goal-progress.mjs");
         return runGoalProgressCli({ root, task: args[0] ?? taskArg, flags, out });
@@ -1479,10 +1578,10 @@ async function main(argv) {
       }
       if (sub === "verify") {
         need(taskArg, "bh goal verify [<task>]");
-        const res = G.verifyGoal(root, taskArg, {
+        const res = G.withGoalClaim(root, taskArg, () => G.verifyGoal(root, taskArg, {
           hypothesis: typeof flags.hypothesis === "string" ? flags.hypothesis : "",
           noRevert: Boolean(flags["no-revert"]),
-        });
+        }));
         process.exitCode = res.verdict === "PASS" ? 0 : 1;
         return out(flags, res, (r) => [
           `Goal ${r.task} iter ${r.iteration}: ${r.verdict} (${r.passed.length}/${r.criteria.length} passed${r.pendingQa.length ? `, ${r.pendingQa.length} awaiting QA` : ""})${r.reverted ? ` — REVERTED to ${r.checkpointRef} (archived ${r.attemptRef})` : ""}`,
@@ -1531,7 +1630,7 @@ async function main(argv) {
         const res = G.rejectAmend(root, id, { reason: typeof flags.reason === "string" ? flags.reason : "" });
         return out(flags, res, () => `Rejected amendment on Goal ${id}; original DONE contract remains frozen.`);
       }
-      throw new UsageError("bh goal new|list|show|milestone|wake|pause|resume|archive|status|verify|log|progress|stop|recover|propose-amend|approve-amend|reject-amend");
+      throw new UsageError("bh goal new|list|show|milestone|wake|checkpoint|pause|resume|archive|status|verify|log|progress|stop|recover|propose-amend|approve-amend|reject-amend");
     }
 
     case "issues":
@@ -1787,6 +1886,7 @@ async function main(argv) {
       const { lint, targeted, full, command, ran, counts, anything, exit } = runChecks(cwd, base);
       const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, fallback: command || null, exit };
       if (task) T.recordCheck(root, task.id, receipt);
+      if (exit !== 0 && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
       if (flags.json) {
         console.log(JSON.stringify(receipt, null, 2));
         process.exit(exit);
@@ -1836,7 +1936,8 @@ async function main(argv) {
         convo.appendTurn(q.cwd || root, q.thread ?? "main", { role: "system", from: "Questions", text, tools: [], ref: q.id });
       } catch {}
       const r = team.hc(["send", q.from, text]);
-      return out(flags, { ok: r.code === 0, error: r.code === 0 ? null : (r.err || r.out).trim() }, (x) => (x.ok ? "Sent." : `Saved, but couldn't send: ${x.error}`));
+      const goal = answeredGoal(q.cwd || root, q);
+      return out(flags, { ok: r.code === 0, error: r.code === 0 ? null : (r.err || r.out).trim(), ...(goal ? { goal } : {}) }, (x) => (x.ok ? "Sent." : `Saved, but couldn't send: ${x.error}`));
     }
 
     case "answers":
@@ -2232,6 +2333,21 @@ async function main(argv) {
       const { runAgent } = await import("./lib/agent.mjs");
       const word = need(sub, 'bh agent <agent> [--mode lead|child|panel|review] [--name N] [--parent T] [--task T] [--step N] [--plan P] [--model M] [--effort E] [--depth N] [-- "<first message>"]');
       return runAgent({ word, mode: flags.mode ?? "lead", name: flags.name ?? null, parent: flags.parent ?? null, task: flags.task ?? null, step: flags.step ?? null, plan: flags.plan ?? null, model: flags.model ?? null, effort: flags.effort ?? null, depth: flags.depth ?? null, first: args.join(" "), thread: typeof flags.thread === "string" ? flags.thread : null });
+    }
+
+    case "wake": {
+      if (sub === "run") {
+        if (process.env.HC_TERMINAL_ID) team.hc(["label", process.env.HC_TERMINAL_ID, "bot-herdr.role=wake"]);
+        const stop = () => {
+          SCH.releaseWakeLock();
+          process.exit(0);
+        };
+        for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, stop);
+        const res = await SCH.runScheduler({ once: Boolean(flags.once), onTick: (r) => !flags.json && (r.woke.length || r.errors.length) && console.log(wakeTickLine(r)) });
+        return out(flags, res, (x) => (x.skipped ? `Not started: ${x.skipped}.` : `Wake scheduler stopped after ${x.ticks} tick(s).`));
+      }
+      if (sub === "start") return out(flags, SCH.startWakeDaemon(), (x) => (x.started ? `Started ${SCH.WAKE_NAME} (${x.address ?? "background"}).` : `${SCH.WAKE_NAME} is already ${x.reason}.`));
+      throw new UsageError("bh wake run [--once] | bh wake start");
     }
 
     case "say": {

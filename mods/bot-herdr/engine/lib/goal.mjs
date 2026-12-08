@@ -15,6 +15,7 @@ import * as W from "./workspace.mjs";
 import * as S from "./scripts.mjs";
 import * as RZ from "./resilience.mjs";
 import * as IM from "./improve.mjs";
+import { isGoalThread } from "./workthread.mjs";
 
 export const GOAL_STATUSES = ["running", "waiting", "paused", "reached", "stopped"];
 export const DEFAULT_MAX_SPEND_USD = 15;
@@ -702,7 +703,7 @@ export function verifyGoal(root, taskId, {
   timeoutMs = COMMAND_TIMEOUT_MS,
 } = {}) {
   const task = T.loadTask(root, taskId);
-  if (task.mode !== "goal" || !task.goal) throw new Error(`Task ${taskId} is not a Goal.`);
+  if (!isGoalThread(task) || !task.goal) throw new Error(`Task ${taskId} is not a Goal.`);
   const missing = W.missingWorktree(task);
   if (missing) throw new Error(missing);
 
@@ -1132,7 +1133,7 @@ export function rejectAmend(root, taskId, { reason = "" } = {}) {
  * on the exact current `changeHash(cwd)`, and the integrity audit is clean.
  */
 export function assertGoalDone(root, task, { git = W.runGit } = {}) {
-  if (task?.mode !== "goal") return { ok: true };
+  if (!isGoalThread(task)) return { ok: true };
   const missing = W.missingWorktree(task);
   if (missing) return { ok: false, reason: missing };
   const loaded = loadFrozenContract(task.id);
@@ -1361,7 +1362,7 @@ export function goalHandoff(root, taskId) {
   } catch {
     return "";
   }
-  if (task?.mode !== "goal" || !task.goal) return "";
+  if (!isGoalThread(task) || !task.goal) return "";
   const g = task.goal;
   const rows = (g.criteria ?? []).map((c) => `${c.verdict === "PASS" ? "✓" : c.verdict === "PENDING" ? "…" : "✗"} ${c.id} [${c.kind}] ${c.text}${c.verdict !== "PASS" && c.evidence ? ` — ${firstLine(c.evidence)}` : ""}`);
   const latest = T.iterations(root, taskId, { limit: 1 }).at(-1);

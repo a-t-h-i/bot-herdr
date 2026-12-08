@@ -294,13 +294,27 @@ function projectUsage(root) {
   return listDir(dir).filter((d) => d.isDirectory()).flatMap((d) => readJsonl(join(dir, d.name, "usage.jsonl")));
 }
 
-/** Today's spend across the fleet: the agent terminals' turns and the tasks' own, each turn once. */
-export function todaySpend(at = new Date(), root = null) {
-  const from = windowOf("today", at).from?.toISOString() ?? null;
-  const records = dedupe([
+/** Every turn recorded (the agent terminals' and the project's tasks'), each once; only `thread`'s when given. */
+function spendRecords(root, thread) {
+  const all = dedupe([
     ...listDir(join(DATA, "usage")).filter((d) => d.isFile() && d.name.endsWith(".jsonl")).flatMap((d) => readJsonl(join(DATA, "usage", d.name))),
     ...(root ? projectUsage(root) : []),
-  ]).filter((r) => r && (!from || String(r.at ?? "") >= from));
+  ]).filter(Boolean);
+  return thread ? all.filter((r) => r.thread === thread || r.task === thread) : all;
+}
+
+const spendOf = (window, records) => {
   const totals = usageTotals(records);
-  return { window: "today", turns: records.length, costUsd: totals.costUsd, tokens: totals.tokens, minutes: totals.minutes };
+  return { window, turns: records.length, costUsd: totals.costUsd, tokens: totals.tokens, minutes: totals.minutes };
+};
+
+/** Today's spend across the fleet (or one thread's): the agent terminals' turns and the tasks' own, each turn once. */
+export function todaySpend(at = new Date(), root = null, { thread = null } = {}) {
+  const from = windowOf("today", at).from?.toISOString() ?? null;
+  return spendOf("today", spendRecords(root, thread).filter((r) => !from || String(r.at ?? "") >= from));
+}
+
+/** All-time spend for the project (or one thread): the Goal total-spend breaker reads it. */
+export function totalSpend(root = null, { thread = null } = {}) {
+  return spendOf("all", spendRecords(root, thread));
 }

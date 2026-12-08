@@ -25,7 +25,7 @@ const run = (args, env) => {
   const r = spawnSync(process.execPath, [BH, ...args], { cwd: PROJECT, encoding: "utf8", env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: XDG, HC_TERMINAL_ID: "", BH_AGENT: "", PATH: "", ...env } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
-const bh = (...args) => run(args, {});
+const bh = (...args) => run(args, { BH_NO_BG_PROBE: "1" });
 const asAgent = (...args) => run(args, { HC_TERMINAL_ID: "t1" });
 const json = (...args) => JSON.parse(bh(...args, "--json").out);
 

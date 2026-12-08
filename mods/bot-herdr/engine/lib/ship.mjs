@@ -14,6 +14,7 @@ import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
 import { parseDurationMs, stopLead } from "./workthread.mjs";
+import { writeEvent } from "./scheduler.mjs";
 import { tail } from "../scripts/lib/common.mjs";
 
 export const SHIP_STATES = ["ready", "shipping", "shipped", "reopened", "failed"];
@@ -248,6 +249,7 @@ function integrate(root, task, main, runCheck) {
   const check = runCheck ? runCheck(path, main) : defaultCheck(path, main);
   if (Number(check?.exit ?? 1) !== 0) {
     dropWorktree(root, path);
+    writeEvent(root, "test-fail", { source: "bh ship", thread: task.id, branch: main, out: tail(String(check?.out ?? ""), 20) });
     return { ok: false, reopen: true, reason: `The post-merge bh check failed on ${main}:\n${tail(String(check?.out ?? ""), 40)}` };
   }
   const head = gitOut(path, ["rev-parse", "HEAD"]);

@@ -142,7 +142,7 @@ function tailLines(root, thread, sinceTurn) {
 
 function nextLine(kind, task, next) {
   if (kind === "kickoff") return "Plan the steps.";
-  if (kind === "cycle") return String(next ?? "").trim() || "Continue next cycle.";
+  if (kind === "cycle") return String(next ?? task?.goal?.lastCycle?.next ?? "").trim() || "Continue next cycle.";
   const open = (task?.steps ?? []).find((s) => s.status !== "done" && s.status !== "skipped");
   return open ? `Step ${open.n}: ${open.title} (${open.status}).` : "Review and resolve.";
 }

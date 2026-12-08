@@ -27,7 +27,7 @@ import { HEADLESS, agentUser, asRoot, compactSession, headless, interactive, lau
 import { classifyFailure } from "./failures.mjs";
 import { cooldownKey, dirtyTreeHandoff, fallbackPlan, isCooledDown, pickFallback, readCooldowns, recordCooldown, recordFailover, resilienceConfig } from "./resilience.mjs";
 import * as Q from "./ask.mjs";
-import * as G from "./goal.mjs";
+import { contextWindowFor, isGoalThread } from "./workthread.mjs";
 
 export { accessOf };
 
@@ -268,6 +268,10 @@ export function roleFor(mode, agent) {
   return mode === "lead" && agent.lead ? "main" : "child";
 }
 
+/** The share of the model's context window one turn's input may fill before a thread lead rotates. */
+export const ROTATE_AT = 0.65;
+const CONTEXT_FULL = "Context is 65% full: finish this step, then run bh goal checkpoint.";
+
 // Input that is not the user's own words: a child's report, a brief update, Main's notices, answers (logged by bh answer).
 const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake |The user answered your questions)/;
 
@@ -310,6 +314,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   // This turn's tool calls as one-line refs (the newest 20), and queued input that is not the user's.
   let turnTools = [];
   const machine = new Set();
+  // A Task lead's rotation handover, waiting to open the next turn.
+  let pendingHandover = "";
 
   /** One turn in this thread's conversation log; best effort, it never fails a turn. */
   function logTurn(entry) {
@@ -613,7 +619,9 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     // updates are counted from only moves on a turn that ended well (below).
     if (!state.session && !acp.current) writeBrief();
     const update = state.seen ? briefUpdate(state.seen) : firstUpdate();
-    let prompt = [carried, update, text].filter(Boolean).join("\n\n");
+    const rotated = pendingHandover;
+    pendingHandover = "";
+    let prompt = [carried, rotated, update, text].filter(Boolean).join("\n\n");
     const notes = [];
     const config = resilienceConfig();
     const visited = new Set();
@@ -653,6 +661,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       if (r.text && r.text !== shown) say(`\n${stripUnsafeEscapes(r.text.trim())}\n`);
       if (!exhausted) {
         finish(r, text, notes);
+        if (!r.error && !r.cancelled) rotateIfFull(usage);
+        stopIfAsked();
         return { asked: Boolean(r.asked), cancelled: Boolean(r.cancelled), error: r.error ?? null, held: false, resetAt: null };
       }
 
@@ -661,12 +671,68 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       if (!plan) {
         const skipped = hops >= maxHops ? [] : (fallbackPlan({ agent, current: here(), config, known, cooldowns: readCooldowns(), visited })?.skipped ?? []);
         finish(held(r, failure, skipped), text, notes);
+        stopIfAsked();
         return { asked: false, cancelled: false, error: null, held: true, resetAt: failure.resetAt ?? null };
       }
       hops++;
       retrySession = plan.sameHarness ? r.session ?? retrySession : null;
       prompt = applyFallback(plan, { prompt, lastReply: r.text, reason: failure.reason, failure, notes, visited });
     }
+  }
+
+  /** The thread's record, or null (Main, or a thread that is gone). */
+  function threadRecord() {
+    if (!effectiveThread || effectiveThread === "main") return null;
+    try {
+      return T.loadTask(root, effectiveThread);
+    } catch {
+      return null;
+    }
+  }
+
+  /** A Task lead's conversation starts over in place: the next turn opens with a rotation handover. */
+  function rotateInPlace() {
+    pendingHandover = buildHandover(root, { threadId: effectiveThread, kind: "rotation" });
+    acp.current?.close();
+    acp.current = null;
+    const sessions = { ...(state.sessions ?? {}) };
+    delete sessions[agent.harness];
+    state = { ...state, session: null, sessions };
+    save();
+    say(`${DIM}Context is ${Math.round(ROTATE_AT * 100)}% full: the next turn starts a new conversation from a rotation handover.${OFF}`);
+  }
+
+  /**
+   * After a thread lead's turn (its reply and usage already logged): at 65% of the model's context
+   * window a Goal lead is told once to checkpoint; a Task lead rotates in place. No process is killed.
+   */
+  function rotateIfFull(usage) {
+    if (effectiveRole !== "sub") return;
+    const turnInput = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+    if (turnInput / contextWindowFor(agent.model) < ROTATE_AT) return;
+    const rec = threadRecord();
+    if (!rec) return;
+    if (!isGoalThread(rec)) return rotateInPlace();
+    if (contextWarned) return;
+    contextWarned = true;
+    machine.add(CONTEXT_FULL);
+    queue.push(CONTEXT_FULL);
+  }
+
+  /**
+   * `bh goal checkpoint` left stop-after-turn.json: this turn's reply and usage are logged, so the
+   * lead ends cleanly here (never mid-turn): the file goes, the thread forgets its lead, exit 0.
+   */
+  function stopIfAsked() {
+    if (!effectiveThread || effectiveThread === "main") return;
+    const file = store(root, "threads", effectiveThread, "stop-after-turn.json");
+    if (!exists(file)) return;
+    rmSync(file, { force: true });
+    try {
+      T.updateTask(root, effectiveThread, (t) => void (t.lead = null));
+    } catch {}
+    say(`${DIM}Cycle checkpointed: this lead stops here.${OFF}`);
+    quit();
   }
 
   function finish(r, input = "", notes = []) {
@@ -741,124 +807,17 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
 
   let busy = false;
   let turns = 0;
-  let goalWaitTimer = null;
-  let goalClaim = null;
-
-  function clearGoalWait() {
-    if (goalWaitTimer) {
-      clearTimeout(goalWaitTimer);
-      goalWaitTimer = null;
-    }
-  }
-
-  function releaseGoalDriver() {
-    if (!goalClaim) return;
-    try {
-      G.releaseGoalClaim(root, goalClaim.taskId, goalClaim.token);
-    } catch {}
-    goalClaim = null;
-  }
-
-  function scheduleGoalWait(taskId, waitUntil, reason) {
-    try {
-      G.setGoalState(root, taskId, "waiting", { waitUntil: waitUntil ?? null, reason: reason || "quota_wait" });
-    } catch {}
-    clearGoalWait();
-    const untilMs = waitUntil ? Date.parse(waitUntil) : 0;
-    const delayMs = untilMs > Date.now() ? Math.min(Math.max(5_000, untilMs - Date.now()), 30 * 60_000) : 5 * 60_000;
-    goalWaitTimer = setTimeout(() => {
-      goalWaitTimer = null;
-      try {
-        const check = G.next(root, { taskId });
-        if (check.wait) {
-          scheduleGoalWait(taskId, check.waitUntil, check.reason);
-          return;
-        }
-        if (check.continue && check.prompt) {
-          try {
-            G.setGoalState(root, taskId, "resume");
-          } catch {}
-          try {
-            writeJson(pendingCompact, { at: now(), project: root, kind: "goal", task: taskId, iteration: check.iteration, reason: `goal ${taskId} resumed after wait` });
-          } catch {}
-          machine.add(check.prompt.replace(/^\s*\n/, "").trimEnd());
-          enqueue(check.prompt);
-        }
-      } catch {}
-    }, delayMs);
-    goalWaitTimer.unref?.();
-    say(`${DIM}Goal ${taskId} waiting (${reason || "quota_wait"}); will check again in ${Math.round(delayMs / 1000)}s.${OFF}`);
-  }
-
-  function ensureGoalClaim(taskId) {
-    if (!taskId) return true;
-    if (goalClaim && goalClaim.taskId === taskId) return true;
-    releaseGoalDriver();
-    try {
-      goalClaim = G.acquireGoalClaim(root, taskId);
-      return true;
-    } catch (e) {
-      say(`${DIM}Goal ${taskId}: ${e.message}${OFF}`);
-      return false;
-    }
-  }
-
-  function maybeContinueGoal(lastTurn) {
-    if (mode !== "lead" || !agent.lead) return;
-    let currentGoal;
-    try {
-      const cur = T.currentTask(root);
-      currentGoal = cur?.mode === "goal" ? cur : null;
-    } catch {
-      return;
-    }
-    if (!currentGoal) return;
-    const stepPlan = G.next(root, { taskId: currentGoal.id, lastTurn });
-    if (stepPlan.wait) {
-      scheduleGoalWait(currentGoal.id, stepPlan.waitUntil, stepPlan.reason);
-      return;
-    }
-    if (stepPlan.pause) {
-      try {
-        G.setGoalState(root, currentGoal.id, "pause", { reason: stepPlan.reason });
-      } catch {}
-      say(`${DIM}Goal ${currentGoal.id} paused: ${stepPlan.reason}.${OFF}`);
-      return;
-    }
-    if (!stepPlan.continue || !stepPlan.prompt) return;
-    if (!ensureGoalClaim(stepPlan.task)) return;
-    // Continuously prune bloated knowledge between Goal rounds (best-effort)
-    try {
-      const bloated = knowledge.list(root).some((k) => k.chars > 7500);
-      if (bloated && typeof knowledge.foldAll === "function") knowledge.foldAll(root);
-    } catch {}
-    // Write compaction marker so the next round starts fresh with structured Goal Handoff
-    try {
-      writeJson(pendingCompact, { at: now(), project: root, kind: "goal", task: stepPlan.task, iteration: stepPlan.iteration, reason: `goal ${stepPlan.task} round ${stepPlan.iteration}` });
-    } catch {}
-    machine.add(stepPlan.prompt);
-    queue.push(stepPlan.prompt);
-  }
-
+  let contextWarned = false;
   async function drain() {
     if (busy) return;
     busy = true;
-    clearGoalWait();
     try {
-      if (mode === "lead" && agent.lead) {
-        try {
-          const cur = T.currentTask(root);
-          if (cur?.mode === "goal" && cur.status === "active" && cur.goal?.status === "running") ensureGoalClaim(cur.id);
-        } catch {}
-      }
       while (queue.length) {
         const next = queue.shift();
         if (!next.startsWith("/") && turns++) say(`${DIM}${"─".repeat(24)}${OFF}`);
-        const outcome = await handle(next);
-        if (!next.startsWith("/") && queue.length === 0) maybeContinueGoal(outcome);
+        await handle(next);
       }
     } finally {
-      releaseGoalDriver();
       busy = false;
       prompt();
     }
@@ -866,14 +825,12 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
 
   function enqueue(text) {
     if (!text.trim()) return prompt();
-    clearGoalWait();
     queue.push(text.replace(/^\s*\n/, "").trimEnd()); // a template's empty body leaves blank lines in front
     if (busy) say(`${DIM}(Queued: it goes after this turn.)${OFF}`);
     drain();
   }
 
   function cancel() {
-    clearGoalWait();
     if (running) {
       running.cancel();
       return true;
@@ -883,7 +840,6 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
 
   function quit() {
     cancel();
-    releaseGoalDriver();
     acp.current?.close();
     keysOff();
     status("idle");

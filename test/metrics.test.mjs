@@ -182,3 +182,22 @@ test("bh metrics (plain) prints — for unreported tokens and cost, and exits 0"
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^time-only \(time-only\): 1 min, 1 turns, — tokens, —, 0 tasks, 0 steps$/m);
 });
+
+test("todaySpend and totalSpend filter by thread (its own turns or its task's)", () => {
+  const dir = join(APP, "data", "bot-herdr", "usage");
+  mkdirSync(dir, { recursive: true });
+  const day = new Date(2026, 10, 25, 12);
+  const rows = [
+    { at: new Date(2026, 10, 25, 9).toISOString(), agent: "lead-a", thread: "g-20261125-aaa", costUsd: 1.5, input: 10 },
+    { at: new Date(2026, 10, 25, 10).toISOString(), agent: "dev-a", task: "g-20261125-aaa", thread: null, costUsd: 0.5, input: 5 },
+    { at: new Date(2026, 10, 24, 10).toISOString(), agent: "lead-a", thread: "g-20261125-aaa", costUsd: 2, input: 1 },
+    { at: new Date(2026, 10, 25, 11).toISOString(), agent: "lead-b", thread: "g-20261125-bbb", costUsd: 4, input: 1 },
+  ];
+  writeFileSync(join(dir, "spend.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  assert.equal(M.todaySpend(day, null, { thread: "g-20261125-aaa" }).costUsd, 2);
+  assert.equal(M.todaySpend(day, null, { thread: "g-20261125-aaa" }).turns, 2);
+  assert.equal(M.totalSpend(null, { thread: "g-20261125-aaa" }).costUsd, 4);
+  assert.equal(M.totalSpend(null, { thread: "g-20261125-bbb" }).costUsd, 4);
+  assert.equal(M.todaySpend(day, null, { thread: "g-none" }).costUsd, 0);
+  assert.equal(M.todaySpend(day).costUsd, 6);
+});

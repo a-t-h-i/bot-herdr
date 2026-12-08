@@ -15,6 +15,7 @@ import * as T from "./tasks.mjs";
 import * as W from "./workspace.mjs";
 import * as G from "./goal.mjs";
 import * as M from "./media.mjs";
+import * as WT from "./workthread.mjs";
 
 const ANSI_OSC = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g;
 const CTRL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
@@ -658,6 +659,9 @@ export async function bundleIssues(root, numbers, {
 
   P.writeDraft(plan, draft, { status: ready ? "ready" : "grilling", title: planTitle });
   if (plan.goal) plan.goal.maxSpendUsd = Number(maxSpendUsd) > 0 ? Number(maxSpendUsd) : G.DEFAULT_MAX_SPEND_USD;
+  // The bundled plan rides on its own planning Task, so it is a thread like any other plan.
+  const task = WT.createThread(root, { kind: "task", stage: "planning", plan: plan.id, title: plan.title, request: plan.idea });
+  plan.task = task.id;
   P.savePlan(root, plan);
   return plan;
 }

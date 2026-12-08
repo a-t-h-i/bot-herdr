@@ -11,7 +11,7 @@ import { todaySpend } from "./metrics.mjs";
 import { readyShipItems } from "./ship.mjs";
 import { compactNumber, liveTerminals, logSkipped, oneLine, listThreads } from "./thread.mjs";
 import * as T from "./tasks.mjs";
-import { breakerPaused, migratePlans } from "./workthread.mjs";
+import { breakerPaused, heartbeatText, migratePlans } from "./workthread.mjs";
 
 const asList = (value) => (Array.isArray(value) ? value : []);
 
@@ -135,13 +135,19 @@ function goalCounts(rows) {
 
 function activeGoal(row) {
   const state = goalNeedsYou(row) ? "needsYou" : row.state === "paused" ? "paused" : goalState(row);
-  return { id: row.id, title: row.title, state, heartbeat: state === "needsYou" && goalState(row) !== "budgetCap" ? "Needs you" : row.heartbeat || state };
+  return { id: row.id, title: row.title, state, heartbeat: state === "needsYou" && goalState(row) !== "budgetCap" && !row.breaker ? "Needs you" : row.heartbeat || state };
 }
 
-/** A Goal row with whether a circuit breaker paused it (the row itself does not say). */
-function withBreaker(root, row) {
+/**
+ * A Goal row with whether a circuit breaker paused it (the row itself does not say); a budgetCap
+ * Goal's heartbeat names what it spent today.
+ */
+function withBreaker(root, row, at) {
   try {
-    return { ...row, breaker: breakerPaused(T.loadTask(root, row.id)) };
+    const task = T.loadTask(root, row.id);
+    const capped = goalState(row) === "budgetCap";
+    const heartbeat = capped ? heartbeatText(task, { now: at, todayUsd: todaySpend(at, root, { thread: row.id }).costUsd }) : row.heartbeat;
+    return { ...row, heartbeat, breaker: breakerPaused(task) };
   } catch {
     return row;
   }
@@ -152,7 +158,7 @@ export function navData(root, { at = new Date(), terminals = null } = {}) {
   const millis = at.getTime();
   migratePlans(root);
   const { threads, skipped } = listThreads(root, { at: millis, terminals: terminals ?? liveTerminals() });
-  const goals = threads.filter(isGoal).map((row) => withBreaker(root, row));
+  const goals = threads.filter(isGoal).map((row) => withBreaker(root, row, at));
   const tasks = threads.filter((row) => !isGoal(row));
   const needs = rankNeeds([...threadNeeds(threads), ...reviewNeeds(threads), ...questionNeeds(openAskQuestions(root)), ...approvalNeeds(root), ...issueNeeds(root)]);
   const spend = todaySpend(at, root);

@@ -5,8 +5,9 @@
 // with every default filled, so older records keep working unchanged on disk.
 
 import { join } from "node:path";
-import { DATA, exists, now, readJson, store, withLock, writeJson } from "./core.mjs";
-import { canonicalProjectDir } from "./ask.mjs";
+import { DATA, ENGINE, exists, now, readJson, store, withLock, writeJson } from "./core.mjs";
+import { canonicalProjectDir, openQuestions as allOpenQuestions } from "./ask.mjs";
+import { todaySpend, totalSpend } from "./metrics.mjs";
 import * as T from "./tasks.mjs";
 import * as P from "./plans.mjs";
 import * as team from "./team.mjs";
@@ -275,6 +276,91 @@ export function breakerPaused(rec) {
   const t = normalizeThread(rec);
   if (t?.kind !== "goal" || t.goal.state !== "paused") return false;
   return Boolean(t.goal.breaker) || (t.goal.limits.maxConsecutiveFailures > 0 && t.goal.consecutiveFailures >= t.goal.limits.maxConsecutiveFailures);
+}
+
+// ── Context windows ──────────────────────────────────────────────────────────────────────
+
+export const DEFAULT_CONTEXT_WINDOW = 128000;
+
+/** The model's context window in tokens: the longest matching prefix in engine/context-windows.json, else its default. */
+export function contextWindowFor(model, table = readJson(join(ENGINE, "context-windows.json"), {}) ?? {}) {
+  const name = String(model ?? "").toLowerCase();
+  const prefix = Object.keys(table).filter((k) => k !== "default" && name.startsWith(k.toLowerCase())).sort((a, b) => b.length - a.length)[0];
+  const size = Number(prefix ? table[prefix] : table.default);
+  return size > 0 ? size : DEFAULT_CONTEXT_WINDOW;
+}
+
+// ── Hard circuit breakers ────────────────────────────────────────────────────────────────
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/** The local calendar day as YYYY-MM-DD: a daily budget cap lifts when it changes. */
+export function localYYYYMMDD(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+const usd = (n) => `$${Number(n ?? 0).toFixed(2)}`;
+
+/** What a Goal has spent today and in all, from every recorded turn on it. */
+function goalSpend(root, id, at) {
+  return { todayUsd: todaySpend(at, root, { thread: id }).costUsd ?? 0, totalUsd: totalSpend(root, { thread: id }).costUsd ?? 0 };
+}
+
+/** The first breaker the Goal trips, as the state it moves to (null when none trips). */
+function trippedBreaker(g, id, spend, at, questions) {
+  const { maxDailyUsd, maxSpendUsd, maxConsecutiveFailures, pauseOnAmbiguity } = g.limits;
+  if (maxDailyUsd > 0 && spend.todayUsd >= maxDailyUsd) return { state: "budgetCap", reason: `daily spend ${usd(spend.todayUsd)} reached ${usd(maxDailyUsd)}`, budgetCapDate: localYYYYMMDD(at) };
+  if (maxSpendUsd > 0 && spend.totalUsd >= maxSpendUsd) return { state: "budgetCap", reason: `total spend ${usd(spend.totalUsd)} reached ${usd(maxSpendUsd)}`, budgetCapDate: null };
+  if (maxConsecutiveFailures > 0 && g.consecutiveFailures >= maxConsecutiveFailures) return { state: "paused", reason: `${g.consecutiveFailures} failed cycles in a row`, breaker: true };
+  if (pauseOnAmbiguity !== false && questions().some((q) => q.thread === id)) return { state: "needsYou", reason: "an open question waits for your answer" };
+  return null;
+}
+
+const UNCHECKED = ["shipping", "resolved", "archived"];
+
+/** Writes a Goal state (and its fields) onto the record; returns the saved record. */
+function setGoalFields(root, id, fields) {
+  return T.updateTask(root, id, (t) => {
+    t.goal = { ...normalizeThread(t).goal, ...t.goal, ...fields };
+    t.stage = t.goal.state;
+    return t;
+  });
+}
+
+/**
+ * The four hard circuit breakers (daily spend, total spend, failures in a row, an open question):
+ * the first one tripped moves the Goal to budgetCap, breaker-paused or needsYou and is saved.
+ * Returns { ok, state, reason, todayUsd, totalUsd }; ok is false while a breaker holds the Goal.
+ */
+export function checkGoalBreakers(root, task, { now: at = new Date(), openQuestions = null } = {}) {
+  const rec = normalizeThread(typeof task === "string" ? T.loadTask(root, task) : task);
+  if (rec?.kind !== "goal") return { ok: true, state: null, reason: null, todayUsd: 0, totalUsd: 0 };
+  const g = rec.goal;
+  const spend = goalSpend(root, rec.id, at);
+  if (UNCHECKED.includes(g.state)) return { ok: true, state: g.state, reason: null, ...spend };
+  const questions = () => (Array.isArray(openQuestions) ? openQuestions : allOpenQuestions());
+  const trip = trippedBreaker(g, rec.id, spend, at, questions);
+  if (!trip) return { ok: true, state: g.state, reason: null, ...spend };
+  const same = g.state === trip.state && g.reason === trip.reason;
+  if (!same) setGoalFields(root, rec.id, { breaker: false, ...trip, trippedAt: now() });
+  return { ok: false, ...trip, ...spend };
+}
+
+/**
+ * A budgetCap Goal goes back to sleeping when its cap lifts: a new local day (a daily cap) or a cap
+ * the user raised above what it has spent, and never while the total cap still holds. Returns the
+ * saved record when it reset, else null.
+ */
+export function maybeResetDailyBudget(root, task, at = new Date()) {
+  const rec = normalizeThread(typeof task === "string" ? T.loadTask(root, task) : task);
+  if (rec?.kind !== "goal" || rec.goal.state !== "budgetCap") return null;
+  const { limits, budgetCapDate } = rec.goal;
+  const spend = goalSpend(root, rec.id, at);
+  const totalOk = !(limits.maxSpendUsd > 0) || spend.totalUsd < limits.maxSpendUsd;
+  const dailyOk = !(limits.maxDailyUsd > 0) || spend.todayUsd < limits.maxDailyUsd || (budgetCapDate && localYYYYMMDD(at) !== budgetCapDate);
+  if (!totalOk || !dailyOk) return null;
+  return setGoalFields(root, rec.id, { state: "sleeping", reason: null, budgetCapDate: null, nextWakeAt: null });
 }
 
 // ── Plans fold into planning Tasks ───────────────────────────────────────────────────────
