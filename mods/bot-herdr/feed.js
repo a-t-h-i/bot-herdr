@@ -336,9 +336,54 @@ export function linkFiles(markdown) {
 }
 
 export const TASK_LINK = "bh-task:";
-const TASK_ID = /\bt-\d{8}-[a-z0-9]{4}\b/g;
+/** A task id (t-20261120-n1rc) or a goal id (g-20261120-n1rc), anywhere in text. */
+const TASK_ID = /\b[tg]-\d{8}-[a-z0-9]{4}\b/g;
+/** Exactly one task or goal id. */
+export const THREAD_ID = /^[tg]-\d{8}-[a-z0-9]{4}$/;
 
-/** Markdown with every task id (t-20261120-n1rc) made a TASK_LINK; code and existing links are left alone. */
+/**
+ * Main's conversation (`threads/main/conversation.jsonl`) read for the feed: its system turns
+ * after turn `since`, none older than `floor` (ISO), as items. A turn naming a thread in `ref`
+ * is one launch card per thread (none for a thread in `launched`); a "Shipped …" turn is a quiet
+ * note. Returns the items, oldest first, and the last turn number read.
+ */
+export function mainItems(text, { since = 0, floor = null, launched = [] } = {}) {
+  const seen = new Set(launched);
+  const items = [];
+  let n = since;
+  for (const line of String(text ?? "").split("\n")) {
+    const t = parseTurn(line);
+    if (!t || t.n <= since) continue;
+    n = Math.max(n, t.n);
+    if (t.role !== "system" || (floor && String(t.at ?? "") < floor)) continue;
+    const words = String(t.text ?? "").trim();
+    const at = Date.parse(t.at) || Date.now();
+    if (words.startsWith("Shipped ")) items.push({ kind: "note", text: words, at });
+    else if (t.from !== "ship" && THREAD_ID.test(String(t.ref ?? "")) && !seen.has(t.ref)) {
+      seen.add(t.ref);
+      items.push({ kind: "launch", thread: t.ref, text: words, at });
+    }
+  }
+  return { items, n };
+}
+
+/** One numbered turn from a conversation line, or null. */
+function parseTurn(line) {
+  try {
+    const t = JSON.parse(line);
+    return t && Number.isInteger(t.n) ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A launch turn's title ("Started task t-…: Fix login. Its lead…" → "Fix login"); else its text. */
+export function launchTitle(text) {
+  const m = /^Started (?:task|goal) [tg]-\d{8}-[a-z0-9]{4}: ([\s\S]*?)\.(?: Its lead takes it from here\.)?$/.exec(String(text ?? "").trim());
+  return m ? m[1] : String(text ?? "").trim();
+}
+
+/** Markdown with every task or goal id (t-20261120-n1rc, g-20261120-n1rc) made a TASK_LINK; code and existing links are left alone. */
 export function linkTasks(markdown) {
   const parts = String(markdown ?? "").split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))/);
   return parts.map((part, i) => {
@@ -349,7 +394,7 @@ export function linkTasks(markdown) {
   }).join("");
 }
 
-/** The task id a TASK_LINK points at, or null for any other link. */
+/** The task or goal id a TASK_LINK points at, or null for any other link. */
 export const taskTarget = (url) => (String(url ?? "").startsWith(TASK_LINK) ? String(url).slice(TASK_LINK.length) : null);
 
 /**

@@ -8,19 +8,21 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, InputState, Input } from "gpui-base";
-import { terminals, spaces, focused, settings, shared, setShared, readTextFile, appHome, window as herdrWindow } from "herdr";
+import { terminals, spaces, focused, settings, shared, readTextFile, appHome, window as herdrWindow } from "herdr";
 import * as fs from "fs/promises";
-import { SIZE, ICON, TYPE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, GLYPH, MOTION, SCRIM, textWidth, agentInk, clickable, isLight, foldRegion } from "./look.js";
+import { SIZE, ICON, TYPE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, GLYPH, MOTION, SCRIM, textWidth, agentInk, clickable, isLight, foldRegion, keepPress, threadTone } from "./look.js";
 import { actionButton } from "./button.js";
 import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
-import { Composer, outboxDir, liveAgents } from "./composer.js";
+import { outboxDir, liveAgents } from "./composer.js";
+import { openComposer } from "./composers.js";
+import { focusTarget, mayFocus, setFocusTarget } from "./focus.js";
 import { isQuiet, quietStatus, findWait, clearWait, isWakeDaemon, filterWake } from "./live.js";
-import { FOCUS, OUTGOING, OPEN_TASK, activePage, openTerminal, showPage } from "./pages.js";
+import { OUTGOING, activePage, openTerminal, openThread } from "./pages.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
-  taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName,
+  taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName, mainItems, launchTitle,
 } from "./feed.js";
 import { openFile, openLink } from "./viewer.js";
 import { bh, projectDir } from "./bh.js";
@@ -55,7 +57,6 @@ function agentBadge(c, name, size = CONTROL) {
 const POLL_MS = 2500;
 let wakeBooted = false; // `bh wake start` runs once per app session, not per Chat view
 const OUTGOING_MS = 300; // how often messages sent from other pages are picked up while Chat is hidden
-const KID_LINES = 3; // a child report's first lines, folded
 const KID_BADGES = 4; // child badges on a folded row before "+n"
 
 const load = (key, fallback) => {
@@ -74,12 +75,11 @@ const save = (key, value) => {
 };
 
 /** The id of the newest entry, or null: the feed's cache changes with it. */
-/** A feed link: a task id opens that task on the Tasks page; any other link opens as before. */
+/** A feed link: a task or goal id opens its thread (Tasks or Goals); any other link opens as before. */
 function openFeedLink(url) {
   const id = taskTarget(url);
   if (!id) return openLink(url, projectDir());
-  setShared(OPEN_TASK, { id, at: Date.now() });
-  showPage("tasks");
+  openThread(id);
 }
 
 const lastId = (entries) => (entries?.length ? entries[entries.length - 1].id : null);
@@ -134,13 +134,10 @@ export function plainMarkdown(text) {
 
 /** Selectable pre-escaped markdown: a press selects (and Ctrl/Cmd+C copies) instead of reaching the feed. */
 const selectable = (id, md) => TextView.markdown(id, md).selectable(true);
-/** Keeps a press on text from the feed's handler, which would take focus and end the selection. */
-const keepPress = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
 
 // Per-entry pure text/markdown caches (WeakMap so pruned entries GC automatically).
 const replyCache = new WeakMap();
 const mineCache = new WeakMap();
-const kidCache = new WeakMap();
 const noteCache = new WeakMap();
 
 function replyParts(e) {
@@ -161,18 +158,6 @@ function mineView(e, inner) {
     const folded = fold(text, inner, (line) => textWidth(line, TYPE.md));
     cached = { text, inner, folded, openMd: null, closedMd: null };
     mineCache.set(e, cached);
-  }
-  return cached;
-}
-
-function kidView(k) {
-  const text = String(k.text ?? "");
-  let cached = kidCache.get(k);
-  if (!cached || cached.text !== text) {
-    const lines = text.split("\n");
-    const more = lines.length > KID_LINES;
-    cached = { text, more, shortText: more ? `${lines.slice(0, KID_LINES).join("\n")}…` : text, shortMd: null, fullMd: null };
-    kidCache.set(k, cached);
   }
   return cached;
 }
@@ -204,7 +189,8 @@ export class Chat {
     this.heights = new Map(); // heightKey(item) → its drawn height, gap included
     this.feedCache = null; // the last items(space) built: reused while the feed and who runs where hold
     this.handle = cx.focus_handle(); // holds the keyboard while the composer is folded
-    this.focusAt = shared(FOCUS) ?? 0;
+    this.focusAt = 0; // the focus target (focus.js) last acted on: a newer one may put the keyboard here
+    this.mainN = load("mainN", 0); // the last turn of Main's conversation read for launch cards
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
     this.lastPage = null;
     this.reading = false;
@@ -222,16 +208,18 @@ export class Chat {
     this.commenting = null; // the reply with its comment box open: { entry, edit: cid | null }
     this.commentBoxes = new Map(); // agent name → its comment box (a placeholder is fixed when made)
     this.typingCount = 0; // focused reply comment boxes (so view-local keys stand down)
-    this.composer = new Composer({
-      key: "main",
-      sent: (message, cx) => this.sent(message, cx),
-      acked: (id, info, cx) => this.acked(id, info, cx),
-      failed: (id, cx) => this.dropPending(id, cx),
-      relabel: (id, from, name, cx) => this.relabel(id, from, name, cx),
-      born: (address, name, space) => this.expect(address, name, space),
-      answered: (q, answers, cx, opts) => this.submit(q, answers, cx, opts),
+    this.composer = openComposer("main", cx, {
+      props,
+      hooks: {
+        sent: (message, cx) => this.sent(message, cx),
+        acked: (id, info, cx) => this.acked(id, info, cx),
+        failed: (id, cx) => this.dropPending(id, cx),
+        relabel: (id, from, name, cx) => this.relabel(id, from, name, cx),
+        born: (address, name, space) => this.expect(address, name, space),
+        answered: (q, answers, cx, opts) => this.submit(q, answers, cx, opts),
+        fold: () => this.handle.focus(), // Esc in the box: typing comes here while it is folded
+      },
     });
-    this.composer.init(props, cx);
     cx.spawn(async () => {
       try {
         await fs.mkdir(outboxDir(), { recursive: true });
@@ -241,11 +229,26 @@ export class Chat {
     });
     this.bootWake(cx);
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
-    cx.timer.every(OUTGOING_MS, (cx) => this.drainOutgoing(cx));
+    cx.timer.every(OUTGOING_MS, (cx) => {
+      this.watchFocus(cx);
+      this.drainOutgoing(cx);
+    });
     // The working line: one agent at a time, the next one's turn every few seconds; and a new
     // word when its 30 to 60 seconds are up.
     cx.timer.every(TURN_MS, (cx) => this.nextTurn(cx));
-    cx.timer.after(300, () => this.composer.focus());
+  }
+
+  /**
+   * A new focus target (a page shown, ctrl+shift+m): a tick later the composer takes the
+   * keyboard, only if Main Chat's box is still the target and no input in the feed holds it.
+   */
+  watchFocus(cx) {
+    const at = focusTarget().at;
+    if (!at || at === this.focusAt) return;
+    this.focusAt = at;
+    cx.timer.after(1, () => {
+      if (mayFocus("chat", "main")) this.composer.focus();
+    });
   }
 
   space() {
@@ -288,8 +291,16 @@ export class Chat {
     let box = this.commentBoxes.get(name);
     if (!box) {
       box = InputState.new({ placeholder: `Your comment. Enter sends it to ${name}` });
-      box.on("focus", () => { this.typingCount++; });
-      box.on("blur", () => { this.typingCount = Math.max(0, this.typingCount - 1); });
+      // While it holds the keyboard the focus target says so: nothing takes it back to the composer.
+      box.on("focus", () => {
+        this.typingCount++;
+        setFocusTarget({ route: "chat", threadId: "main", field: "input" });
+      });
+      box.on("blur", () => {
+        this.typingCount = Math.max(0, this.typingCount - 1);
+        const t = focusTarget();
+        if (t.route === "chat" && t.field === "input") setFocusTarget({ route: "chat", threadId: "main", field: "composer" });
+      });
       box.on("submit", (_e, cx) => this.sendComment(cx));
       this.commentBoxes.set(name, box);
     }
@@ -392,7 +403,7 @@ export class Chat {
           .bg(c.fill)
           .border_1()
           .border_color(c.edge)
-          .child(Input.new(this.commentBox(e.from?.name ?? "Agent")).w_full().h_full().text_size(TYPE.md).text_color(c.ink)),
+          .child(keepPress(Input.new(this.commentBox(e.from?.name ?? "Agent")).w_full().h_full().text_size(TYPE.md).text_color(c.ink))),
       )
       .child(this.link(c, `bh-e-c-cancel-${e.id}`, "Cancel", (_ev, cx) => {
         this.commenting = null;
@@ -524,6 +535,7 @@ export class Chat {
         // Read open questions before checking silent waits so an agent waiting on a question card
         // never triggers a bogus "finished without writing a reply" note.
         await this.readQuestions(cx);
+        await this.readMain(cx);
         for (const [address, wait] of Object.entries(this.waits)) {
           const agent = live.find((a) => a.address === address);
           const status = agent?.status ?? null;
@@ -589,6 +601,26 @@ export class Chat {
       for (const line of entries) this.addLogged(key, line, live, cx);
     }
     return new Set(names.map((n) => n.slice(0, -".jsonl".length)));
+  }
+
+  /**
+   * Main's conversation since the last read: a thread the team started becomes one launch card,
+   * a "Shipped …" turn a quiet note. Turns from before the chat began watching are history.
+   */
+  async readMain(cx) {
+    let text = "";
+    try {
+      text = (await readTextFile(`${projectDir()}/.bot-herdr/threads/main/conversation.jsonl`)) ?? "";
+    } catch {
+      return; // no conversation yet
+    }
+    const launched = this.entries.filter((e) => e.kind === "launch").map((e) => e.thread);
+    const { items, n } = mainItems(text, { since: this.mainN, floor: this.logFloor, launched });
+    if (n !== this.mainN) {
+      this.mainN = n;
+      save("mainN", n);
+    }
+    for (const item of items) this.add(item, cx);
   }
 
   /** One reply log's text, or "" when it cannot be read. */
@@ -683,9 +715,13 @@ export class Chat {
 
   // ── Drawing ────────────────────────────────────────────────────────────────────────────────
 
-  /** A press on the feed (or Esc while it holds the keyboard) folds the composer to its slim bar. */
+  /**
+   * A click on the feed folds the composer to its slim bar, unless an input holds the keyboard:
+   * the composer itself, or a box in the feed (the focus target's field "input").
+   */
   foldBox(cx) {
     if (this.commenting) return; // a comment box open takes the click
+    if (this.composer.focused || focusTarget().field === "input") return;
     this.composer.expanded = false; // the slim bar; a click on it or typing grows it back
     this.handle.focus(); // the text box is not drawn while folded: typing comes here
     cx.notify();
@@ -698,13 +734,12 @@ export class Chat {
 
   renderFrame(cx) {
     this.cx = cx; // mockups in replies start drawing as they are drawn
-    // Take the keyboard when asked (ctrl+shift+m, the Chat pill) or when this page comes up.
-    const stamp = shared(FOCUS) ?? 0;
+    // Take the keyboard when asked (ctrl+shift+m, the Chat pill) or when this page comes up: never
+    // here, but a tick later and only while Main Chat's box is the focus target (watchFocus).
     const page = activePage();
-    const returned = page === "chat" && this.lastPage !== "chat" && this.lastPage !== null;
-    if (stamp !== this.focusAt || returned) this.composer.focus();
-    this.focusAt = stamp;
+    if (page === "chat" && this.lastPage !== "chat" && this.lastPage !== null) this.focusAt = 0;
     this.lastPage = page;
+    this.watchFocus(cx);
     this.drainOutgoing(cx);
 
     const c = colors();
@@ -749,7 +784,9 @@ export class Chat {
     const up = this.back > 0 || this.px > 0;
     const working = this.workers(space, team);
     if (!working.length) this.drawnFx = null;
-    this.composer.questions = this.open.list;
+    // Main Chat's drawer holds Main's questions; a thread's are answered in its own pane. The
+    // sidebar's counts (readQuestions → publishCounts) still take them all.
+    this.composer.questions = this.open.list.filter((q) => q.thread == null || q.thread === "main");
     // A pane with nothing to draw (a suggestion list that matches nothing) dims nothing either.
     const pane = this.composer.paneShown() ? this.composer.paneNow() : null;
 
@@ -787,7 +824,7 @@ export class Chat {
           .overflow_hidden()
           .justify_end()
           .items_center()
-          .on_mouse_down("left", (_e, cx) => this.foldBox(cx)), "Conversation", (cx) => this.foldBox(cx))
+          .on_click((_e, cx) => this.foldBox(cx)), "Conversation")
           .on_scroll_wheel((e, cx) => this.scroll(e, view.total, cx))
           .when(view.total === 0, (el) => el.child(this.empty(c, width, team)))
           .when(view.total > 0, (el) =>
@@ -914,7 +951,11 @@ export class Chat {
   }
 
   entry(c, e, width, team = this.composer.roster(), toneFor = null) {
-    const el = e.kind === "me" ? this.mine(c, e, width, team, toneFor) : e.kind === "kids" ? this.kids(c, e) : e.kind === "agent" ? this.reply(c, e, width, team, toneFor) : this.note(c, e);
+    const el = e.kind === "me" ? this.mine(c, e, width, team, toneFor)
+      : e.kind === "kids" ? this.kids(c, e, width)
+      : e.kind === "agent" ? this.reply(c, e, width, team, toneFor)
+      : e.kind === "launch" ? this.launchCard(c, e)
+      : this.note(c, e);
     const arriving = this.arriving.has(e.id);
     const hKey = heightKey(e);
     // Measured for the pixel scroll: its height plus the column's gap.
@@ -1141,15 +1182,38 @@ export class Chat {
       .when(Boolean(e.address), (el) => el.child(this.link(c, `bh-open-${e.id}`, "Open terminal", () => openTerminal(e.address))));
   }
 
+  /**
+   * A thread the team started, from Main's conversation: one compact card, its title in its
+   * state's colour and a way to the thread. Nothing to type in it.
+   */
+  launchCard(c, e) {
+    const goal = String(e.thread ?? "").startsWith("g-");
+    return h_flex()
+      .id(`bh-e-${e.id}`)
+      .flex_none()
+      .gap(SPACE[3])
+      .items_center()
+      .px(SPACE[3])
+      .py(SPACE[2])
+      .rounded(SIZE.nested)
+      .bg(c.fill)
+      .border_1()
+      .border_color(c.edge)
+      .accessibility_label(`${goal ? "Goal" : "Task"} started: ${launchTitle(e.text)}`)
+      .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).font_semibold().text_color(threadTone(c, "working")).child(launchTitle(e.text)))
+      .child(div().flex_none().text_size(TYPE.xs).text_color(c.faint).child(`${goal ? "Goal" : "Task"} · started ${clock(e.at)}`))
+      .child(this.link(c, `bh-launch-open-${e.id}`, "Open thread →", () => openThread(e.thread)));
+  }
+
   /** A run of child replies folded into one row: whose they were, how many, and a click that opens them. */
-  kids(c, e) {
+  kids(c, e, width = SIZE.maxWidth) {
     const open = this.kidsOpen.has(e.id);
     return v_flex()
       .id(`bh-e-${e.id}`)
       .flex_none()
       .gap(SPACE[3])
       .child(this.kidsHead(c, e, open))
-      .child(this.kidsBody(c, e, open));
+      .child(this.kidsBody(c, e, open, width));
   }
 
   /** The folded row: the children's badges and names, how many reports, and the chevron. */
@@ -1177,8 +1241,8 @@ export class Chat {
     );
   }
 
-  /** The group's reports, in a box whose height grows to what they measured and folds to nothing. */
-  kidsBody(c, e, open) {
+  /** The group's replies, whole, in a box whose height grows to what they measured and folds to nothing. */
+  kidsBody(c, e, open, width = SIZE.maxWidth) {
     const hKey = heightKey(e);
     return div()
       .overflow_hidden()
@@ -1188,10 +1252,10 @@ export class Chat {
       .transition("opacity", MOTION.row)
       .child(v_flex()
         .id(`bh-kids-body-${e.id}`)
-        .gap(SPACE[3])
+        .gap(SPACE[4])
         .pl(SPACE[4])
         .on_size_change((size, cx) => this.measureKids(hKey, size, cx))
-        .children(e.children.map((k) => this.kidReport(c, k))));
+        .children(e.children.map((k) => this.kidReport(c, k, width - SPACE[4]))));
   }
 
   /** Records a group's drawn height, so opening it starts from the size it ends at. */
@@ -1208,32 +1272,31 @@ export class Chat {
     cx.notify();
   }
 
-  /** One child's report in an opened group: who, when, its first lines and Show all. */
-  kidReport(c, k) {
-    const kv = kidView(k);
-    const open = this.unfolded.has(k.id);
-    const md = open || !kv.more
-      ? (kv.fullMd ??= linkTasks(linkFiles(kv.text)))
-      : (kv.shortMd ??= linkTasks(linkFiles(kv.shortText)));
-    return v_flex()
+  /**
+   * One child's reply in an opened group, whole as the lead's replies are: who and when, its
+   * Markdown with task and file links, its mockups, and a way to its terminal. Presses on it stay
+   * in it, so selecting text never folds the composer.
+   */
+  kidReport(c, k, width = SIZE.maxWidth) {
+    const { parts, pics } = replyParts(k);
+    const name = k.from?.name ?? "Agent";
+    return keepPress(v_flex())
       .id(`bh-kid-${k.id}`)
       .flex_none()
-      .gap(SPACE[1])
+      .gap(SPACE[2])
       .child(h_flex().gap(SPACE[3]).items_center()
-        .child(div().text_size(TYPE.sm).font_semibold().text_color(agentInk(c, k.from?.name ?? "Agent")).child(k.from?.name ?? "Agent"))
-        .child(div().text_size(TYPE.xs).text_color(c.faint).child(clock(k.at))))
-      .child(div().text_size(TYPE.sm).line_height(`${LINE.sm}px`)
-        .child(TextView.markdown(`bh-kid-md-${k.id}-${open ? "o" : "c"}`, md).selectable(true).on_link_click(openFeedLink)))
-      .when(kv.more, (el) => el.child(
-        actionButton(c, `bh-kid-more-${k.id}`, open ? "Show less" : "Show all", (_ev, cx) => this.showKidFull(k.id, cx), { tone: "quiet" }).self_start(),
-      ));
-  }
-
-  /** A child report whole, or folded back to its first lines. */
-  showKidFull(id, cx) {
-    if (this.unfolded.has(id)) this.unfolded.delete(id);
-    else this.unfolded.add(id);
-    cx.notify();
+        .child(div().text_size(TYPE.sm).font_semibold().text_color(agentInk(c, name)).child(name))
+        .child(div().text_size(TYPE.xs).text_color(c.faint).child(clock(k.at)))
+        .child(div().flex_1())
+        .when(Boolean(k.from?.address), (el) => el.child(this.link(c, `bh-kid-open-${k.id}`, "Open terminal", () => openTerminal(k.from.address)))))
+      .child(v_flex()
+        .max_w(600)
+        .gap(SPACE[3])
+        .text_size(TYPE.md)
+        .line_height(`${LINE.md}px`)
+        .children(parts.map((p, i) => (p.kind === "md"
+          ? TextView.markdown(`bh-kid-md-${k.id}-${i}`, p.linked).selectable(true).on_link_click(openFeedLink)
+          : this.picture(c, k, p, pics.indexOf(p), pics, width)))));
   }
 
   /** A reply's quiet action: always readable, and fully lit while its reply is under the pointer or the keyboard. */

@@ -53,6 +53,7 @@ const AGENT_HUES = { dev: "#5b8def", design: "#d6825a", qa: "#3fa877", research:
 export const COMMAND_HUES = {
   task: "#5b8def",
   plan: "#a47bd6",
+  goal: "#c4973b",
   new: "#3fa877",
   settings: "#8b9099",
   all: "#d29a3c",
@@ -355,15 +356,16 @@ export function activates(el, run) {
 }
 
 /**
- * A scrolling conversation a press folds the composer under: it is a tab stop too, named for a
- * screen reader, and Esc while it holds the keyboard folds the box as the press does.
+ * A scrolling conversation a press folds the composer under, named for a screen reader. It is no
+ * tab stop: taking the keyboard would pull it out of an input inside it. Esc folds from the
+ * composer's own keys (composer.js); `_fold` is kept so callers need not change.
  */
-export function foldRegion(el, label, fold) {
-  return el.tab_index(0).role("log").accessibility_label(label).on_key_down((e, cx) => {
-    if (String(e?.key ?? "").toLowerCase() !== "escape") return;
-    fold(cx);
-  });
+export function foldRegion(el, label, _fold = null) {
+  return el.role("log").accessibility_label(label);
 }
+
+/** Keeps a press inside a scrolling region from reaching it: an input or selectable text keeps the keyboard. */
+export const keepPress = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
 
 /** A control's whole answer to the pointer and the keyboard: hover, press and focus. */
 export function clickable(el, c, id, { fill = null, edge = false } = {}) {

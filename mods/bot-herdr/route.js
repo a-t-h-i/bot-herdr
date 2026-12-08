@@ -9,6 +9,7 @@ import { COMMAND_HUES } from "./look.js";
 export const COMMANDS = [
   { name: "task", hint: "Hand this to the team as a task", color: COMMAND_HUES.task },
   { name: "plan", hint: "Plan this with the team before building", color: COMMAND_HUES.plan },
+  { name: "goal", hint: "Start a persistent goal with milestones", color: COMMAND_HUES.goal },
   { name: "new", hint: "Start an agent with this message", color: COMMAND_HUES.new },
   { name: "settings", hint: "Set up agents: harness, model and effort", color: COMMAND_HUES.settings },
   { name: "all", hint: "Send to every agent in this space", color: COMMAND_HUES.all },
@@ -182,9 +183,9 @@ export function plan(content, ctx) {
     if (!text) return { error: "Type a question after /bh-info" };
     return { steps: [{ do: "knowledge", question: text }] };
   }
-  // /task and /plan go to the Orchestrator (or whoever is named) marked, so it takes that track.
-  if (command === "task" || command === "plan") {
-    if (!text) return { error: `Say what to ${command} after /${command}.` };
+  // /task, /plan and /goal go to the Orchestrator (or whoever is named) marked, so it takes that track.
+  if (command === "task" || command === "plan" || command === "goal") {
+    if (!text) return { error: command === "goal" ? "Say what the goal is after /goal." : `Say what to ${command} after /${command}.` };
     text = `[${command}] ${text}`;
   }
 

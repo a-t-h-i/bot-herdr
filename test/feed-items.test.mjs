@@ -233,3 +233,88 @@ test("feed groups: nothing to fold comes back as it was", () => {
   assert.deepEqual(groupChildren([], child), []);
   assert.deepEqual(groupChildren(null, child), []);
 });
+
+// ── Main Chat launch cards, Shipped notes, goal links and whole child replies (Phase 4.5) ──────
+
+const { mainItems, launchTitle, linkTasks, taskTarget, TASK_LINK } = await import("../mods/bot-herdr/feed.js");
+const chatSrc = () => readFileSync(`${MODS}/chat.js`, "utf8");
+const turn = (n, fields) => JSON.stringify({ n, at: `2026-12-08T10:0${n}:00.000Z`, role: "system", from: "bot-herdr", text: "", tools: [], ref: null, ...fields });
+
+test("Main's system turns: one launch card per thread, deduped; Shipped turns are quiet notes; history stays out", () => {
+  const convo = [
+    turn(1, { text: "Started task t-20261208-aaaa: Old work. Its lead takes it from here.", ref: "t-20261208-aaaa", at: "2026-12-01T00:00:00.000Z" }),
+    turn(2, { role: "user", from: "You", text: "build it" }),
+    turn(3, { text: "Started task t-20261208-bbbb: Fix login. Its lead takes it from here.", ref: "t-20261208-bbbb" }),
+    turn(4, { text: "Started task t-20261208-bbbb: Fix login. Its lead takes it from here.", ref: "t-20261208-bbbb" }),
+    turn(5, { from: "Questions", text: "Design asks: which colour?", ref: "q-20261208-zzzz" }),
+    turn(6, { from: "ship", text: "Shipped Fix login: 3 files, +40 −2.", ref: "t-20261208-bbbb" }),
+    turn(7, { text: "Started goal g-20261208-cccc: Faster builds.", ref: "g-20261208-cccc" }),
+    "not json",
+  ].join("\n");
+  const floor = "2026-12-08T00:00:00.000Z";
+  const { items, n } = mainItems(convo, { since: 0, floor });
+  assert.equal(n, 7);
+  assert.deepEqual(items.map((i) => [i.kind, i.thread ?? null, i.text]), [
+    ["launch", "t-20261208-bbbb", "Started task t-20261208-bbbb: Fix login. Its lead takes it from here."],
+    ["note", null, "Shipped Fix login: 3 files, +40 −2."],
+    ["launch", "g-20261208-cccc", "Started goal g-20261208-cccc: Faster builds."],
+  ]);
+  assert.ok(items.every((i) => Number.isFinite(i.at)));
+  // Read again from the cursor: nothing new. A thread already in the feed gets no second card.
+  assert.deepEqual(mainItems(convo, { since: n, floor }).items, []);
+  assert.deepEqual(mainItems(convo, { since: 2, floor, launched: ["t-20261208-bbbb"] }).items.map((i) => i.thread ?? i.kind), ["note", "g-20261208-cccc"]);
+  assert.deepEqual(mainItems("", { since: 3 }), { items: [], n: 3 });
+  assert.equal(launchTitle("Started task t-20261208-bbbb: Fix login. Its lead takes it from here."), "Fix login");
+  assert.equal(launchTitle("Started goal g-20261208-cccc: Faster builds."), "Faster builds");
+  assert.equal(launchTitle("Something else"), "Something else");
+});
+
+test("Chat polls Main's conversation into launch cards: compact, no inputs, Open thread → the thread", () => {
+  const src = chatSrc();
+  assert.match(src, /await this\.readMain\(cx\);/);
+  const read = src.slice(src.indexOf("  async readMain(cx) {"), src.indexOf("  /** One reply log's text"));
+  assert.match(read, /\.bot-herdr\/threads\/main\/conversation\.jsonl/);
+  assert.match(read, /this\.entries\.filter\(\(e\) => e\.kind === "launch"\)\.map\(\(e\) => e\.thread\)/);
+  assert.match(read, /mainItems\(text, \{ since: this\.mainN, floor: this\.logFloor, launched \}\)/);
+  assert.match(src, /e\.kind === "launch" \? this\.launchCard\(c, e\)/);
+  const card = src.slice(src.indexOf("  launchCard(c, e) {"), src.indexOf("  kids(c, e, width"));
+  assert.match(card, /\.rounded\(SIZE\.nested\)/);
+  assert.match(card, /\.bg\(c\.fill\)/);
+  assert.match(card, /\.border_1\(\)\s*\.border_color\(c\.edge\)/);
+  assert.match(card, /threadTone\(c, "working"\)/);
+  assert.match(card, /"Open thread →", \(\) => openThread\(e\.thread\)/);
+  assert.doesNotMatch(card, /Input|Textarea/);
+});
+
+test("goal ids link like task ids, and a feed link opens either thread", () => {
+  const md = linkTasks("See t-20261208-abcd and g-20261208-wxyz, not `g-20261208-code`.");
+  assert.match(md, /\[t-20261208-abcd\]\(bh-task:t-20261208-abcd\)/);
+  assert.match(md, /\[g-20261208-wxyz\]\(bh-task:g-20261208-wxyz\)/);
+  assert.match(md, /`g-20261208-code`/);
+  assert.doesNotMatch(md, /\[g-20261208-code\]/);
+  assert.equal(taskTarget(`${TASK_LINK}g-20261208-wxyz`), "g-20261208-wxyz");
+  const src = chatSrc();
+  const open = src.slice(src.indexOf("function openFeedLink(url) {"), src.indexOf("const lastId"));
+  assert.match(open, /openThread\(id\);/);
+  assert.doesNotMatch(src, /OPEN_TASK/);
+});
+
+test("child threads open to their whole replies: Markdown, links, mockups and their terminal, no Show all", () => {
+  const src = chatSrc();
+  assert.doesNotMatch(src, /KID_LINES|Show all|showKidFull|kidView/);
+  const report = src.slice(src.indexOf("  kidReport(c, k, width"), src.indexOf("  /** A reply's quiet action"));
+  assert.match(report, /const \{ parts, pics \} = replyParts\(k\);/);
+  assert.match(report, /return keepPress\(v_flex\(\)\)/);
+  assert.match(report, /TextView\.markdown\(`bh-kid-md-\$\{k\.id\}-\$\{i\}`, p\.linked\)\.selectable\(true\)\.on_link_click\(openFeedLink\)/);
+  assert.match(report, /this\.picture\(c, k, p, pics\.indexOf\(p\), pics, width\)/);
+  assert.match(report, /"Open terminal", \(\) => openTerminal\(k\.from\.address\)/);
+  const body = src.slice(src.indexOf("  kidsBody(c, e, open, width"), src.indexOf("  /** Records a group's drawn height"));
+  assert.match(body, /\.on_size_change\(\(size, cx\) => this\.measureKids\(hKey, size, cx\)\)/);
+  assert.match(body, /this\.kidReport\(c, k, width - SPACE\[4\]\)/);
+});
+
+test("Main Chat's drawer shows Main's questions only; the sidebar still counts them all", () => {
+  const src = chatSrc();
+  assert.match(src, /this\.composer\.questions = this\.open\.list\.filter\(\(q\) => q\.thread == null \|\| q\.thread === "main"\);/);
+  assert.match(src, /publishCounts\(this\.open\.list\);/);
+});

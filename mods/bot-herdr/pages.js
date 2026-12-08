@@ -4,6 +4,7 @@
 // reached from now. Pure helpers plus the calls that switch, shared by every view.
 
 import { layout, run, shared, setShared } from "herdr";
+import { setFocusTarget } from "./focus.js";
 
 export const STACK = "pages";
 /** The outer stack: the five destinations, or herdr's own terminals. */
@@ -36,16 +37,12 @@ const WHERE = {
 
 /** The sub-tab open inside a destination: { library: "issues", settings: "usage" }. */
 export const SUB = "bot-herdr.sub";
-/** Set (to the time) when a view wants the composer to take the keyboard. */
-export const FOCUS = "bot-herdr.focus";
 /** Set (to the time) when we change herdr's focus ourselves, so the switch stays on Threads. */
 export const HOLD = "bot-herdr.hold";
 /** A message another page wants sent the chat's way ({ text, at }): the composer sends it. */
 export const OUTGOING = "bot-herdr.outgoing";
 /** A task to show open on its thread: { id, at } (the chat's task widget sets it). */
 export const OPEN_TASK = "bot-herdr.open-task";
-/** The thread Threads should open: { id, at }; the id "orchestrator" is the Orchestrator's chat. */
-export const OPEN_THREAD = "bot-herdr.open-thread";
 /** The task or goal Tasks or Goals should open: { kind: "task" | "goal", id, at }; a null id is the list. */
 export const OPEN_WORK = "bot-herdr.open-work";
 /** Each known thread's kind, { [id]: "task" | "goal" }, cached by the work pages so openThread can route. */
@@ -107,7 +104,8 @@ export function viewShown(id, root = layout()) {
 }
 
 /**
- * Shows a destination, or the view that used to be one: "chat" puts the keyboard in its composer,
+ * Shows a destination, or the view that used to be one, and names it the focus target (focus.js):
+ * "chat" puts the keyboard in its composer,
  * "terminals" shows herdr's panes, "plans" and "threads" Tasks, "issues" Library › Issues,
  * "metrics" Settings › Usage.
  */
@@ -122,7 +120,7 @@ export function showPage(id) {
   if (sub) setSub(dest, sub);
   run("layout.select", { stack: STAGE, child: STACK });
   run("layout.select", { stack: STACK, child: dest });
-  if (id === "chat") setShared(FOCUS, Date.now());
+  setFocusTarget({ route: dest, threadId: dest === "chat" ? "main" : null, field: "composer" });
 }
 
 /** Settings, on one of its sections ("agents", "general", "usage", "resilience", "harnesses"). */
@@ -136,16 +134,18 @@ export function openWork(kind, id) {
   const k = kind === "goal" ? "goal" : "task";
   setShared(OPEN_WORK, { kind: k, id: id ? String(id) : null, at: Date.now() });
   showPage(k === "goal" ? "goals" : "tasks");
+  setFocusTarget({ route: k === "goal" ? "goals" : "tasks", threadId: id ? String(id) : null, field: "composer" });
 }
 
 /**
  * Opens a thread on its work page. The kind comes from what the work pages last listed, not the
- * id's prefix (a plan task can turn into a goal); unknown ids open on Tasks.
+ * id's prefix (a plan task can turn into a goal); an id not listed yet opens a goal (g-…) on
+ * Goals and anything else on Tasks.
  */
 export function openThread(id, kind = null) {
   const kinds = /** @type {Record<string, string> | null} */ (shared(THREAD_KINDS));
   const known = id && kinds && typeof kinds === "object" ? kinds[String(id)] : null;
-  openWork(kind ?? known ?? "task", id);
+  openWork(kind ?? known ?? (String(id ?? "").startsWith("g-") ? "goal" : "task"), id);
 }
 
 /** The thread Threads has open now: "orchestrator" for the chat, an id, or null for the list. */

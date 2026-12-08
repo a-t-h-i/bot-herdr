@@ -197,3 +197,11 @@ test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of i
   assert.match(live, /filterWake\(/);
   assert.match(live, /isWakeDaemon\(t\)/);
 });
+
+test("focus: Chat's render only watches the focus target; the box is focused a tick later, never while drawn", () => {
+  const chatSrc = modSrc("chat.js");
+  const frame = chatSrc.slice(chatSrc.indexOf("  renderFrame(cx) {"), chatSrc.indexOf("    const c = colors();", chatSrc.indexOf("  renderFrame(cx) {")));
+  assert.match(frame, /this\.watchFocus\(cx\);/);
+  assert.doesNotMatch(frame, /\.focus\(\)/);
+  assert.match(chatSrc, /this\.watchFocus\(cx\);\s*this\.drainOutgoing\(cx\);/);
+});

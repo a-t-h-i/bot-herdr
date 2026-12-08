@@ -12,11 +12,21 @@ import { focused, shared, theme, nextCommand, window as herdrWindow, run, setSha
 import { SIZE, TYPE, TYPE_SCALE, LINE, SPACE, CONTROL, TARGET, DOT, GLYPH, ICON, MOTION, clickable, looping, reducedMotion } from "./look.js";
 import { actionButton } from "./button.js";
 import { colors } from "./theme.js";
-import { PAGES, HOLD, activePage, showPage, shownPlace, wakeGoal } from "./pages.js";
+import { PAGES, HOLD, activePage, activeStage, showPage, shownPlace, wakeGoal } from "./pages.js";
 import { isTiledLayout, withTiledPanes, tileAddresses } from "./signals.js";
 import { alpha, breatheFor } from "./working.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 import { bh, bhJson, projectDir } from "./bh.js";
+import { focusTarget, setFocusTarget } from "./focus.js";
+
+/** ctrl+shift+m: the keyboard to the box of the page on screen and its open thread; from Terminals, the Chat's. */
+function focusHere() {
+  const page = activeStage() === "terminals" ? "chat" : activePage() || "chat";
+  if (page === "chat") return showPage("chat");
+  const t = focusTarget();
+  const threadId = (page === "tasks" || page === "goals") && t.route === page ? t.threadId : null;
+  setFocusTarget({ route: page, threadId, field: "composer" });
+}
 
 const HOLD_MS = 3000;
 /** Whether the app has opened on Chat this run (shared values persist, so this is the module's own). */
@@ -244,12 +254,14 @@ export class Switch {
       landed = true;
       cx.timer.after(1, () => showPage("chat"));
     }
-    // ctrl+shift+m (keys.json: "bot-herdr.focus") opens the Chat and puts the keyboard in it;
-    // ctrl+. (keys.json: "bot-herdr.goal") pauses or resumes the current goal.
+    // ctrl+shift+m (keys.json: "bot-herdr.focus") puts the keyboard in the box of the page and
+    // thread on screen (the Chat from Terminals); ctrl+. (keys.json: "bot-herdr.goal") pauses or
+    // resumes the current goal.
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "focus" || command === "chat") showPage("chat");
+        if (command === "focus") focusHere();
+        else if (command === "chat") showPage("chat");
         else if (command === "map") setShared(KEYMAP_OPEN, true);
         else if (command === "goal") this.goal(cx);
         else if (PAGES.some((p) => p.id === command)) showPage(command);

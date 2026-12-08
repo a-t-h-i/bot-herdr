@@ -132,3 +132,21 @@ test("/bh-info asks Scout the words after it; bare, it gives the hint", () => {
   assert.deepEqual(plan({ text: "/bh-info", tokens: [] }, ctx), { error: "Type a question after /bh-info" });
   assert.equal(slashRows("bh-i")[0].name, "bh-info");
 });
+
+test("/goal: listed with its own hue, marks the message [goal] and needs words after it", async () => {
+  const { COMMANDS, commandColor } = await import("../mods/bot-herdr/route.js");
+  const { COMMAND_HUES } = await import("../mods/bot-herdr/look.js");
+  const goal = COMMANDS.find((c) => c.name === "goal");
+  assert.equal(goal?.hint, "Start a persistent goal with milestones");
+  assert.equal(commandColor("goal"), COMMAND_HUES.goal);
+  assert.ok(COMMAND_HUES.goal);
+  assert.equal(slashRows("go")[0].name, "goal");
+  const typed = plan({ text: "/goal ship the login flow", tokens: [] }, { agents: [claude], target: "t1", space: "s1" });
+  assert.deepEqual(typed.steps, [{ do: "send", address: "t1", text: "[goal] ship the login flow", files: [] }]);
+  const chip = plan({ text: "/goal  ship it", tokens: [{ range: { start: 0, end: 5 }, token: { id: "cmd:goal" } }] }, { agents: [claude], target: "t1", space: "s1" });
+  assert.equal(chip.steps[0].text, "[goal] ship it");
+  assert.equal(plan({ text: "/goal", tokens: [] }, { agents: [claude], target: "t1", space: "s1" }).error, "Say what the goal is after /goal.");
+  // /task and /plan keep their marks.
+  assert.equal(plan({ text: "/task fix it", tokens: [] }, { agents: [claude], target: "t1", space: "s1" }).steps[0].text, "[task] fix it");
+  assert.equal(plan({ text: "/plan think", tokens: [] }, { agents: [claude], target: "t1", space: "s1" }).steps[0].text, "[plan] think");
+});

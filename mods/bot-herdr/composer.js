@@ -174,11 +174,39 @@ export class Composer {
     this.hooks = hooks;
     // Each composer on screen keeps its own element ids: the Chat's is "main", a work page's its view.
     this.key = String(hooks?.key || "main");
+    // A thread's composer (composers.js) logs each message on its thread; a page's has none.
+    this.threadKey = hooks?.threadKey ? String(hooks.threadKey) : null;
+    // A thread's lead and agents (configure): plain messages, @ and /stop stay inside the thread.
+    /** @type {{ target: (() => string | null) | null, agents: (() => any[]) | null }} */
+    this.scope = { target: null, agents: null };
+    this.timers = [];
   }
 
   /** An element id that is this composer's own: "bc-send" becomes "bc-send-main". */
   id(name) {
     return `${name}-${this.key}`;
+  }
+
+  /** Takes a thread's options: `target` and `agents` (functions, read on each use), `placeholder`, more `hooks`. */
+  configure(opts = {}) {
+    if (typeof opts.target === "function") this.scope.target = opts.target;
+    if (typeof opts.agents === "function") this.scope.agents = opts.agents;
+    if (typeof opts.placeholder === "string") this.placeholder = opts.placeholder;
+    if (opts.hooks) Object.assign(this.hooks, opts.hooks);
+  }
+
+  /** The composer's own clocks (the known agents, the queue), on `cx`; any earlier ones stop. */
+  startTimers(cx) {
+    this.stopTimers();
+    this.timers = [
+      cx.timer.every(60000, (cx) => this.loadKnown(cx)),
+      cx.timer.every(1500, (cx) => this.flushQueued(cx)),
+    ];
+  }
+
+  stopTimers() {
+    for (const t of this.timers ?? []) t?.cancel?.();
+    this.timers = [];
   }
 
   init(_props, cx) {
@@ -276,6 +304,8 @@ export class Composer {
         { keystroke: "pageup", action: "bot_herdr_page_up", context: "BotHerdr > Input" },
         { keystroke: "pagedown", action: "bot_herdr_page_down", context: "BotHerdr > Input" },
         { keystroke: "ctrl-end", action: "bot_herdr_latest", context: "BotHerdr > Input" },
+        // Esc with no pane up folds the box to its slim bar; the pane's Esc below wins when one is.
+        { keystroke: "escape", action: "bot_herdr_fold", context: "BotHerdr > Input" },
         { keystroke: "enter", action: "bot_herdr_pick", context: "BotHerdrMenu > Input" },
         { keystroke: "tab", action: "bot_herdr_pick", context: "BotHerdrMenu > Input" },
         { keystroke: "up", action: "bot_herdr_up", context: "BotHerdrMenu > Input" },
@@ -288,8 +318,7 @@ export class Composer {
     }
 
     this.loadKnown(cx);
-    cx.timer.every(60000, (cx) => this.loadKnown(cx));
-    cx.timer.every(1500, (cx) => this.flushQueued(cx));
+    this.startTimers(cx);
   }
 
   focus() {
@@ -533,9 +562,27 @@ export class Composer {
   }
 
 
-  /** The Orchestrator a plain message goes to, or null when this space has none yet. */
+  /**
+   * The agent a plain message goes to: a thread's lead (`scope.target`, null while it sleeps), or
+   * the space's Orchestrator, null when this space has none yet.
+   */
   target() {
+    if (this.scope?.target) {
+      const address = this.scope.target();
+      if (!address) return null;
+      return this.live().find((a) => a.address === address) ?? { address, status: null };
+    }
     return orchestratorOf(this.live(), this.space()?.id ?? null, this.leadEntry()?.name);
+  }
+
+  /** The agents @ and @all reach: a thread's own (`scope.agents`), or every live one. */
+  reachable() {
+    return this.scope?.agents ? this.scope.agents() ?? [] : this.live();
+  }
+
+  /** Whether this is a thread's box whose lead is not running: a message wakes the thread instead. */
+  sleeping(target = this.target()) {
+    return Boolean(this.threadKey && this.threadKey !== "main" && this.scope?.target && !target);
   }
 
   /** What starts a new Orchestrator, or null when its harness is not installed. */
@@ -730,7 +777,7 @@ export class Composer {
 
   mentionContext(mode = this.mode) {
     return {
-      agents: this.live(),
+      agents: this.reachable(),
       children: this.children(),
       known: this.startables(),
       space: this.space()?.id ?? null,
@@ -1334,8 +1381,11 @@ export class Composer {
   dispatchContent(content, keptFiles, { fromInput = false, steer = false } = {}, cx) {
     const all = agents();
     const target = this.target();
+    if (this.sleeping(target) && !(content.tokens ?? []).length && !/^\s*\//.test(content.text ?? "")) {
+      return this.wakeThread(content, keptFiles, { fromInput }, cx);
+    }
     const result = plan(content, {
-      agents: all,
+      agents: this.scope?.agents ? this.reachable() : all,
       known: this.startables(),
       space: this.space()?.id ?? null,
       target: target?.address ?? null,
@@ -1440,6 +1490,53 @@ export class Composer {
   }
 
   /**
+   * A message to a thread whose lead is stopped or asleep: `bh thread wake` logs it and delivers
+   * it when the lead boots, so nothing races a terminal that is not there yet.
+   */
+  wakeThread(content, keptFiles, { fromInput = false } = {}, cx) {
+    const payload = messageText(String(content?.text ?? "").trim(), keptFiles.map((f) => f.path));
+    if (!payload) return fromInput ? undefined : this.flushOutbox(cx);
+    if (fromInput) resetComposer(this);
+    this.sending = true;
+    const id = this.hooks.sent?.({ text: payload, files: keptFiles.map((f) => f.name), paths: keptFiles.map((f) => f.path), to: [{ address: null, name: "lead" }], pending: true }, cx);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await bh(["thread", "wake", this.threadKey, "--message", payload], { cwd: projectDir() });
+      this.sending = false;
+      if (r.code === 0) {
+        if (id) this.hooks.acked?.(id, {}, cx);
+      } else {
+        if (id) this.hooks.failed?.(id, cx);
+        if (fromInput && !this.input.value()) this.restoreDraft(content, keptFiles);
+        this.say((r.stderr || r.stdout).trim().split("\n")[0] || "Couldn't wake the thread.", cx, "error");
+      }
+      cx.notify();
+      this.flushOutbox(cx);
+    });
+  }
+
+  /** Puts a message that did not go back in the box, so nothing typed is lost. */
+  restoreDraft(content, keptFiles) {
+    this.input.set_value(content);
+    this.text = this.input.value();
+    this.files = keptFiles;
+  }
+
+  /**
+   * The turn a message to this thread's lead is logged as (`bh say`), as the `[bh-turn:<n>] `
+   * that starts what is sent, so the lead does not log it twice; "" when it could not be logged.
+   */
+  async turnTag(text) {
+    try {
+      const r = await bh(["say", this.threadKey, text, "--json"], { cwd: projectDir() });
+      const n = r.code === 0 ? JSON.parse(r.stdout)?.n : null;
+      return Number.isInteger(n) ? `[bh-turn:${n}] ` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  /**
    * /bh-info: the question goes in the feed as yours, to "knowledge-scout" until the call returns
    * the project's Scout by its real name; Scout's answer arrives as a reply.
    */
@@ -1525,8 +1622,11 @@ export class Composer {
     const body = messageText(step.text, paths);
     const brief = !body.startsWith("/") && this.needsBrief(step.address);
     // A tab the user named "Orchestrator" themselves gets the Orchestrator's brief here.
-    const role = this.target()?.address === step.address ? "orchestrator" : null;
-    const r = await hc(["send", step.address, brief ? `${await this.briefFor(this.entryAt(step.address), this.briefing({ self: step.address, role }))}\n\n${body}` : body]);
+    const toLead = this.target()?.address === step.address;
+    const role = toLead ? "orchestrator" : null;
+    // A thread's message to its lead is logged on the thread first; the tag stops a second log.
+    const tag = this.threadKey && toLead && !body.startsWith("/") ? await this.turnTag(body) : "";
+    const r = await hc(["send", step.address, `${tag}${brief ? `${await this.briefFor(this.entryAt(step.address), this.briefing({ self: step.address, role }))}\n\n${body}` : body}`]);
     if (r.code === 0 && brief) await this.markBriefed(step.address);
     if (r.code !== 0) {
       const why = (r.stderr || r.stdout).trim();
@@ -1626,6 +1726,17 @@ export class Composer {
     });
   }
 
+  /**
+   * Esc in the box: it folds to its slim bar when its page can take the typing while folded
+   * (`hooks.fold(cx)` moves the keyboard there); a page that cannot leaves the box as it is.
+   */
+  fold(cx) {
+    if (!this.hooks.fold) return;
+    this.expanded = false;
+    this.hooks.fold(cx);
+    cx.notify();
+  }
+
   /** A key typed while folded: grow back and type it at the end of the draft. */
   typeFolded(char, cx) {
     this.focus();
@@ -1708,6 +1819,7 @@ export class Composer {
       .on_action("bot_herdr_up", (_e, cx) => this.move(-1, cx))
       .on_action("bot_herdr_down", (_e, cx) => this.move(1, cx))
       .on_action("bot_herdr_close", (_e, cx) => this.close(cx))
+      .on_action("bot_herdr_fold", (_e, cx) => this.fold(cx))
       .flex_col_reverse()
       .items_center()
       .w(width)
@@ -1765,7 +1877,8 @@ export class Composer {
     // Every height here is stated. The text box stretches to fill its parent, and a floating
     // surface may be offered the whole window, so nothing is left to size itself.
     const rest = this.atRest();
-    const textH = (rest ? 1 : this.textRows(width)) * SIZE.line;
+    const rows = rest ? 1 : this.textRows(width);
+    const textH = rows * SIZE.line;
     return v_flex()
       .id(this.id("bc-box"))
       .relative()
@@ -1793,12 +1906,15 @@ export class Composer {
       .when(!joined, (el) => el.child(div().absolute().top(0).left(SIZE.radius).right(SIZE.radius).h(HAIR).bg(c.rim)))
       .child(
         div()
+          .id(this.id("bc-text"))
           .relative()
           .flex_none()
           .px(SIZE.textX)
           .pt(SIZE.textTop)
           .h(SIZE.textTop + textH)
-          .overflow_hidden()
+          // The box stops growing at SIZE.maxRows (10) lines; a longer draft scrolls inside it.
+          .when(rows >= SIZE.maxRows, (el) => el.overflow_y_scroll())
+          .when(rows < SIZE.maxRows, (el) => el.overflow_hidden())
           .when(!this.text, (el) =>
             el.child(div().absolute().top(SIZE.textTop).left(SIZE.textX).text_size(TYPE.md).text_color(c.faint).child(placeholder)))
           .child(
@@ -2694,11 +2810,12 @@ export class Composer {
 /** A composer for a page's box: `onSend(text, cx)` gets what was written, with each attached file's path on a line of its own as the chat sends them, after the box is cleared; `onAnswer(q, answers, cx)` gets what was answered on its question cards.
  * @param {any} given
  * @param {any} cx
- * @param {{ key?: string, minRows?: number, placeholder?: string, onSend: (text: string, cx: any) => void, onAnswer?: (q: any, answers: any, cx: any) => void }} opts
+ * `threadKey` keys a thread's comment box as `comment-<threadKey>`.
+ * @param {{ key?: string, threadKey?: string, minRows?: number, placeholder?: string, onSend: (text: string, cx: any) => void, onAnswer?: (q: any, answers: any, cx: any) => void }} opts
  */
-export function pageComposer(given, cx, { key, minRows, placeholder, onSend, onAnswer }) {
-  // Several page composers can share a page (work.js has three): each gets ids of its own.
-  const comp = new Composer({ key: key || `page${++pageComposers}` });
+export function pageComposer(given, cx, { key, threadKey, minRows, placeholder, onSend, onAnswer }) {
+  // Several page composers can share a page: each gets ids of its own.
+  const comp = new Composer({ key: key || (threadKey ? `comment-${threadKey}` : `page${++pageComposers}`) });
   comp.init(given, cx);
   comp.minRows = minRows;
   comp.placeholder = placeholder;
