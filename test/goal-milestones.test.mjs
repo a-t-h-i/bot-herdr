@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -303,4 +303,40 @@ test("bh goal pause and resume: paused with its reason, resumed with the failure
   const resumed = json(["goal", "resume", goal.id], dir);
   assert.deepEqual([resumed.state, resumed.consecutiveFailures, resumed.reason], ["running", 0, null]);
   assert.equal(T.loadTask(dir, goal.id).status, "active");
+});
+
+test("bh gate PASS works on non-verify milestone Goals for high-risk Gate 3, while still enforcing frozen contracts", () => {
+  const dir = repo();
+  const goal = twoMilestones(dir);
+  const head = commitIn(goal.git.path, "outline.md", "# Outline\n");
+  T.updateTask(dir, goal.id, (t) => Object.assign(t, { qa: { risk: "high" } }));
+  T.recordCheck(dir, goal.id, { at: new Date().toISOString(), command: "bh check", head, diff: cleanHash(head), exit: 0 });
+  const report = join(dir, "qa.md");
+  writeFileSync(report, "Looks good.\n");
+  assert.match(run(["gate", goal.id, "--verdict", "PASS", "--file", report, "dev forged"], dir, { BH_AGENT: "dev" }).err, /independent QA/);
+  const gated = run(["gate", goal.id, "--verdict", "PASS", "--file", report, "looks good"], dir, { BH_AGENT: "qa-review", BH_ROLE: "review" });
+  assert.equal(gated.code, 0, gated.err);
+  const ready = run(["goal", "milestone", goal.id, "ready", "1", "--summary-file", "-", "--json"], goal.git.path, { BH_ROLE: "sub", BH_THREAD: goal.id }, SUMMARY);
+  assert.equal(ready.code, 0, ready.out + ready.err);
+  assert.equal(JSON.parse(ready.out).resolved, true);
+  // A Goal created with --verify-criteria keeps strict frozen-contract anti-tamper enforcement.
+  const criteriaFile = join(dir, "criteria.md");
+  writeFileSync(criteriaFile, "### Done criteria\n- [command] `node -e \"process.exit(0)\"`\n");
+  const verified = json(["goal", "new", "Verified goal", "--title", "Verified", "--verify-criteria", criteriaFile], dir);
+  rmSync(join(DATA, "goals", `${verified.id}.json`), { force: true });
+  assert.match(run(["gate", verified.id, "--verdict", "PASS", "--file", report, "pass"], dir, { BH_AGENT: "qa-review", BH_ROLE: "review" }).err, /Frozen Goal contract is missing/);
+});
+
+test("empty perpetual Goal shows no milestones; legacy Goal materializes M1 on skip; wake updates stage on disk", () => {
+  const dir = repo();
+  const empty = json(["goal", "new", "Watch deps", "--title", "Deps", "--perpetual"], dir);
+  assert.match(run(["goal", "show", empty.id], dir).out, /\(none yet: bh goal milestone <id> add\)/);
+  assert.deepEqual(json(["goal", "show", empty.id], dir).goal.milestones, []);
+  const legacy = T.newTask(dir, { request: "Legacy", title: "Legacy" });
+  T.updateTask(dir, legacy.id, (t) => Object.assign(t, { mode: "goal", goal: { status: "running", iteration: 1, criteria: [] } }));
+  const skipped = json(["goal", "milestone", legacy.id, "skip", "1", "--reason", "superseded"], dir);
+  assert.deepEqual([skipped.n, skipped.status], [1, "skipped"]);
+  T.updateTask(dir, empty.id, (t) => Object.assign(t, { stage: "sleeping", goal: { ...t.goal, state: "sleeping" } }));
+  assert.equal(run(["goal", "wake", empty.id], dir).code, 0);
+  assert.deepEqual([T.loadTask(dir, empty.id).goal.state, T.loadTask(dir, empty.id).stage], ["running", "running"]);
 });

@@ -693,7 +693,7 @@ function liveLead(task, terminals) {
   const lead = task.lead ?? {};
   const labelled = (t) => t.labels?.["bot-herdr.thread"] === task.id && t.labels?.["bot-herdr.role"] === "sub";
   const recorded = (t) => (lead.address && t.address === lead.address) || (lead.name && t.name === lead.name);
-  return terminals.find((t) => t.state !== "finished" && (labelled(t) || recorded(t))) ?? null;
+  return terminals.find((t) => t.state !== "finished" && t.state !== "exited" && (labelled(t) || recorded(t))) ?? null;
 }
 
 /**

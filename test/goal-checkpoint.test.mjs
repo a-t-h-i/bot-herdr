@@ -172,3 +172,16 @@ test("65% context: a Task lead rotates in place: the next turn is a new conversa
   assert.equal(third.prompt.includes("## Next"), false);
   assert.equal(hcCalls().some((c) => c[0] === "kill"), false);
 });
+
+test("a child worker on a Goal thread ignores stop-after-turn.json, leaves task.lead intact and finishes its turns", () => {
+  rmSync(CALLS, { force: true });
+  const g = goal({ cycle: 1 });
+  const stopFile = threadFile(g.id, "stop-after-turn.json");
+  mkdirSync(threadFile(g.id, ""), { recursive: true });
+  writeFileSync(stopFile, JSON.stringify({ at: new Date().toISOString(), cycle: 1 }));
+  const r = run(["agent", "dev", "--mode", "child", "--task", g.id, "--thread", g.id, "--", "turn one"], {}, "turn two\n");
+  assert.equal(r.code, 0, r.err);
+  assert.equal(calls().length, 2, "child worker ran both turns instead of exiting early");
+  assert.equal(existsSync(stopFile), true, "stop-after-turn.json stays for the Goal lead");
+  assert.deepEqual(T.loadTask(PROJECT, g.id).lead, { name: "lead", address: "t-lead" });
+});

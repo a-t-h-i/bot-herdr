@@ -724,7 +724,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
    * lead ends cleanly here (never mid-turn): the file goes, the thread forgets its lead, exit 0.
    */
   function stopIfAsked() {
-    if (!effectiveThread || effectiveThread === "main") return;
+    if (effectiveRole !== "sub" || !effectiveThread || effectiveThread === "main") return;
     const file = store(root, "threads", effectiveThread, "stop-after-turn.json");
     if (!exists(file)) return;
     rmSync(file, { force: true });

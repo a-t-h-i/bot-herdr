@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
-import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
+import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
 import * as K from "./lib/knowledge.mjs";
@@ -506,9 +506,15 @@ async function goalMilestone(root, args, flags) {
   throw new UsageError(usage);
 }
 
+function ensureMilestones(t) {
+  const list = WT.normalizeThread(t).goal.milestones;
+  if (list !== t.goal.milestones) t.goal.milestones = list.map((m) => ({ ...m }));
+  return t.goal.milestones;
+}
+
 function milestoneAdd(root, id, spec) {
   return T.updateTask(root, id, (t) => {
-    const list = [...(t.goal.milestones ?? [])];
+    const list = ensureMilestones(t);
     const m = WT.parseMilestone(spec, list.length + 1);
     if (!list.some((x) => x.status === "active" || x.status === "pending")) m.status = "active";
     t.goal.milestones = [...list, m];
@@ -518,18 +524,21 @@ function milestoneAdd(root, id, spec) {
 
 /** The milestone `n` of a Goal record, or an error naming how many it has. */
 function milestoneAt(t, n) {
-  const m = (t.goal?.milestones ?? []).find((x) => x.n === n);
-  if (!m) throw new Error(`${t.id} has no milestone ${n}. It has ${(t.goal?.milestones ?? []).length}.`);
+  const list = WT.normalizeThread(t).goal.milestones;
+  const m = list.find((x) => x.n === n);
+  if (!m) throw new Error(`${t.id} has no milestone ${n}. It has ${list.length}.`);
   return m;
 }
 
 function milestoneSkip(root, id, n, reason) {
   return T.updateTask(root, id, (t) => {
-    const m = milestoneAt(t, n);
+    const list = ensureMilestones(t);
+    const m = list.find((x) => x.n === n);
+    if (!m) throw new Error(`${t.id} has no milestone ${n}. It has ${list.length}.`);
     if (m.status === "shipped" || m.status === "shipping") throw new Error(`Milestone ${n} is ${m.status}: it can't be skipped.`);
     const wasActive = m.status === "active";
     Object.assign(m, { status: "skipped", reason, skippedAt: now() });
-    const next = wasActive ? t.goal.milestones.find((x) => x.status === "pending") : null;
+    const next = wasActive ? list.find((x) => x.status === "pending") : null;
     if (next) next.status = "active";
     return m;
   });
@@ -572,7 +581,12 @@ function goalPauseResume(root, id, action, flags) {
 function goalWake(root, id, flags) {
   const task = loadGoal(root, id);
   const woke = WT.wakeThread(root, task, { reason: flagText(flags, "reason") ?? "", message: typeof flags.message === "string" ? flags.message : "", handoverKind: "cycle" });
-  if (WT.normalizeThread(task).goal.state === "sleeping") T.updateTask(root, id, (t) => Object.assign(t.goal, { state: "running", nextWakeAt: null }));
+  if (WT.normalizeThread(task).goal.state === "sleeping") {
+    T.updateTask(root, id, (t) => {
+      Object.assign(t.goal, { state: "running", nextWakeAt: null });
+      t.stage = "running";
+    });
+  }
   return woke;
 }
 
@@ -1161,7 +1175,7 @@ function recordResolution(root, task, r) {
 function recordMilestone(root, task, r, n) {
   const resolution = writeResolution(root, task, r, n);
   const updated = T.updateTask(root, task.id, (t) => {
-    const m = (t.goal?.milestones ?? []).find((x) => x.n === n);
+    const m = ensureMilestones(t).find((x) => x.n === n);
     if (m) m.status = "shipping";
     t.goal.state = "shipping";
     t.stage = "shipping";
@@ -1197,6 +1211,34 @@ function backgroundProbes(root, roles, agents, known) {
   const started = roles.filter(runnable);
   for (const role of started) spawn(process.execPath, [BH, "doctor", "--role", role], { cwd: root, detached: true, stdio: "ignore", windowsHide: true }).unref();
   return started;
+}
+
+const hasGoalContract = (task) => exists(G.contractPath(task.id)) || Boolean(task.goal?.verify || task.goal?.contractDigest || task.goal?.criteria?.length);
+
+/** Verifies frozen deterministic DONE criteria have fresh PASS receipts before recording a QA PASS gate. */
+function assertGoalContractPass(root, task, cwd) {
+  const loaded = G.loadFrozenContract(task.id);
+  if (!loaded.ok) throw new Error(loaded.reason);
+  const tree = G.goalChangeHash(cwd);
+  const det = loaded.contract.criteria.filter((c) => c.kind !== "qa" && c.required !== false);
+  const receipts = [...T.criterionReceipts(root, task.id)].reverse();
+  const passed = (c) => receipts.some((r) => r.criterion === c.id && r.ok === true && r.verdict === "PASS" && r.diff === tree.diff && (!tree.head || r.head === tree.head));
+  if (det.length && !det.every(passed)) {
+    throw new Error(`Goal ${task.id}: frozen deterministic DONE criteria must all have fresh PASS receipts on the current tree before recording a QA PASS gate.`);
+  }
+}
+
+/** Enforces Goal QA gate rules: live worktree, independent QA reviewer, and frozen contract receipts when present. */
+function assertGoalGatePass(root, task, cwd, from) {
+  const missing = W.missingWorktree(task);
+  if (missing) throw new Error(missing);
+  if (process.env.BH_AGENT && !G.isIndependentQaName(process.env.BH_AGENT)) {
+    throw new Error(`Goal ${task.id}: only an independent QA reviewer may record a PASS gate (agent ${process.env.BH_AGENT} refused).`);
+  }
+  if (from && !G.isIndependentQaName(from)) {
+    throw new Error(`Goal ${task.id}: only an independent QA reviewer may record a PASS gate (not ${from}).`);
+  }
+  if (hasGoalContract(task)) assertGoalContractPass(root, task, cwd);
 }
 
 async function main(argv) {
@@ -1279,7 +1321,7 @@ async function main(argv) {
       if (sub === "status") {
         const status = need(rest2[0], "bh task status <id> <status>");
         const task = T.updateTask(root, id, (t) => {
-          if (status === "done" && t.mode === "goal") {
+          if (status === "done" && WT.isGoalThread(t)) {
             const check = G.assertGoalDone(root, t);
             if (!check.ok) throw new Error(check.reason);
           }
@@ -1362,30 +1404,9 @@ async function main(argv) {
       const task = T.loadTask(root, id);
       const cwd = W.taskCwd(task, root);
       const from = flags.from ?? actor();
-      if (task.mode === "goal" && verdict === "PASS") {
-        const missing = W.missingWorktree(task);
-        if (missing) throw new Error(missing);
-        if (process.env.BH_AGENT && !G.isIndependentQaName(process.env.BH_AGENT)) {
-          throw new Error(`Goal ${id}: only an independent QA reviewer may record a PASS gate (agent ${process.env.BH_AGENT} refused).`);
-        }
-        if (from && !G.isIndependentQaName(from)) {
-          throw new Error(`Goal ${id}: only an independent QA reviewer may record a PASS gate (not ${from}).`);
-        }
-        const loaded = G.loadFrozenContract(task.id);
-        if (!loaded.ok) throw new Error(loaded.reason);
-        const tree = G.goalChangeHash(cwd);
-        const det = loaded.contract.criteria.filter((c) => c.kind !== "qa" && c.required !== false);
-        const receipts = T.criterionReceipts(root, task.id);
-        const allDetPass = det.every((c) =>
-          [...receipts].reverse().some((r) =>
-            r.criterion === c.id && r.ok === true && r.verdict === "PASS" && r.diff === tree.diff && (!tree.head || r.head === tree.head)
-          )
-        );
-        if (det.length && !allDetPass) {
-          throw new Error(`Goal ${id}: frozen deterministic DONE criteria must all have fresh PASS receipts on the current tree before recording a QA PASS gate.`);
-        }
-      }
-      const tree = task.mode === "goal" ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
+      const goalContract = WT.isGoalThread(task) && hasGoalContract(task);
+      if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from);
+      const tree = goalContract ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
       // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
       const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
       // An agent's role comes from its environment only: its --from is self-declared.
@@ -1596,7 +1617,6 @@ async function main(argv) {
       if (sub === "stop") {
         need(taskArg, `bh goal ${sub} [<task>]`);
         const t = G.setGoalState(root, taskArg, sub, { reason: typeof flags.reason === "string" ? flags.reason : null });
-        if (sub === "resume") compactPending(root, { kind: "goal", task: t.id, iteration: t.goal.iteration, reason: `goal ${t.id} resumed` });
         return out(flags, t.goal, () => `Goal ${t.id} is ${t.goal.status} (task ${t.status}).`);
       }
       if (sub === "recover") {

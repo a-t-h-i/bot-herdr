@@ -10,6 +10,7 @@ import * as G from "./goal.mjs";
 import * as P from "./plans.mjs";
 import { taskCwd } from "./workspace.mjs";
 import { readTurns } from "./convo.mjs";
+import { isGoalThread } from "./workthread.mjs";
 
 export const HANDOVER_KINDS = ["kickoff", "rotation", "cycle"];
 const TOTAL_CAP = 6000;
@@ -104,7 +105,7 @@ function stateSummary(root, task, threadId, marker) {
   const done = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
   const first = marker?.kind === "planned"
     ? `Previous plan ${tryRead(() => P.loadPlan(root, marker.plan).title, marker.plan ?? "")} became task ${task.title}; it starts now.`
-    : marker?.kind === "done" ? `${task.title}: done.` : `${task.title} is ${task.status}${task.mode === "goal" ? ` (goal ${task.goal?.status ?? "unknown"}, round ${task.goal?.iteration ?? 0})` : ""}.`;
+    : marker?.kind === "done" ? `${task.title}: done.` : `${task.title} is ${task.status}${isGoalThread(task) ? ` (goal ${task.goal?.status ?? task.goal?.state ?? "unknown"}, round ${task.goal?.iteration ?? task.goal?.cycle ?? 0})` : ""}.`;
   return [first, `${done}/${steps.length} steps finished. Request: ${String(task.request ?? "").replace(/\s+/g, " ").slice(0, 200)}`];
 }
 
@@ -119,7 +120,7 @@ function whereLines(root, task, threadId) {
     ...(task.steps ?? []).map((s) => `${s.n}. ${s.title} — ${s.status}`),
     ...milestoneLines(task),
   ];
-  const goal = task.mode === "goal" ? tryRead(() => G.goalHandoff(root, threadId), "") : "";
+  const goal = isGoalThread(task) ? tryRead(() => G.goalHandoff(root, threadId), "") : "";
   return goal ? [...lines, goal] : lines;
 }
 

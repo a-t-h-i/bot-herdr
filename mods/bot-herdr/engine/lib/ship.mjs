@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { BH, DATA, accessOf, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
+import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
 import { canonicalProjectDir } from "./ask.mjs";
 import * as convo from "./convo.mjs";
 import * as T from "./tasks.mjs";
@@ -311,7 +311,7 @@ function pushMain(root, remote, main) {
 
 /** The `git-push` event Phase 3's event triggers read (DATA/events/<projectHash>/). */
 function pushEvent(root, main, head, thread, milestone = null) {
-  writeJson(join(DATA, "events", projectHash(root), `${Date.now()}-git-push.json`), { kind: "git-push", at: now(), project: root, branch: main, head, thread, ...(milestone == null ? {} : { milestone }) });
+  writeEvent(root, "git-push", { branch: main, head, thread, ...(milestone == null ? {} : { milestone }) });
 }
 
 function shipped(root, task, main, merged, hc) {

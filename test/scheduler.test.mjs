@@ -23,6 +23,7 @@ const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.
 const SCH = await lib("lib/scheduler.mjs");
 const SHIP = await lib("lib/ship.mjs");
 const T = await lib("lib/tasks.mjs");
+const TH = await lib("lib/thread.mjs");
 const WT = await lib("lib/workthread.mjs");
 
 const STAND = join(tmp, "fake-hc.mjs");
@@ -308,4 +309,21 @@ test("bh wake start is idempotent: it starts bh-wake once, labelled role=wake; a
   assert.equal(SCH.startWakeDaemon({ hc: locked.hc, nowMs: T0 + MIN, isAlive: () => true }).reason, "locked");
   assert.equal(locked.runs().length, 0);
   SCH.releaseWakeLock({ pid: 4242 });
+});
+
+test("an exited lead terminal is treated as dead by wakeThread and mid-cycle scheduler recovery", async () => {
+  const dir = project();
+  const g = goal(dir, { state: "running", cycle: 1 });
+  const exited = [{ address: "t-dead", name: TH.leadName(g.id), state: "exited", labels: { "bot-herdr.thread": g.id, "bot-herdr.role": "sub" } }];
+  T.updateTask(dir, g.id, (t) => void (t.lead = { name: TH.leadName(g.id), address: "t-dead" }));
+  const direct = fakeHc(exited);
+  const woke = TH.wakeThread(dir, g.id, { message: "[wake cycle 2] recover", kind: "cycle", hc: direct.hc });
+  assert.equal(woke.woke, true);
+  assert.equal(direct.runs().length, 1);
+  assert.equal(direct.calls.some((c) => c[0] === "send"), false, "never hc send to an exited lead");
+  const sched = fakeHc(exited);
+  const report = await tick(dir, sched.hc, T0);
+  assert.deepEqual(report.woke.map((w) => [w.id, w.cycle]), [[g.id, 2]]);
+  assert.equal(sched.runs().length, 1);
+  assert.equal(sched.calls.some((c) => c[0] === "send"), false);
 });

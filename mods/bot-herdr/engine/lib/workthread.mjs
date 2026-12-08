@@ -111,7 +111,9 @@ function legacyVerify(g) {
 function normalizeGoal(g, task) {
   const base = defaultGoal({ type: g.type, maxSpendUsd: g.limits?.maxSpendUsd ?? g.maxSpendUsd });
   const [legacy, why] = g.state ? [g.state, g.reason ?? null] : legacyState(g);
-  const milestones = asList(g.milestones).length ? g.milestones : [{ n: 1, title: LEGACY_MILESTONE, status: legacy === "resolved" ? "shipped" : "active", doneWhen: "", shippedAt: null }];
+  const verify = legacyVerify(g);
+  const legacyOnly = !Array.isArray(g.milestones) || (!g.milestones.length && Boolean(verify));
+  const milestones = legacyOnly ? [{ n: 1, title: LEGACY_MILESTONE, status: legacy === "resolved" ? "shipped" : "active", doneWhen: "", shippedAt: null }] : g.milestones;
   return {
     ...base,
     ...g,
@@ -123,7 +125,7 @@ function normalizeGoal(g, task) {
     reason: g.reason ?? why,
     cycle: Number(g.cycle ?? g.iteration ?? 0),
     consecutiveFailures: Number(g.consecutiveFailures ?? 0),
-    verify: legacyVerify(g),
+    verify,
   };
 }
 
