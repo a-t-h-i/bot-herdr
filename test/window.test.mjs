@@ -92,9 +92,10 @@ test("windowHomeFor is deterministic, sits under cache (not data) and sanitizes 
   assert.match(f1, /folder-[0-9a-f]{16}$/);
 });
 
-test("windowLaunchEnv keeps the shared core and home, drops the caller's terminal", () => {
+test("windowLaunchEnv keeps the shared core and home, drops the caller's terminal and every BH_* but BH_APP_HOME", () => {
   const env = windowLaunchEnv("/base", "/win", {
     HOME: "/h", HC_SOCKET: "/s", PATH: "/p", HC_TERMINAL_ID: "t1", HC_SESSION: "x", BH_AGENT: "dev", BH_ROLE: "sub", BH_THREAD: "th", HERDR_APP_HOME: "/old",
+    BH_TASK: "t", BH_STEP: "2", BH_PARENT: "p", BH_SPAWN_DEPTH: "1", BH_LEAD: "l", BH_NAME: "n",
   });
   assert.deepEqual(env, { HOME: "/h", HC_SOCKET: "/s", PATH: "/p", HERDR_APP_HOME: "/win", BH_APP_HOME: "/base" });
 });
@@ -170,13 +171,13 @@ test("data/bot-herdr that cannot be linked is not copied: dataLinked false, BH_A
 });
 
 /** Fake herdr-app: which homes answer `status`, what `ls` lists, and every call made. */
-function fakeIo({ running = {}, spaces = [], made = { space: "sp-new" } } = {}) {
+function fakeIo({ running = {}, spaces = [], made = { space: "sp-new" }, spacesByHome = null } = {}) {
   const calls = [];
   return {
     calls,
     resolveBin: () => "herdr-app",
     status: (bin, env) => running[env.HERDR_APP_HOME] ?? null,
-    listSpaces: (bin, env) => (calls.push(["ls", env.HERDR_APP_HOME]), spaces),
+    listSpaces: (bin, env) => (calls.push(["ls", env.HERDR_APP_HOME]), spacesByHome ? (spacesByHome[env.HERDR_APP_HOME] ?? null) : spaces),
     createSpace: (bin, payload, env) => (calls.push(["new", payload, env.HERDR_APP_HOME]), made),
     selectSpace: (bin, id, env) => calls.push(["select", id, env.HERDR_APP_HOME]),
     launchDetached: (bin, env, cwd) => calls.push(["launch", env.HERDR_APP_HOME, cwd, env.HC_TERMINAL_ID, env.BH_AGENT]),
@@ -232,6 +233,33 @@ test("openWindow --folder reuses a local space on that folder, else makes one wi
   assert.equal(made.folder, proj);
   assert.deepEqual(io.calls.find((c) => c[0] === "new"), ["new", { folder: proj, focus: false, name: "Proj" }, base]);
   assert.deepEqual(io.calls.at(-1).slice(0, 3), ["launch", windowHomeFor(base, { spaceId: "sp-new" }), proj]);
+});
+
+test("openWindow --folder from a second window makes the space in the base home and seeds from it", (t) => {
+  const base = baseHome(t);
+  const caller = windowHomeFor(base, { spaceId: "sp-a" });
+  const proj = tempDir(t);
+  const io = fakeIo({ spaces: [] });
+  const r = openWindow({ folder: proj, env: { BH_APP_HOME: base, HERDR_APP_HOME: caller }, io });
+  assert.equal(io.calls.find((c) => c[0] === "new")[2], base);
+  assert.equal(r.spaceId, "sp-new");
+  const view = readJ(join(r.appHome, "view.json"));
+  assert.equal(view.active, "sp-new");
+  assert.deepEqual(view.spaces, ["sp-a", "sp-b"]);
+});
+
+test("openWindow --folder seeds view.json from the window that made the space when the base does not answer", (t) => {
+  const base = baseHome(t);
+  const caller = windowHomeFor(base, { spaceId: "sp-a" });
+  mkdirSync(caller, { recursive: true });
+  writeJ(join(caller, "view.json"), { active: "sp-a", spaces: ["sp-a", "sp-new"] });
+  const proj = tempDir(t);
+  const io = fakeIo({ spacesByHome: { [caller]: [] } });
+  const r = openWindow({ folder: proj, env: { BH_APP_HOME: base, HERDR_APP_HOME: caller }, io });
+  assert.equal(io.calls.find((c) => c[0] === "new")[2], caller);
+  const view = readJ(join(r.appHome, "view.json"));
+  assert.equal(view.active, "sp-new");
+  assert.deepEqual(view.spaces, ["sp-a", "sp-new"]);
 });
 
 test("openWindow: a missing folder fails plainly; a remote space's folder falls back to a safe cwd", (t) => {

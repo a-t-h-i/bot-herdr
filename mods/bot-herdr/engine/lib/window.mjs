@@ -24,7 +24,7 @@ const TRANSIENT_KEYS = [
   "bot-herdr.toast", "bot-herdr.lightbox", "bot-herdr.open-thread", "bot-herdr.thread-shown", "bot-herdr.open-task",
   "bot-herdr.open-work", "bot-herdr.outgoing", "bot-herdr.focus", "bot-herdr.hold", "bot-herdr.picked", "bot-herdr.pick-refresh",
 ];
-const CALLER_ONLY_ENV = ["HC_SESSION", "HC_RUNTIME", "HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "BH_AGENT", "BH_ROLE", "BH_THREAD"];
+const CALLER_ONLY_ENV = ["HC_SESSION", "HC_RUNTIME", "HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"];
 const ASK_TIMEOUT_MS = 10000;
 
 /** One spelling per folder: forward slashes, no trailing slash but on a root, lower case on Windows. */
@@ -86,11 +86,12 @@ function windowKey(spaceId, folder, platform) {
   return `${slug}-${sha1(id).slice(0, 8)}`;
 }
 
-/** The window's environment: its own app home, the base home for bh, and none of the caller's terminal. */
+/** The window's environment: its own app home, the base home for bh, none of the caller's terminal, and every caller BH_* but BH_APP_HOME dropped. */
 export function windowLaunchEnv(baseHome, winHome, env = process.env) {
-  const next = { ...env, HERDR_APP_HOME: winHome, BH_APP_HOME: baseHome };
+  const next = { ...env };
   for (const key of CALLER_ONLY_ENV) delete next[key];
-  return next;
+  for (const key of Object.keys(next)) if (key.startsWith("BH_") && key !== "BH_APP_HOME") delete next[key];
+  return { ...next, HERDR_APP_HOME: winHome, BH_APP_HOME: baseHome };
 }
 
 /** Whether dst is already a link (symlink or junction) to src. */
@@ -154,9 +155,9 @@ function copyOver(src, dst) {
   return "copied";
 }
 
-/** The window's own view.json: the base's spaces and tabs, showing this space. */
-export function seedViewJson(baseHome, winHome, spaceId) {
-  const base = readJson(join(baseHome, "view.json"), {}) ?? {};
+/** The window's own view.json: the spaces and tabs of the home that holds this space, showing it. */
+export function seedViewJson(viewHome, winHome, spaceId) {
+  const base = readJson(join(viewHome, "view.json"), {}) ?? {};
   writeJson(join(winHome, "view.json"), { ...base, active: spaceId });
 }
 
@@ -184,14 +185,14 @@ export function seedWindowJson(baseHome, winHome) {
 }
 
 /** Builds (or refreshes) one window's home; its socket is never linked, so it is its own window. */
-export function prepareWindowHome({ baseHome, winHome, spaceId, folder = null, platform = process.platform, link = linkDir }) {
+export function prepareWindowHome({ baseHome, winHome, spaceId, folder = null, viewHome = baseHome, platform = process.platform, link = linkDir }) {
   ensureDir(join(winHome, "data"));
   ensureDir(join(baseHome, "data", "bot-herdr"));
   linkSharedDirs(baseHome, winHome, platform, link);
   const data = link(join(baseHome, "data", "bot-herdr"), join(winHome, "data", "bot-herdr"), { platform, allowCopyFallback: false });
   for (const name of LINKED_CONFIGS) shareConfigFile(join(baseHome, name), join(winHome, name), { platform, alwaysCopy: false });
   for (const name of COPIED_CONFIGS) shareConfigFile(join(baseHome, name), join(winHome, name), { platform, alwaysCopy: true });
-  seedViewJson(baseHome, winHome, spaceId);
+  seedViewJson(viewHome, winHome, spaceId);
   seedSharedJson(baseHome, winHome);
   seedWindowJson(baseHome, winHome);
   writeJson(join(winHome, WINDOW_META), { baseHome, spaceId, folder, updatedAt: new Date().toISOString() });
@@ -235,11 +236,15 @@ const homeEnv = (ctx, home) => windowLaunchEnv(ctx.baseHome, home, ctx.env);
 
 /** The local space already on this folder, else a new one made in the open window without switching to it. */
 function spaceForFolder(ctx) {
-  const homes = [...new Set([ctx.callerHome, ctx.baseHome])];
+  const homes = [...new Set([ctx.baseHome, ctx.callerHome])];
   const listed = homes.map((home) => ({ home, spaces: ctx.io.listSpaces(ctx.bin, homeEnv(ctx, home)) })).find((x) => Array.isArray(x.spaces));
   const existing = matchFolder(listed?.spaces, ctx.folder, ctx.platform);
-  if (existing) return existing;
+  if (existing) {
+    ctx.spaceHome = listed.home;
+    return existing;
+  }
   const home = listed?.home ?? ctx.callerHome;
+  ctx.spaceHome = home;
   const made = ctx.io.createSpace(ctx.bin, { folder: ctx.folder, focus: false, ...(ctx.name ? { name: ctx.name } : {}) }, homeEnv(ctx, home));
   ctx.created = true;
   const id = made?.space ?? made?.id ?? matchFolder(ctx.io.listSpaces(ctx.bin, homeEnv(ctx, home)), ctx.folder, ctx.platform);
@@ -274,7 +279,7 @@ function focusOwnWindow(ctx) {
 }
 
 function launchWindow(ctx) {
-  const { dataLinked } = prepareWindowHome({ baseHome: ctx.baseHome, winHome: ctx.winHome, spaceId: ctx.spaceId, folder: ctx.folder, platform: ctx.platform });
+  const { dataLinked } = prepareWindowHome({ baseHome: ctx.baseHome, winHome: ctx.winHome, spaceId: ctx.spaceId, folder: ctx.folder, viewHome: ctx.spaceHome ?? ctx.baseHome, platform: ctx.platform });
   const cwd = ctx.folder && existsSync(ctx.folder) ? ctx.folder : ctx.baseHome;
   ctx.io.launchDetached(ctx.bin, homeEnv(ctx, ctx.winHome), cwd);
   return result(ctx, "launched", ctx.winHome, dataLinked);
