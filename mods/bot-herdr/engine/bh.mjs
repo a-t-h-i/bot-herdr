@@ -187,6 +187,7 @@ Used by the bot-herdr chat and Settings (--data takes URI-encoded JSON; agents c
   bh access [standard|full] [--allow "npm test, git commit"] [--git off|branch|worktree] [--repo-history on|off] [--ship-push on|off]   how agents run, what they may do without asking
   bh mockup <file.html> | --data <html>     bh clip     bh preview <image>…     pictures for the chat
   bh files [<path>] [--all]                 a folder's entries for the composer's file browser
+  bh window open [--space <id>] [--folder <path>] [--name <name>]   open (or bring forward) a separate window on a space or folder
   bh models <harness> [--command <exe>] [--refresh]   the models that harness really offers
   bh tools <harness> [--refresh]            the skills and MCP servers that harness has installed (JSON)
   bh tools --list                           every harness, and whether its skills can be read (JSON)`;
@@ -2289,6 +2290,25 @@ async function main(argv) {
       // Opens a file (a question's mockup) in the user's default app, without waiting for it.
       openFile(need(sub, "bh open <file>"));
       return out(flags, { ok: true }, "Opened.");
+    }
+
+    case "window": {
+      // A separate herdr-app window on one space (or a folder's space); a failure is a sentence.
+      const usage = "bh window open [--space <id>] [--folder <path>] [--name <name>] [--json]";
+      const text = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+      const spaceId = text(flags.space);
+      const folder = text(flags.folder) ?? (spaceId ? null : text(args[0]));
+      if (sub !== "open" || (!spaceId && !folder)) throw new UsageError(usage);
+      const WIN = await import("./lib/window.mjs");
+      let opened;
+      try {
+        opened = WIN.openWindow({ spaceId, folder, name: text(flags.name) });
+      } catch (e) {
+        if (!flags.json) throw e;
+        console.log(JSON.stringify({ ok: false, error: e.message }));
+        process.exit(1);
+      }
+      return out(flags, opened, (r) => `${r.action === "launched" ? "Opened" : "Brought forward"} the window for space ${r.spaceId}${r.created ? " (new space)" : ""}.`);
     }
 
     case "files": {
