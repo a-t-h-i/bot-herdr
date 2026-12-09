@@ -796,9 +796,10 @@ function runSuite(cwd, command) {
 
 /** The tree a check saw: HEAD's sha, its diff from HEAD, and every untracked file's path and content. */
 function changeHash(cwd) {
-  const parts = [git(cwd, ["rev-parse", "HEAD"]).out.trim(), git(cwd, ["diff", "HEAD", "--binary"]).out];
+  // bot-herdr's own store is not the project's change (bh task commit and the ship queue skip it too),
+  // whether its files are tracked (diff) or not (untracked).
+  const parts = [git(cwd, ["rev-parse", "HEAD"]).out.trim(), git(cwd, ["diff", "HEAD", "--binary", "--", ".", ":(exclude).bot-herdr"]).out];
   const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard"]).out.split("\n").filter(Boolean);
-  // bot-herdr's own store is not the project's change (bh task commit and the ship queue skip it too).
   for (const file of untracked.filter((f) => f !== ".bot-herdr" && !f.startsWith(".bot-herdr/"))) parts.push(file, readText(join(cwd, file)));
   return createHash("sha1").update(parts.join("\n")).digest("hex");
 }
