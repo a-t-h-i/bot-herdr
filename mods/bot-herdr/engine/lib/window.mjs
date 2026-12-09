@@ -24,7 +24,10 @@ const TRANSIENT_KEYS = [
   "bot-herdr.toast", "bot-herdr.lightbox", "bot-herdr.open-thread", "bot-herdr.thread-shown", "bot-herdr.open-task",
   "bot-herdr.open-work", "bot-herdr.outgoing", "bot-herdr.focus", "bot-herdr.hold", "bot-herdr.picked", "bot-herdr.pick-refresh",
 ];
-const CALLER_ONLY_ENV = ["HC_SESSION", "HC_RUNTIME", "HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"];
+const CALLER_ONLY_ENV = [
+  "HC_SESSION", "HC_RUNTIME", "HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET",
+  "BH_AGENT", "BH_ROLE", "BH_THREAD", "BH_TASK", "BH_STEP", "BH_PARENT", "BH_SPAWN_DEPTH", "BH_LEAD", "BH_NAME", "BH_OUT",
+];
 const ASK_TIMEOUT_MS = 10000;
 
 /** One spelling per folder: forward slashes, no trailing slash but on a root, lower case on Windows. */
@@ -86,11 +89,10 @@ function windowKey(spaceId, folder, platform) {
   return `${slug}-${sha1(id).slice(0, 8)}`;
 }
 
-/** The window's environment: its own app home, the base home for bh, none of the caller's terminal, and every caller BH_* but BH_APP_HOME dropped. */
+/** The window's environment: its own app home, the base home for bh, none of the caller's terminal or agent task; user BH_* settings stay. */
 export function windowLaunchEnv(baseHome, winHome, env = process.env) {
   const next = { ...env };
   for (const key of CALLER_ONLY_ENV) delete next[key];
-  for (const key of Object.keys(next)) if (key.startsWith("BH_") && key !== "BH_APP_HOME") delete next[key];
   return { ...next, HERDR_APP_HOME: winHome, BH_APP_HOME: baseHome };
 }
 
@@ -237,19 +239,27 @@ const homeEnv = (ctx, home) => windowLaunchEnv(ctx.baseHome, home, ctx.env);
 /** The local space already on this folder, else a new one made in the open window without switching to it. */
 function spaceForFolder(ctx) {
   const homes = [...new Set([ctx.baseHome, ctx.callerHome])];
-  const listed = homes.map((home) => ({ home, spaces: ctx.io.listSpaces(ctx.bin, homeEnv(ctx, home)) })).find((x) => Array.isArray(x.spaces));
-  const existing = matchFolder(listed?.spaces, ctx.folder, ctx.platform);
-  if (existing) {
-    ctx.spaceHome = listed.home;
-    return existing;
-  }
-  const home = listed?.home ?? ctx.callerHome;
+  const listings = homes.map((home) => ({ home, spaces: ctx.io.listSpaces(ctx.bin, homeEnv(ctx, home)) })).filter((x) => Array.isArray(x.spaces));
+  const existing = existingFolderSpace(ctx, listings);
+  if (existing) return existing;
+  const home = listings[0]?.home ?? ctx.callerHome;
   ctx.spaceHome = home;
   const made = ctx.io.createSpace(ctx.bin, { folder: ctx.folder, focus: false, ...(ctx.name ? { name: ctx.name } : {}) }, homeEnv(ctx, home));
   ctx.created = true;
   const id = made?.space ?? made?.id ?? matchFolder(ctx.io.listSpaces(ctx.bin, homeEnv(ctx, home)), ctx.folder, ctx.platform);
   if (!id) throw new Error(`herdr-app made no space for ${ctx.folder}.`);
   return String(id);
+}
+
+/** The first answering home's space on this folder, remembering which home holds it. */
+function existingFolderSpace(ctx, listings) {
+  for (const { home, spaces } of listings) {
+    const id = matchFolder(spaces, ctx.folder, ctx.platform);
+    if (!id) continue;
+    ctx.spaceHome = home;
+    return id;
+  }
+  return null;
 }
 
 function matchFolder(spaces, folder, platform) {
@@ -278,8 +288,16 @@ function focusOwnWindow(ctx) {
   return result(ctx, "focused", ctx.winHome, dataLinked);
 }
 
+/** The home whose view.json holds this space: a space made in a second window lives only there. */
+function viewHomeFor(ctx) {
+  if (ctx.spaceHome) return ctx.spaceHome;
+  if (normalizeFolderPath(ctx.callerHome, ctx.platform) === normalizeFolderPath(ctx.baseHome, ctx.platform)) return ctx.baseHome;
+  const spaces = ctx.io.listSpaces(ctx.bin, homeEnv(ctx, ctx.callerHome));
+  return Array.isArray(spaces) && spaces.some((s) => String(s?.id) === ctx.spaceId) ? ctx.callerHome : ctx.baseHome;
+}
+
 function launchWindow(ctx) {
-  const { dataLinked } = prepareWindowHome({ baseHome: ctx.baseHome, winHome: ctx.winHome, spaceId: ctx.spaceId, folder: ctx.folder, viewHome: ctx.spaceHome ?? ctx.baseHome, platform: ctx.platform });
+  const { dataLinked } = prepareWindowHome({ baseHome: ctx.baseHome, winHome: ctx.winHome, spaceId: ctx.spaceId, folder: ctx.folder, viewHome: viewHomeFor(ctx), platform: ctx.platform });
   const cwd = ctx.folder && existsSync(ctx.folder) ? ctx.folder : ctx.baseHome;
   ctx.io.launchDetached(ctx.bin, homeEnv(ctx, ctx.winHome), cwd);
   return result(ctx, "launched", ctx.winHome, dataLinked);

@@ -92,12 +92,13 @@ test("windowHomeFor is deterministic, sits under cache (not data) and sanitizes 
   assert.match(f1, /folder-[0-9a-f]{16}$/);
 });
 
-test("windowLaunchEnv keeps the shared core and home, drops the caller's terminal and every BH_* but BH_APP_HOME", () => {
+test("windowLaunchEnv keeps the shared core, home and user BH_* settings, drops the caller's terminal and agent task", () => {
   const env = windowLaunchEnv("/base", "/win", {
     HOME: "/h", HC_SOCKET: "/s", PATH: "/p", HC_TERMINAL_ID: "t1", HC_SESSION: "x", BH_AGENT: "dev", BH_ROLE: "sub", BH_THREAD: "th", HERDR_APP_HOME: "/old",
     BH_TASK: "t", BH_STEP: "2", BH_PARENT: "p", BH_SPAWN_DEPTH: "1", BH_LEAD: "l", BH_NAME: "n",
+    BH_BROWSER: "/chrome", BH_OUT: "/o",
   });
-  assert.deepEqual(env, { HOME: "/h", HC_SOCKET: "/s", PATH: "/p", HERDR_APP_HOME: "/win", BH_APP_HOME: "/base" });
+  assert.deepEqual(env, { HOME: "/h", HC_SOCKET: "/s", PATH: "/p", BH_BROWSER: "/chrome", HERDR_APP_HOME: "/win", BH_APP_HOME: "/base" });
 });
 
 test("prepareWindowHome links shared folders, copies configs and seeds its own state", (t) => {
@@ -260,6 +261,43 @@ test("openWindow --folder seeds view.json from the window that made the space wh
   const view = readJ(join(r.appHome, "view.json"));
   assert.equal(view.active, "sp-new");
   assert.deepEqual(view.spaces, ["sp-a", "sp-new"]);
+});
+
+test("openWindow --space from a second window seeds view.json from the window that lists the space", (t) => {
+  const base = baseHome(t);
+  const caller = windowHomeFor(base, { spaceId: "sp-a" });
+  mkdirSync(caller, { recursive: true });
+  writeJ(join(caller, "view.json"), { active: "sp-a", spaces: ["sp-a", "sp-b", "sp-c"] });
+  const io = fakeIo({ spacesByHome: { [caller]: [{ id: "sp-c", folder: "/x", machine: null }] } });
+  const r = openWindow({ spaceId: "sp-c", env: { BH_APP_HOME: base, HERDR_APP_HOME: caller }, io });
+  assert.equal(r.action, "launched");
+  assert.deepEqual(readJ(join(r.appHome, "view.json")), { active: "sp-c", spaces: ["sp-a", "sp-b", "sp-c"] });
+});
+
+test("openWindow --space from a second window seeds from the base when the caller does not list it", (t) => {
+  const base = baseHome(t);
+  const caller = windowHomeFor(base, { spaceId: "sp-a" });
+  mkdirSync(caller, { recursive: true });
+  writeJ(join(caller, "view.json"), { active: "sp-a", spaces: ["sp-a", "sp-b", "sp-c"] });
+  const io = fakeIo({ spacesByHome: { [caller]: [] } });
+  const r = openWindow({ spaceId: "sp-b", env: { BH_APP_HOME: base, HERDR_APP_HOME: caller }, io });
+  const view = readJ(join(r.appHome, "view.json"));
+  assert.equal(view.active, "sp-b");
+  assert.deepEqual(view.spaces, ["sp-a", "sp-b"]);
+});
+
+test("openWindow --folder reuses a space only the second window has", (t) => {
+  const base = baseHome(t);
+  const caller = windowHomeFor(base, { spaceId: "sp-a" });
+  mkdirSync(caller, { recursive: true });
+  writeJ(join(caller, "view.json"), { active: "sp-a", spaces: ["sp-a", "sp-b", "sp-c"] });
+  const proj = join(tempDir(t), "proj");
+  mkdirSync(proj);
+  const io = fakeIo({ spacesByHome: { [base]: [], [caller]: [{ id: "sp-c", folder: proj, machine: null }] } });
+  const r = openWindow({ folder: proj, env: { BH_APP_HOME: base, HERDR_APP_HOME: caller }, io });
+  assert.equal(r.spaceId, "sp-c");
+  assert.equal(r.created, false);
+  assert.equal(io.calls.some((c) => c[0] === "new"), false);
 });
 
 test("openWindow: a missing folder fails plainly; a remote space's folder falls back to a safe cwd", (t) => {
