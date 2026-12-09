@@ -1227,9 +1227,6 @@ export class Chat {
         .px(SPACE[3])
         .py(SPACE[2])
         .rounded(SIZE.radius)
-        .bg(c.fill)
-        .border_1()
-        .border_color(c.edge)
         .on_click((_ev, cx) => this.openKids(e.id, cx))
         .children(e.children.slice(0, KID_BADGES).map((k) => agentBadge(c, k.from?.name ?? "Agent", CHIP)))
         .when(n > KID_BADGES, (el) => el.child(div().text_size(TYPE.xs).text_color(c.faint).child(`+${n - KID_BADGES}`)))
@@ -1237,7 +1234,7 @@ export class Chat {
         .child(div().flex_1().min_w(0).truncate().text_size(TYPE.sm).text_color(c.muted).child(`· ${names}`))
         .child(svg(ICON(open ? "chevron-down" : "chevron-right")).flex_none().size(GLYPH.sm).text_color(c.faint)),
       c,
-      `bh-kids-${e.id}`, { edge: true },
+      `bh-kids-${e.id}`,
     );
   }
 
