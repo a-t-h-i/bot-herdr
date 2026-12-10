@@ -59,6 +59,35 @@ const agents = liveAgents;
 const HEADLESS_LABEL = "bot-herdr.headless";
 const runsHeadlessAt = (address) => Boolean(terminals().find((t) => t.address === address)?.labels?.[HEADLESS_LABEL]);
 
+/** A folder path in one shape: forward slashes, no trailing slash (but `/` and `C:/` stay). */
+const folderKey = (folder, windows) => {
+  let p = String(folder ?? "").replace(/\\/g, "/");
+  while (p.length > 1 && p.endsWith("/") && !/^[A-Za-z]:\/$/.test(p)) p = p.slice(0, -1);
+  return windows ? p.toLowerCase() : p;
+};
+
+/** The local space open on `folder`, or null. */
+export function findSpaceByFolder(list, folder, platform = herdrWindow()?.platform) {
+  const windows = platform === "windows";
+  const want = folderKey(folder, windows);
+  if (!want) return null;
+  return (list ?? []).find((s) => !s.machine && s.folder && folderKey(s.folder, windows) === want) ?? null;
+}
+
+/** `bh window open`'s arguments for a space, a folder, or both. */
+export function windowOpenArgs({ spaceId = null, folder = null } = {}) {
+  return ["window", "open", ...(spaceId ? ["--space", spaceId] : []), ...(folder ? ["--folder", folder] : []), "--json"];
+}
+
+/** Why `bh window open` failed: its JSON `error`, else the first line it printed. */
+export function windowOpenError(r) {
+  try {
+    const error = JSON.parse(r?.stdout || "")?.error;
+    if (error) return String(error);
+  } catch {}
+  return String(r?.stderr || r?.stdout || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+}
+
 /** How far in from the box's sides a pane starts: past the box's corner curve, so the joins meet a straight edge. */
 const PANE_INSET = SIZE.radius + 6;
 
@@ -1117,10 +1146,17 @@ export class Composer {
     cx.notify();
   }
 
-  attachBrowse(cx) {
+  /** What the browser would attach or open: the picked entries, else the folder it shows. */
+  browseTarget() {
     const b = this.browse;
     const paths = [...(b?.selected ?? [])];
     if (!paths.length && b?.folders && b.path) paths.push(b.path);
+    return paths;
+  }
+
+  attachBrowse(cx) {
+    const b = this.browse;
+    const paths = this.browseTarget();
     if (!paths.length) return;
     this.browse = null;
     if (b.purpose === "open") return this.openSpace(paths[0], cx);
@@ -1136,6 +1172,36 @@ export class Composer {
     run("space.new", { folder });
     this.input.focus();
     cx.notify();
+  }
+
+  /** Opens a space or folder in its own bot-herdr window; this one stays where it is. */
+  launchNewWindow({ spaceId = null, folder = null, cwd = projectDir() }, cx) {
+    cx.spawn(async (cx) => {
+      const r = await bh(windowOpenArgs({ spaceId, folder }), { cwd });
+      if (r.code === 0) return;
+      this.say(windowOpenError(r) || "Couldn't open a new window.", cx, "error");
+    });
+  }
+
+  /** A space row's "Open in new window": the pane closes, the current chat stays put. */
+  openSpaceNewWindow(space, cx) {
+    this.pane = null;
+    this.input.focus();
+    cx.notify();
+    this.launchNewWindow({ spaceId: space.id, folder: space.machine ? null : space.folder || null, cwd: projectDir(space) }, cx);
+  }
+
+  /** The folder browser's "New window": an open space on that folder is reused, else one is made there. */
+  openBrowseNewWindow(cx) {
+    const [folder] = this.browseTarget();
+    if (!folder) return;
+    this.browse = null;
+    this.pane = null;
+    this.browseSearch.set_value("");
+    this.input.focus();
+    cx.notify();
+    const existing = findSpaceByFolder(this.allSpaces(), folder);
+    this.launchNewWindow({ spaceId: existing?.id ?? null, folder, cwd: folder }, cx);
   }
 
   /** A typed path (another machine, or this one): attached as it is. */
@@ -1289,11 +1355,13 @@ export class Composer {
         h_flex().gap(SPACE[3]).items_center()
           // The drive list is no folder of its own: nothing to count, nothing to attach, just a
           // drive to pick.
-          .child(div().flex_1().text_size(TYPE.xs).text_color(c.muted).child(b.path ? `${b.selected.size} selected` : "Pick a drive"))
+          .child(div().flex_1().min_w(0).truncate().text_size(TYPE.xs).text_color(c.muted).child(b.path ? `${b.selected.size} selected` : "Pick a drive"))
           .child(toggle(this.id("bc-browse-hidden"), "Show hidden", b.hidden, (_e, cx) => {
             b.hidden = !b.hidden;
             this.loadBrowse(cx);
           }))
+          .when(b.purpose === "open" && Boolean(b.path), (el) => el.child(actionButton(c, this.id("bc-browse-new-window"), "New window",
+            (_e, cx) => this.openBrowseNewWindow(cx), { tone: "secondary", tooltip: "Open in a new bot-herdr window" })))
           .when(Boolean(b.path), (el) => el.child(primary(this.id("bc-browse-attach"),
             b.purpose === "open" ? (b.selected.size ? "Open" : "Open this folder") : b.folders && !b.selected.size ? "Attach this folder" : "Attach",
             (_e, cx) => this.attachBrowse(cx)))),
@@ -2306,6 +2374,51 @@ export class Composer {
 
   // ── The pane that grows out of the top ─────────────────────────────────────────────────────
 
+  /** A row in the spaces pane: a click switches to it here; its end button opens it in a new window. */
+  spaceRow(c, s, i, total, current) {
+    return clickable(
+      h_flex().h(ROW).px(SPACE[3]).gap(SPACE[3]).items_center().rounded(SIZE.nested)
+        .when(s.id === current, (el) => el.bg(c.hover))
+        .opacity(this.ready ? 1 : 0)
+        .transition("opacity", { ...MOTION.row, delay: (total - i) * MOTION.stagger })
+        .on_click((_e, cx) => this.switchSpace(s, cx))
+        .child(svg(ICON("folder")).size(GLYPH.md).text_color(c.muted))
+        .child(div().text_size(TYPE.md).font_medium().truncate().child(s.name))
+        .when(Boolean(s.branch), (el) => el.child(div().text_size(TYPE.sm).text_color(c.faint).truncate().child(s.branch)))
+        .child(div().flex_1())
+        .when(Boolean(s.status), (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child(s.status === "blocked" ? "needs you" : s.status)))
+        .child(this.spaceNewWindowButton(c, s)),
+      c,
+      this.id(`bc-sp-${s.id}`),
+    );
+  }
+
+  /** A space row's click: this window switches to that space in place. */
+  switchSpace(s, cx) {
+    hold();
+    run("space.select", { id: s.id });
+    this.pane = null;
+    this.input.focus();
+    cx.notify();
+  }
+
+  /** The quiet pop-out at a space row's end; it never switches this window's space. */
+  spaceNewWindowButton(c, s) {
+    return clickable(
+      div().flex_none().h(CONTROL).w(CONTROL).flex().items_center().justify_center().rounded(SIZE.nested)
+        .tooltip("Open in new window")
+        .accessibility_label(`Open ${s.name} in new window`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.openSpaceNewWindow(s, cx);
+        })
+        .child(svg(ICON("external-link")).size(GLYPH.sm).text_color(c.muted)),
+      c,
+      this.id(`bc-sp-win-${s.id}`),
+    );
+  }
+
   paneView(c, width) {
     const kind = this.paneNow();
     if (!kind) return null;
@@ -2339,7 +2452,7 @@ export class Composer {
         .children(shown.map((r, i) => this.row(c, r, this.offset + i, shown.length - 1 - i, team)));
     } else if (kind === "attach" && this.browse) {
       const got = this.browseBody(c);
-      size = { w: 420, h: got.h };
+      size = { w: this.browse.purpose === "open" ? 480 : 420, h: got.h };
       body = got.body;
       pad = { x: SPACE[3], top: SPACE[3], bottom: SPACE[3] };
     } else if (kind === "model") {
@@ -2358,35 +2471,10 @@ export class Composer {
       const list = this.allSpaces();
       const current = this.space()?.id;
       const shown = list.slice(0, 7);
-      size = { w: 400, h: 12 + (shown.length + 1) * ROW };
+      size = { w: 420, h: 12 + (shown.length + 1) * ROW };
       body = v_flex()
         .w_full()
-        .children(shown.map((s, i) =>
-          clickable(
-            h_flex()
-              .h(ROW)
-              .px(SPACE[3])
-              .gap(SPACE[3])
-              .items_center()
-              .rounded(SIZE.nested)
-              .when(s.id === current, (el) => el.bg(c.hover))
-              .opacity(this.ready ? 1 : 0)
-              .transition("opacity", { ...MOTION.row, delay: (shown.length - i) * MOTION.stagger })
-              .on_click((_e, cx) => {
-                hold();
-                run("space.select", { id: s.id });
-                this.pane = null;
-                this.input.focus();
-                cx.notify();
-              })
-              .child(svg(ICON("folder")).size(GLYPH.md).text_color(c.muted))
-              .child(div().text_size(TYPE.md).font_medium().truncate().child(s.name))
-              .when(Boolean(s.branch), (el) => el.child(div().text_size(TYPE.sm).text_color(c.faint).truncate().child(s.branch)))
-              .child(div().flex_1())
-              .when(Boolean(s.status), (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child(s.status === "blocked" ? "needs you" : s.status))),
-            c,
-            this.id(`bc-sp-${s.id}`),
-          )))
+        .children(shown.map((s, i) => this.spaceRow(c, s, i, shown.length, current)))
         // The same browser as attaching, listing folders: the system's folder dialog isn't
         // there everywhere (a phone, a bare Linux), and failing it just closed the pane.
         .child(this.menuItem(c, this.id("bc-open-folder"), "folder-plus", "Open folder…", 0, (_e, cx) => this.openBrowser(cx, { folders: true, purpose: "open" })));

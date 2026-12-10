@@ -49,7 +49,8 @@ const runAsync = (args) => new Promise((resolve) => {
 
 /** The holder script: takes a task's lock, waits for `<go>`, deletes the task folder, then lets go. */
 const holderScript = join(tmp, "hold-task-lock.mjs");
-const CORE = fileURLToPath(new URL("../mods/bot-herdr/engine/lib/core.mjs", import.meta.url));
+// A file:// URL: an ESM import of a bare Windows path (C:\...) fails with ERR_UNSUPPORTED_ESM_URL_SCHEME.
+const CORE = new URL("../mods/bot-herdr/engine/lib/core.mjs", import.meta.url).href;
 writeFileSync(holderScript, [
   `import { existsSync, rmSync } from "node:fs";`,
   `import { withLock } from ${JSON.stringify(CORE)};`,

@@ -19,6 +19,7 @@ mkdirSync(HOME, { recursive: true });
 process.env.BH_APP_HOME = APP;
 process.env.XDG_CONFIG_HOME = join(tmp, "xdg");
 process.env.HOME = HOME;
+process.env.USERPROFILE = HOME; // os.homedir() reads USERPROFILE on Windows, not HOME
 
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const C = await import(new URL("../mods/bot-herdr/engine/classifier/index.mjs", import.meta.url));
@@ -125,7 +126,7 @@ function setClassifier(enabled) {
 }
 const run = (...args) => spawnSync(process.execPath, [BH, ...args], {
   cwd: PROJECT, encoding: "utf8", timeout: 60000,
-  env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HOME, HC_TERMINAL_ID: "", BH_AGENT: "", PATH: "" },
+  env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HOME, USERPROFILE: HOME, HC_TERMINAL_ID: "", BH_AGENT: "", PATH: "" },
 });
 
 test("bh task new stores the picks for every agent but the lead, in one call", () => {
@@ -136,7 +137,7 @@ test("bh task new stores the picks for every agent but the lead, in one call", (
   const r = run("task", "new", "Add a health endpoint", "--json");
   assert.equal(r.status, 0, r.stderr);
   const task = JSON.parse(r.stdout);
-  assert.deepEqual(Object.keys(task.skills).sort(), ["advisor", "design", "dev", "qa", "research", "scout"]);
+  assert.deepEqual(Object.keys(task.skills).sort(), ["advisor", "design", "dev", "qa", "research", "scout", "sub-orchestrator"]);
   assert.deepEqual(task.skills.dev, { picked: ["alpha"], added: [] });
   assert.deepEqual(task.skills.advisor, { picked: ["alpha"], added: [] });
   assert.match(r.stdout, /"picked": \[/);
