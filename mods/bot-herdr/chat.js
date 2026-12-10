@@ -10,7 +10,7 @@ import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, InputState, Input } from "gpui-base";
 import { terminals, spaces, focused, settings, shared, readTextFile, appHome, window as herdrWindow } from "herdr";
 import * as fs from "fs/promises";
-import { SIZE, ICON, TYPE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, GLYPH, MOTION, SCRIM, textWidth, agentInk, clickable, isLight, foldRegion, keepPress, threadTone } from "./look.js";
+import { SIZE, ICON, TYPE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, GLYPH, MOTION, SCRIM, textWidth, agentInk, clickable, isLight, foldRegion, keepPress, threadTone, motionFrame } from "./look.js";
 import { actionButton } from "./button.js";
 import { stateView } from "./switch.js";
 import { colors } from "./theme.js";
@@ -730,7 +730,7 @@ export class Chat {
 
   render(cx) {
     const withFrame = this.composer?.withFrame ? (fn) => this.composer.withFrame(fn) : (fn) => fn();
-    return withFrame(() => this.renderFrame(cx));
+    return motionFrame(() => withFrame(() => this.renderFrame(cx)));
   }
 
   renderFrame(cx) {

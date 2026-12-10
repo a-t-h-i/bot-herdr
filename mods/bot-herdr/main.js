@@ -20,7 +20,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, settings, shared, setShared } from "herdr";
-import { SIZE, TYPE, LINE, SPACE, palette, setMotionSource, motionReduced, REDUCE_MOTION_KEY, clickable, RADIUS, TYPE_SCALE } from "./look.js";
+import { SIZE, TYPE, LINE, SPACE, palette, setMotionSource, motionFrame, motionReduced, REDUCE_MOTION_KEY, clickable, RADIUS, TYPE_SCALE } from "./look.js";
 import { colors } from "./theme.js";
 import { actionButton } from "./button.js";
 import { KEYMAP_OPEN, overlayRows } from "./keymap.js";
@@ -265,7 +265,12 @@ export class BotHerdr extends View {
     }
   }
 
+  /** One frame: Reduce motion is read once for the whole view (motionFrame). */
   render(cx) {
+    return motionFrame(() => this.renderPage(cx));
+  }
+
+  renderPage(cx) {
     if (this.lastError || !this.page) return this.renderFallback(this.lastError);
     const { node, error } = safeRender(this.page, cx, {
       view: this.viewName,

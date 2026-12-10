@@ -239,12 +239,30 @@ export function setMotionSource(read) {
   motionSource = typeof read === "function" ? read : () => false;
 }
 
-/** Whether motion is reduced now: frames freeze on their first glyph and fades are instant. */
-export function reducedMotion() {
+// The answer held while motionFrame runs.
+let frameMotion = null;
+
+function readMotion() {
   try {
     return Boolean(motionSource());
   } catch {
     return false;
+  }
+}
+
+/** Whether motion is reduced now: frames freeze on their first glyph and fades are instant. */
+export function reducedMotion() {
+  return frameMotion ?? readMotion();
+}
+
+/** Runs fn with Reduce motion read once: every MOTION lookup inside it reuses that answer. Re-entrant. */
+export function motionFrame(fn) {
+  if (frameMotion !== null) return fn();
+  frameMotion = readMotion();
+  try {
+    return fn();
+  } finally {
+    frameMotion = null;
   }
 }
 
