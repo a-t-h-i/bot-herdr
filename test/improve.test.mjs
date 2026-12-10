@@ -44,6 +44,7 @@ function repo(files = { "src/a.mjs": "export const a = 1;\n" }) {
   git(dir, "config", "user.name", "t");
   git(dir, "config", "user.email", "t@t");
   git(dir, "config", "commit.gpgsign", "false");
+  git(dir, "config", "core.autocrlf", "false"); // a system autocrlf=true (Git for Windows) would rewrite checkouts to CRLF
   for (const [path, text] of Object.entries(files)) write(dir, path, text);
   git(dir, "add", "-A");
   assert.equal(git(dir, "commit", "-q", "-m", "init").status, 0);

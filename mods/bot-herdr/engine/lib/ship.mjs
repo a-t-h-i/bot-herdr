@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { lstatSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
 import { canonicalProjectDir } from "./ask.mjs";
@@ -244,6 +244,7 @@ function integrate(root, task, main, runCheck) {
   dropWorktree(root, path);
   const added = git(root, ["worktree", "add", "--detach", path, main]);
   if (added.code !== 0) return { ok: false, reason: `could not make the integration worktree: ${firstLine(added)}` };
+  linkModules(root, path);
   const merge = git(path, [...gitIdentity(path), "merge", "--no-ff", task.git.branch, "-m", `Ship ${task.title} (${task.id})`]);
   if (merge.code !== 0) return conflictOf(root, path, merge);
   const check = runCheck ? runCheck(path, main) : defaultCheck(path, main);
@@ -292,7 +293,22 @@ function land(root, task, main, merged, ref = rollbackRef(task.id)) {
   return "";
 }
 
+/** The project's node_modules linked into the integration worktree, so its check finds the same tools (typescript). */
+function linkModules(root, path) {
+  const from = join(root, "node_modules");
+  const to = join(path, "node_modules");
+  if (!exists(from) || exists(to)) return;
+  try { symlinkSync(from, to, "junction"); } catch { /* the check then reports the missing tool */ }
+}
+
+/** The node_modules link goes first, so removing the worktree never reaches the project's own modules. */
+function unlinkModules(path) {
+  const link = join(path, "node_modules");
+  try { if (lstatSync(link).isSymbolicLink()) unlinkSync(link); } catch { /* no link */ }
+}
+
 function dropWorktree(root, path) {
+  unlinkModules(path);
   if (exists(path)) git(root, ["worktree", "remove", "--force", path]);
   git(root, ["worktree", "prune"]);
   if (exists(path)) rmSync(path, { recursive: true, force: true });
