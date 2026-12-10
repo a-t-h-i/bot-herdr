@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,30 +107,42 @@ test("searchProject: bad regex, a missing backend and a non-git explicit backend
   assert.throws(() => common.listProjectFiles(outside, { backend: "rg", toolOpts: { binDir: empty, env: { PATH: empty }, platform: process.platform } }), /not installed/i);
 });
 
-test("resolveTool: bundled first, then PATH, and Linux shadow-utils sg is never ast-grep", () => {
+/** A tool's file name as the current OS looks it up: `rg.exe` on Windows. */
+const exe = (name) => (process.platform === "win32" ? `${name}.exe` : name);
+
+test("resolveTool: bundled first, then PATH", () => {
   const root = mkdtempSync(join(tmpdir(), "bh-tools-"));
   const bin = join(root, "bin");
   const pathDir = join(root, "path");
   mkdirSync(bin, { recursive: true });
   mkdirSync(pathDir, { recursive: true });
-  writeFileSync(join(bin, "rg"), "");
-  writeFileSync(join(pathDir, "rg"), "");
+  writeFileSync(join(bin, exe("rg")), "");
+  writeFileSync(join(pathDir, exe("rg")), "");
+  writeFileSync(join(pathDir, exe("ast-grep")), "");
   common.resetToolCache();
-  const opts = { platform: "linux", env: { PATH: pathDir } };
-  assert.equal(common.resolveTool("rg", { ...opts, binDir: bin }), join(bin, "rg"));
-  assert.equal(common.resolveTool("rg", { ...opts, binDir: join(root, "none") }), join(pathDir, "rg"));
+  const opts = { platform: process.platform, env: { PATH: pathDir } };
+  assert.equal(common.resolveTool("rg", { ...opts, binDir: bin }), join(bin, exe("rg")));
+  assert.equal(common.resolveTool("rg", { ...opts, binDir: join(root, "none") }), join(pathDir, exe("rg")));
+  assert.equal(common.resolveTool("ast-grep", { ...opts, binDir: join(root, "none") }), join(pathDir, exe("ast-grep")));
+});
 
+// The fake `sg` is a shell script and PATH is `:`-joined, so this Linux case runs where both work.
+test("resolveTool: Linux shadow-utils sg is never ast-grep", { skip: process.platform === "win32" && "shell-script fakes do not run on Windows" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "bh-tools-"));
+  const pathDir = join(root, "path");
+  mkdirSync(pathDir, { recursive: true });
+  const opts = { platform: "linux", env: { PATH: pathDir }, binDir: join(root, "none") };
   const sg = join(pathDir, "sg");
   writeFileSync(sg, "#!/bin/sh\necho 'sg from shadow-utils'\n");
   chmodSync(sg, 0o755);
   common.resetToolCache();
-  assert.equal(common.resolveTool("ast-grep", { ...opts, binDir: join(root, "none") }), undefined);
+  assert.equal(common.resolveTool("ast-grep", opts), undefined);
   writeFileSync(sg, "#!/bin/sh\necho 'ast-grep 0.51.3'\n");
   common.resetToolCache();
-  assert.equal(common.resolveTool("ast-grep", { ...opts, binDir: join(root, "none") }), sg);
+  assert.equal(common.resolveTool("ast-grep", opts), sg);
   writeFileSync(join(pathDir, "ast-grep"), "");
   common.resetToolCache();
-  assert.equal(common.resolveTool("ast-grep", { ...opts, binDir: join(root, "none") }), join(pathDir, "ast-grep"));
+  assert.equal(common.resolveTool("ast-grep", opts), join(pathDir, "ast-grep"));
 });
 
 test("security: leading-dash and shell-metacharacter patterns stay data, and ../ never escapes", () => {
@@ -207,14 +219,27 @@ test("scripts: traversal arguments exit 2, find_symbol rejects a path as a name,
   assert.match(missing.err, /ast-grep is not installed/);
 });
 
+/**
+ * A fake ast-grep in `bin` that runs `body` (CommonJS) on this Node. Windows cannot run a shebang
+ * script, so there it is a copy of node.exe named ast-grep.exe, which runs `<root>/run`: ast_search
+ * calls the tool as `ast-grep run …` from the project root.
+ */
+function fakeAstGrep(bin, root, body) {
+  if (process.platform !== "win32") {
+    writeFileSync(join(bin, "ast-grep"), `#!/usr/bin/env node\n${body}`);
+    chmodSync(join(bin, "ast-grep"), 0o755);
+    return;
+  }
+  copyFileSync(process.execPath, join(bin, "ast-grep.exe"));
+  writeFileSync(join(root, "run"), body);
+}
+
 test("scripts: ast_search reads ast-grep JSON stream, normalizes paths and caps output", () => {
   const root = fixture();
   const bin = join(root, "fake-bin");
   mkdirSync(bin, { recursive: true });
-  const fake = join(bin, "ast-grep");
   const seen = join(bin, "argv.jsonl");
-  writeFileSync(fake, `#!/usr/bin/env node\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconst rows = [{ file: "src/app.js", line: 2, text: "  decide(input);" }, { file: ".bot-herdr/noise.js", line: 1, text: "needle" }];\nprocess.stdout.write(rows.map((row) => JSON.stringify(row)).join("\\n") + "\\n");\n`);
-  chmodSync(fake, 0o755);
+  fakeAstGrep(bin, root, `const { appendFileSync } = require("node:fs");\nappendFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconst rows = [{ file: "src/app.js", line: 2, text: "  decide(input);" }, { file: ".bot-herdr/noise.js", line: 1, text: "needle" }];\nprocess.stdout.write(rows.map((row) => JSON.stringify(row)).join("\\n") + "\\n");\n`);
   const result = run("ast_search", ["decide($A)"], root, { BH_BIN_DIR: bin });
   assert.equal(result.code, 0, result.err);
   assert.match(result.out, /src\/app\.js:2: decide\(input\);/);

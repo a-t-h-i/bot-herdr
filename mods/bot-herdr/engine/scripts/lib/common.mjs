@@ -7,6 +7,13 @@ import { ENGINE, parseArgs as parseOptions, projectRoot as gitTop, sh as run } f
 /** Run a command; never throws. The engine's own runner: the scripts are part of its package. */
 export const sh = run;
 
+/** The env a project's test run gets: the caller's own, minus herdr's session (HC_*, BH_*) and node --test's parent context, so tests never reach the real herdr. */
+export function testEnv(env = process.env, extra = {}) {
+  const keep = ([key]) => !/^(HC|BH)_/.test(key.toUpperCase()) && key.toUpperCase() !== "NODE_TEST_CONTEXT";
+  const clean = Object.fromEntries(Object.entries(env).filter(keep));
+  return { ...clean, ...extra };
+}
+
 /** A project path as the rest of the world sees it: forward slashes, no leading `./`. */
 export function toPosix(path) {
   return String(path ?? "").replace(/\\/g, "/").replace(/^(\.\/)+/, "");

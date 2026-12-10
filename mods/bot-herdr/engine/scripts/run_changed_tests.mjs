@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // purpose: run only the tests that cover the files changed on this branch (or given files), with a timeout; prints the command, the tail of its output and the exit code, and with --json how many ran and which files no test names
 // usage: node {script} [files…] [--base <ref>] [--timeout <seconds>] [--dry-run] [--json]
-import { baseRef, changedFiles, detect, isCode, isTest, parseArgs, projectRoot, resolveCmd, resolveLocalBin, sh, tail, testCounts, testsFor, toPosix } from "./lib/common.mjs";
+import { baseRef, changedFiles, detect, isCode, isTest, parseArgs, projectRoot, resolveCmd, resolveLocalBin, sh, tail, testCounts, testEnv, testsFor, toPosix } from "./lib/common.mjs";
 
 const { flags, rest } = parseArgs();
 const root = projectRoot();
@@ -58,7 +58,7 @@ const command = run.label ?? `${run.cmd} ${run.args.join(" ")}`;
 say(`$ ${command}`);
 if (flags["dry-run"]) finish({ command, untested }, 0);
 const seconds = Number(flags.timeout ?? 300);
-const result = sh(run.cmd, run.args, { cwd: root, timeout: seconds * 1000, env: { ...process.env, CI: "1", FORCE_COLOR: "0" } });
+const result = sh(run.cmd, run.args, { cwd: root, timeout: seconds * 1000, env: testEnv(process.env, { CI: "1", FORCE_COLOR: "0" }) });
 const output = `${result.out}${result.err ? `\n${result.err}` : ""}`;
 say(tail(output));
 say(result.code === 0 ? "PASS" : `FAIL (exit ${result.code})`);
