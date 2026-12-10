@@ -15,7 +15,7 @@ import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
 import { parseDurationMs, stopLead } from "./workthread.mjs";
 import { writeEvent } from "./scheduler.mjs";
-import { tail } from "../scripts/lib/common.mjs";
+import { tail, testEnv } from "../scripts/lib/common.mjs";
 
 export const SHIP_STATES = ["ready", "shipping", "shipped", "reopened", "failed"];
 export const shipQueueFile = (root) => store(root, "ship", "queue.json");
@@ -267,8 +267,8 @@ function conflictOf(root, path, merge) {
 
 /** The post-merge `bh check` against main, in the integration worktree and tied to no task. */
 function defaultCheck(cwd, main) {
-  const env = { ...process.env, FORCE_COLOR: "0" };
-  for (const key of ["BH_TASK", "BH_THREAD", "BH_STEP", "NODE_TEST_CONTEXT"]) delete env[key];
+  // BH_APP_HOME stays only because `bh check` reads its settings from it; the test runs below it strip it.
+  const env = testEnv(process.env, { FORCE_COLOR: "0", ...(process.env.BH_APP_HOME ? { BH_APP_HOME: process.env.BH_APP_HOME } : {}) });
   const r = spawnSync(process.execPath, [BH, "check", "--base", main, "--no-task"], { cwd, encoding: "utf8", timeout: 900000, env, windowsHide: true });
   return { exit: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }

@@ -34,7 +34,7 @@ import * as SCH from "./lib/scheduler.mjs";
 import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
-import { tail, testCommand, testCounts, listProjectFiles } from "./scripts/lib/common.mjs";
+import { tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
 import { fileKey, logReply, replyText } from "./lib/agent.mjs";
 
 const HELP = `bh: bot-herdr's tools. Run from the project folder. Add --json for machine-readable output.
@@ -789,8 +789,8 @@ function scriptSummary(run) {
 
 /** The project's own test command, run whole: `npm test` is not one binary, so it gets a shell. */
 function runSuite(cwd, command) {
-  const env = { ...process.env, FORCE_COLOR: "0" };
-  delete env.NODE_TEST_CONTEXT; // the project's tests are their own run, not part of a caller's
+  // The project's tests are their own run: not part of a caller's node --test, nor of its herdr session.
+  const env = testEnv(process.env, { FORCE_COLOR: "0" });
   const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: 600000, env });
   return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
