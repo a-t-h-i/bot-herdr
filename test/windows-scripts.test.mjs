@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as common from "../mods/bot-herdr/engine/scripts/lib/common.mjs";
 import * as S from "../mods/bot-herdr/engine/lib/scripts.mjs";
@@ -203,9 +203,12 @@ test("check_changed reads pyproject.toml itself and resolves python without cat/
   const python = join(bin, "python3");
   writeFileSync(python, "#!/bin/sh\nexit 0\n");
   chmodSync(python, 0o755);
-  const result = run("check_changed", ["a.py", "--json"], root, { PATH: `${bin}:${process.env.PATH}` });
-  assert.equal(result.code, 0, result.err);
+  const result = run("check_changed", ["a.py", "--json"], root, { PATH: `${bin}${delimiter}${process.env.PATH}` });
   const parsed = JSON.parse(result.out);
   assert.ok(parsed.checks.some((check) => check.name === "mypy"));
   assert.ok(parsed.checks.some((check) => check.name === "python syntax"));
+  assert.doesNotMatch(parsed.report, /ENOENT|is not recognized|cat:/);
+  // Windows spawns python without a shell, so only .exe files run and the sh fake can't stand in:
+  // there the exit code is the real python's, and only the fake run can promise 0.
+  if (process.platform !== "win32") assert.equal(result.code, 0, result.err);
 });

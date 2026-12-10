@@ -2,6 +2,7 @@
 // - roster() and migrateArgs() stay safe on malformed/legacy/null inputs without mutating them.
 // - Composer.render() and Chat.render() read shared(ROSTER_KEY) and bridge state once per frame,
 //   never per known harness, per suggestion row, per inline token, or per visible message.
+// - Reduce motion (shared + settings over the bridge) is read once per frame, not per MOTION lookup.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -261,6 +262,66 @@ test("Chat.render() reads shared(ROSTER_KEY) and bridge snapshots once across 40
   chat.render(cx);
   assert.equal(state.counts.shared.get(ROSTER_KEY), 1);
   assert.equal(chat.composer.leadEntry().harness, "codex");
+});
+
+test("Chat.render() reads Reduce motion once per frame across 40 messages", async () => {
+  const { setMotionSource, reducedMotion } = await import("../mods/bot-herdr/look.js");
+  let reads = 0;
+  setMotionSource(() => {
+    reads += 1;
+    return false;
+  });
+  try {
+    const cx = fakeCx();
+    const chat = new Chat();
+    chat.init({}, cx);
+    chat.composer.known = KNOWN_10;
+    chat.entries = [];
+    for (let i = 0; i < 60; i++) {
+      const at = 1700000000000 + i * 1000;
+      chat.entries.push(i % 2 === 0
+        ? { id: `a-${i}`, at, space: "s1", kind: "agent", text: `Report ${i}`, from: { address: "t1", name: "Orchestrator" } }
+        : { id: `m-${i}`, at, space: "s1", kind: "me", text: `Message ${i}`, to: ["Orchestrator"] });
+    }
+    chat.render(cx);
+    reads = 0;
+    chat.render(cx);
+    assert.equal(reads, 1, "Chat.render() must read Reduce motion once per frame");
+
+    reads = 0;
+    reducedMotion();
+    reducedMotion();
+    assert.equal(reads, 2, "outside a frame each call reads fresh");
+  } finally {
+    setMotionSource(() => false);
+  }
+});
+
+test("motionFrame holds one answer, nests, and clears after a throw", async () => {
+  const { setMotionSource, reducedMotion, motionFrame } = await import("../mods/bot-herdr/look.js");
+  let reads = 0;
+  let answer = false;
+  setMotionSource(() => {
+    reads += 1;
+    return answer;
+  });
+  try {
+    motionFrame(() => {
+      reducedMotion();
+      motionFrame(() => reducedMotion());
+    });
+    assert.equal(reads, 1, "one read for the frame and its nested frame");
+
+    answer = true;
+    assert.equal(motionFrame(() => reducedMotion()), true);
+
+    assert.throws(() => motionFrame(() => { throw new Error("x"); }));
+    const before = reads;
+    reducedMotion();
+    assert.equal(reads, before + 1, "after a throw the frame is cleared and reads go to the source");
+  } finally {
+    setMotionSource(() => false);
+  }
 });
 
 test("static regression: no leadEntry() inside Array.find in composer.tools and no composer.roster() inside chat message renderers", () => {
