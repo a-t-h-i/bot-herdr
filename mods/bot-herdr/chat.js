@@ -127,7 +127,8 @@ async function shownImages(paths) {
 /** Plain text as Markdown that shows it verbatim: every mark escaped, every line break kept. */
 export function plainMarkdown(text) {
   return String(text ?? "")
-    .split(/\n{2,}/)
+    .replace(/\n{3,}/g, "\n\n")
+    .split("\n\n")
     .map((para) => para.split("\n").map((line) => line.replace(/([\\`*_{}\[\]()#+\-.!|<>~&])/g, "\\$1")).join("\\\n"))
     .join("\n\n");
 }

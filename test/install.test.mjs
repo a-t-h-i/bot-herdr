@@ -261,3 +261,27 @@ test("an older copy never installs over a newer one unless asked", async () => {
   assert.deepEqual(sourceStamp(".", () => ({ status: 0, stdout: "abc123 1700000000\n" })), { commit: "abc123", time: 1700000000 });
   assert.equal(sourceStamp(".", () => ({ status: 128, stdout: "" })), null);
 });
+
+test("syncModDir updates files in place, prunes stale ones, and keeps runtime paths", async () => {
+  const { syncModDir, STAMP } = await import("../install.mjs");
+  const src = join(tmp, "sync-src");
+  const dest = join(tmp, "sync-dest");
+  mkdirSync(join(src, "engine"), { recursive: true });
+  writeFileSync(join(src, "main.js"), "new-main");
+  writeFileSync(join(src, "engine", "bh.mjs"), "new-bh");
+  mkdirSync(join(dest, "engine", "bin"), { recursive: true });
+  mkdirSync(join(dest, "obsolete-dir"), { recursive: true });
+  writeFileSync(join(dest, "main.js"), "old-main");
+  writeFileSync(join(dest, "stale.js"), "gone");
+  writeFileSync(join(dest, "obsolete-dir", "x.js"), "gone");
+  writeFileSync(join(dest, STAMP), "{}");
+  writeFileSync(join(dest, "engine", "bin", "rg.exe"), "bin");
+
+  syncModDir(src, dest);
+  assert.equal(readFileSync(join(dest, "main.js"), "utf8"), "new-main");
+  assert.equal(readFileSync(join(dest, "engine", "bh.mjs"), "utf8"), "new-bh");
+  assert.equal(existsSync(join(dest, "stale.js")), false);
+  assert.equal(existsSync(join(dest, "obsolete-dir")), false);
+  assert.equal(existsSync(join(dest, STAMP)), true);
+  assert.equal(existsSync(join(dest, "engine", "bin", "rg.exe")), true);
+});

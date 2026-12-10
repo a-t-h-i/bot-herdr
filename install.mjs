@@ -141,26 +141,59 @@ export function olderThanInstalled(source, installed) {
   return `This copy (${source.commit.slice(0, 7)}, ${when(source.time)}) is older than the installed bot-herdr (${installed.commit.slice(0, 7)}, ${when(installed.time)}).`;
 }
 
-async function runInstall() {
-  const args = new Set(process.argv.slice(2));
-  const candidateHomes = [
+const LOCK_ERRORS = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
+const KEEP_ON_SYNC = new Set([STAMP, join("engine", "bin")]);
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Removes a stale entry, retrying Windows locks and leaving still-locked leftovers for later. */
+function removeStale(path) {
+  try {
+    rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (err) {
+    if (!LOCK_ERRORS.has(err?.code)) throw err;
+  }
+}
+
+/** Removes entries in `dest` missing from `src`, keeping install-managed paths intact. */
+function pruneStale(src, dest, rel = "") {
+  for (const entry of readdirSync(dest, { withFileTypes: true })) {
+    const childRel = rel ? join(rel, entry.name) : entry.name;
+    if (KEEP_ON_SYNC.has(childRel)) continue;
+    const srcPath = join(src, entry.name);
+    const destPath = join(dest, entry.name);
+    if (!existsSync(srcPath)) removeStale(destPath);
+    else if (entry.isDirectory()) pruneStale(srcPath, destPath, childRel);
+  }
+}
+
+/** Syncs `src` into `dest` in place so Herdr never sees the mod folder vanish mid-install. */
+export function syncModDir(src, dest) {
+  mkdirSync(dest, { recursive: true });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      cpSync(src, dest, { recursive: true, force: true });
+      break;
+    } catch (err) {
+      if (!LOCK_ERRORS.has(err?.code) || attempt >= 4) throw err;
+      sleepSync(150 * (attempt + 1));
+    }
+  }
+  pruneStale(src, dest);
+}
+
+function resolveAppHome() {
+  const candidates = [
     join(homedir(), ".config", "herdr-app"),
     process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "herdr-app") : null,
     process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null,
   ].filter(Boolean);
-
-  const appHome = process.env.HERDR_APP_HOME
-    || candidateHomes.find(p => existsSync(p))
+  return process.env.HERDR_APP_HOME
+    || candidates.find((p) => existsSync(p))
     || (process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null)
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "herdr-app");
+}
 
-  if (!existsSync(appHome)) {
-    console.error(`No Herdr app home at ${appHome}. Open Herdr once, or set HERDR_APP_HOME.`);
-    process.exit(1);
-  }
-
-  // The mod is ours: replace the whole folder. But never with an older copy (an agent's worktree
-  // cut before a merge, a checkout that missed a pull): that quietly brings old pages back.
+async function installMod(appHome, args) {
   const mod = join(appHome, "mods", "bot-herdr");
   const source = sourceStamp(here);
   const older = olderThanInstalled(source, readStamp(mod));
@@ -169,106 +202,101 @@ async function runInstall() {
     console.error("Nothing was installed. Run `git pull` here first, or pass --allow-older to install this copy anyway.");
     process.exit(1);
   }
-  rmSync(mod, { recursive: true, force: true });
-  mkdirSync(dirname(mod), { recursive: true });
-  cpSync(join(here, "mods", "bot-herdr"), mod, { recursive: true });
+  syncModDir(join(here, "mods", "bot-herdr"), mod);
   if (source) writeFileSync(join(mod, STAMP), `${JSON.stringify(source, null, 2)}\n`);
   console.log(`mod      ${mod}`);
-
-  // The retrieval binaries live in the mod, but are cached under the app home: reinstalling wipes
-  // the mod, and the cache makes a repeat install instant and safe offline.
   if (!args.has("--skip-tools")) {
     const tools = await ensureTools({ modDir: mod, cacheDir: join(appHome, "cache", "bot-herdr-bin") });
     console.log(`tools    ${tools.map((t) => `${t.tool} ${t.status}`).join(", ")}`);
   }
+  return mod;
+}
 
+function installThemes(appHome) {
   const themeDir = join(appHome, "themes");
   mkdirSync(themeDir, { recursive: true });
   const themes = readdirSync(join(here, "themes")).filter((name) => name.endsWith(".json")).sort();
   for (const name of themes) cpSync(join(here, "themes", name), join(themeDir, name));
   console.log(`themes   ${themeDir} ${themes.join(", ")}`);
+}
 
+function shipLayout(appHome, args) {
   const layout = join(appHome, "layouts", "bot-herdr.json");
-  const repoLayout = join(here, "layouts", "bot-herdr.json");
-  // The redesign's five destinations ship as the layout; an installed one is migrated onto them
-  // (theme, sizes, own pages and the open page carried) and kept beside the new file with a
-  // timestamp. A repeat install writes nothing; --force replaces the structure too, still backed up.
-  const shipped = installLayout({ file: layout, target: repoLayout, force: args.has("--force") });
+  const shipped = installLayout({ file: layout, target: join(here, "layouts", "bot-herdr.json"), force: args.has("--force") });
   if (shipped.action === "kept" && shipped.reason) console.log(`layout   kept your ${layout} (${shipped.reason})`);
   else if (shipped.action === "kept") console.log(`layout   ${layout} is current`);
   else console.log(`layout   ${layout}${shipped.backup ? ` (your old one is kept as ${basename(shipped.backup)})` : ""}`);
+}
 
-  // Keys: add ours, never replace one you already bound.
+function readJsonOrNull(file, fallback) {
+  if (!existsSync(file)) return fallback;
+  try { return JSON.parse(readFileSync(file, "utf8")); }
+  catch { return null; }
+}
+
+function mergeKeySection(target, bindings) {
+  let added = 0;
+  for (const [key, action] of Object.entries(bindings)) {
+    if (target[key] === undefined) { target[key] = action; added++; }
+    else if (target[key] !== action) console.log(`keys     ${key} is already ${JSON.stringify(target[key])}; bind ${action} yourself`);
+  }
+  return added;
+}
+
+function mergeKeys(appHome) {
   const keysFile = join(appHome, "keys.json");
   const ours = JSON.parse(readFileSync(join(here, "keys.json"), "utf8"));
-  let keys = {};
-  if (existsSync(keysFile)) {
-    try {
-      keys = JSON.parse(readFileSync(keysFile, "utf8"));
-    } catch {
-      console.error(`keys     ${keysFile} isn't valid JSON; left alone. Add: ${JSON.stringify(ours)}`);
-      keys = null;
-    }
+  const keys = readJsonOrNull(keysFile, {});
+  if (!keys) return console.error(`keys     ${keysFile} isn't valid JSON; left alone. Add: ${JSON.stringify(ours)}`);
+  let added = 0;
+  for (const [section, bindings] of Object.entries(ours)) {
+    keys[section] ??= {};
+    added += mergeKeySection(keys[section], bindings);
   }
-  if (keys) {
-    let added = 0;
-    for (const [section, bindings] of Object.entries(ours)) {
-      keys[section] ??= {};
-      for (const [key, action] of Object.entries(bindings)) {
-        if (keys[section][key] === undefined) {
-          keys[section][key] = action;
-          added++;
-        } else if (keys[section][key] !== action) {
-          console.log(`keys     ${key} is already ${JSON.stringify(keys[section][key])}; bind ${action} yourself`);
-        }
-      }
-    }
-    if (added) {
-      writeFileSync(keysFile, JSON.stringify(keys, null, 2) + "\n");
-      console.log(`keys     added ${added} to ${keysFile}`);
-    }
-  }
+  if (!added) return;
+  writeFileSync(keysFile, JSON.stringify(keys, null, 2) + "\n");
+  console.log(`keys     added ${added} to ${keysFile}`);
+}
 
-  // Harnesses herdr's own table doesn't list, so they show in Settings: add each one you don't
-  // have, and give an entry you have a way to start it if it has none. Nothing of yours is replaced.
+function mergePrograms(appHome) {
   const programsFile = join(appHome, "programs.json");
   const extra = JSON.parse(readFileSync(join(here, "programs.json"), "utf8")).programs;
-  let programs = { programs: {} };
-  let programsOk = true;
-  if (existsSync(programsFile)) {
-    try {
-      programs = JSON.parse(readFileSync(programsFile, "utf8"));
-      programs.programs ??= {};
-    } catch {
-      programsOk = false;
-      console.error(`programs ${programsFile} isn't valid JSON; left alone`);
-    }
+  const programs = readJsonOrNull(programsFile, { programs: {} });
+  if (!programs) return console.error(`programs ${programsFile} isn't valid JSON; left alone`);
+  programs.programs ??= {};
+  const added = [];
+  for (const [key, entry] of Object.entries(extra)) {
+    const mine = programs.programs[key];
+    if (!mine) { programs.programs[key] = entry; added.push(key); }
+    else if (!mine.run) { mine.run = entry.run; added.push(key); }
   }
-  if (programsOk) {
-    const added = [];
-    for (const [key, entry] of Object.entries(extra)) {
-      const mine = programs.programs[key];
-      if (!mine) {
-        programs.programs[key] = entry;
-        added.push(key);
-      } else if (!mine.run) {
-        mine.run = entry.run;
-        added.push(key);
-      }
-    }
-    if (added.length) {
-      writeFileSync(programsFile, JSON.stringify(programs, null, 2) + "\n");
-      console.log(`programs added ${added.join(", ")} to ${programsFile}`);
-    }
-  }
+  if (!added.length) return;
+  writeFileSync(programsFile, JSON.stringify(programs, null, 2) + "\n");
+  console.log(`programs added ${added.join(", ")} to ${programsFile}`);
+}
 
+function checkAndSwitch(mod, args) {
   const herdrApp = resolveHerdrAppBin();
   const check = spawnSync(herdrApp, ["check", mod], { stdio: "inherit" });
   if (check.error) console.log(`check    ${herdrApp} isn't runnable; run: herdr-app check ` + mod);
   else if (check.status !== 0) process.exit(check.status ?? 1);
-
   if (args.has("--switch")) spawnSync(herdrApp, ["do", "layout.switch", "--name", "bot-herdr"], { stdio: "inherit" });
   else console.log('switch   herdr-app do layout.switch --name bot-herdr   (or ctrl+shift+l)');
+}
+
+async function runInstall() {
+  const args = new Set(process.argv.slice(2));
+  const appHome = resolveAppHome();
+  if (!existsSync(appHome)) {
+    console.error(`No Herdr app home at ${appHome}. Open Herdr once, or set HERDR_APP_HOME.`);
+    process.exit(1);
+  }
+  const mod = await installMod(appHome, args);
+  installThemes(appHome);
+  shipLayout(appHome, args);
+  mergeKeys(appHome);
+  mergePrograms(appHome);
+  checkAndSwitch(mod, args);
 }
 
 // ── The redesign's layout migration ───────────────────────────────────────────────────────

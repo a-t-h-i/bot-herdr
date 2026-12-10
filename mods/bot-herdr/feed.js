@@ -245,6 +245,7 @@ export function clock(at) {
 export function segments(text) {
   const out = [];
   const src = String(text ?? "");
+  if (!src.includes("```")) return src.trim() ? [{ kind: "md", text: src.trim() }] : [];
   const fence = /^```[ \t]*(mockup|html)[^\n]*\n([\s\S]*?)^```[ \t]*$/gim;
   let last = 0;
   for (let m = fence.exec(src); m; m = fence.exec(src)) {
@@ -298,7 +299,7 @@ export function fold(text, width, measure) {
 /** The link a file named in a message gets: clicking it opens the file (viewer.js). */
 export const FILE_LINK = "bh-file:";
 const PATHISH = /^(?:[A-Za-z]:[\\/]|~?[\\/]|\.{1,2}[\\/])?[\w@.+-]+(?:[\\/][\w@.+ -]+)*\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?$/;
-const BARE = /(^|[\s(])((?:[A-Za-z]:[\\/]|~?\/|\.{1,2}\/)?[\w@.+-]+(?:\/[\w@.+-]+)+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?)(?=[\s),.;:!?]*(?:\s|$))/g;
+const BARE = /(^|[\s(])((?:[A-Za-z]:[\\/]|~?\/|\.{1,2}\/)?[\w@.+-]+(?:\/[\w@.+-]+)+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?)(?=[),.;:!?]*(?:\s|$))/g;
 
 /** Whether text names a file: a path with a name and an extension, not a web address. */
 export function isPath(text) {
@@ -314,25 +315,87 @@ export function fileTarget(url) {
   return { path: m[1], line: m[2] ? Number(m[2]) : null };
 }
 
+/** Earliest ``` or ~~~ fence at or after `from`, or null. */
+function nextFence(s, from) {
+  const tick = s.indexOf("```", from);
+  const tilde = s.indexOf("~~~", from);
+  if (tick < 0) return tilde < 0 ? null : { at: tilde, mark: "~~~" };
+  if (tilde < 0 || tick < tilde) return { at: tick, mark: "```" };
+  return { at: tilde, mark: "~~~" };
+}
+
+/** End index of a `[text](url)` link or `` `code` `` span starting at `at`, or -1. */
+function matchInlineAt(s, at) {
+  if (s[at] === "`") {
+    const end = s.indexOf("`", at + 1);
+    const nl = s.indexOf("\n", at + 1);
+    return end > at + 1 && (nl < 0 || end < nl) ? end + 1 : -1;
+  }
+  const rb = s.indexOf("]", at + 1);
+  if (rb < 0 || s[rb + 1] !== "(") return -1;
+  const rp = s.indexOf(")", rb + 2);
+  return rp < 0 ? -1 : rp + 1;
+}
+
+function nextTokenPos(s, from, checkLink, checkTick) {
+  const a = checkLink ? s.indexOf("[", from) : -1;
+  const b = checkTick ? s.indexOf("`", from) : -1;
+  if (a < 0) return b;
+  return b < 0 || a < b ? a : b;
+}
+
+/** Transforms prose outside `[text](url)` links and `` `code` `` spans using indexOf (no QuickJS regex split). */
+function mapInline(part, onText, onCode) {
+  let checkLink = part.includes("](");
+  const checkTick = part.includes("`");
+  if (!checkLink && !checkTick) return onText(part);
+  let out = "";
+  let last = 0;
+  for (let pos = 0; (pos = nextTokenPos(part, pos, checkLink, checkTick)) >= 0; ) {
+    const end = matchInlineAt(part, pos);
+    if (end < 0) { if (part[pos] === "[" && part.indexOf("](", pos) < 0) checkLink = false; pos += 1; continue; }
+    if (pos > last) out += onText(part.slice(last, pos));
+    const tok = part.slice(pos, end);
+    out += tok[0] === "`" && onCode ? onCode(tok) : tok;
+    last = pos = end;
+  }
+  return last < part.length ? out + onText(part.slice(last)) : out;
+}
+
+/** Transforms markdown outside fenced code blocks, existing links, and inline code. */
+function mapMarkdown(text, onText, onCode) {
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const fence = nextFence(text, pos);
+    if (!fence) return out + mapInline(text.slice(pos), onText, onCode);
+    if (fence.at > pos) out += mapInline(text.slice(pos, fence.at), onText, onCode);
+    const close = text.indexOf(fence.mark, fence.at + 3);
+    const end = close < 0 ? text.length : close + 3;
+    out += text.slice(fence.at, end);
+    pos = end;
+  }
+  return out;
+}
+
+function linkBareFiles(text) {
+  if (!text || !text.includes("/") || !text.includes(".")) return text;
+  return text.replace(BARE, (all, lead, path) => (isPath(path) ? `${lead}[${path}](${FILE_LINK}${encodeURIComponent(path)})` : all));
+}
+
+function linkCodeFile(code) {
+  const inner = code.slice(1, -1);
+  return isPath(inner) ? `[${code}](${FILE_LINK}${encodeURIComponent(inner.trim())})` : code;
+}
+
 /**
  * Markdown with every file it names made a link: `src/app.tsx` in backticks, or a bare path
  * with a folder in it. Code blocks and existing links are left alone.
  */
 export function linkFiles(markdown) {
-  const parts = String(markdown ?? "").split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))/);
-  return parts.map((part, i) => {
-    if (i % 2 === 1) return part;
-    return part.split(/(\[[^\]]*\]\([^)]*\)|`[^`\n]+`)/).map((bit, j) => {
-      if (j % 2 === 1) {
-        if (bit.startsWith("`")) {
-          const inner = bit.slice(1, -1);
-          return isPath(inner) ? `[${bit}](${FILE_LINK}${encodeURIComponent(inner.trim())})` : bit;
-        }
-        return bit;
-      }
-      return bit.replace(BARE, (all, lead, path) => (isPath(path) ? `${lead}[${path}](${FILE_LINK}${encodeURIComponent(path)})` : all));
-    }).join("");
-  }).join("");
+  const text = String(markdown ?? "");
+  if (!text.includes(".") || (!text.includes("/") && !text.includes("`"))) return text;
+  return mapMarkdown(text, linkBareFiles, linkCodeFile);
 }
 
 export const TASK_LINK = "bh-task:";
@@ -383,15 +446,16 @@ export function launchTitle(text) {
   return m ? m[1] : String(text ?? "").trim();
 }
 
+function linkBareTasks(text) {
+  if (!text || (!text.includes("t-") && !text.includes("g-"))) return text;
+  return text.replace(TASK_ID, (id) => `[${id}](${TASK_LINK}${id})`);
+}
+
 /** Markdown with every task or goal id (t-20261120-n1rc, g-20261120-n1rc) made a TASK_LINK; code and existing links are left alone. */
 export function linkTasks(markdown) {
-  const parts = String(markdown ?? "").split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))/);
-  return parts.map((part, i) => {
-    if (i % 2 === 1) return part;
-    return part.split(/(\[[^\]]*\]\([^)]*\)|`[^`\n]+`)/)
-      .map((bit, j) => (j % 2 === 1 ? bit : bit.replace(TASK_ID, (id) => `[${id}](${TASK_LINK}${id})`)))
-      .join("");
-  }).join("");
+  const text = String(markdown ?? "");
+  if (!text.includes("t-") && !text.includes("g-")) return text;
+  return mapMarkdown(text, linkBareTasks);
 }
 
 /** The task or goal id a TASK_LINK points at, or null for any other link. */

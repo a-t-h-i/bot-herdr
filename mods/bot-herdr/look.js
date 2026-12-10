@@ -408,6 +408,20 @@ const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
  * The mix is found by binary search, so a colour moves only as far as it must and keeps its hue.
  */
 export function readable(color, bg, target = 4.5, ink) {
+  // Pure, and called per name and per row on every frame: under QuickJS the binary search adds
+  // up enough to trip the render budget, so each answer is worked out once.
+  const key = `${color}|${bg}|${target}|${ink}`;
+  const hit = READABLE.get(key);
+  if (hit !== undefined) return hit;
+  if (READABLE.size >= READABLE_MAX) READABLE.clear();
+  const out = searchReadable(color, bg, target, ink);
+  READABLE.set(key, out);
+  return out;
+}
+const READABLE = new Map();
+const READABLE_MAX = 512;
+
+function searchReadable(color, bg, target, ink) {
   const lit = luminance(color);
   const back = luminance(bg);
   const pole = (back ?? 0) < 0.179 ? "#ffffff" : "#000000";
@@ -524,6 +538,17 @@ export const ownTheme = (name) => !name || /^bot-herdr/.test(String(name));
  */
 export function palette(s = {}, t = {}) {
   if (ownTheme(s.theme) || !t?.foreground) return s.dark ? DARK : LIGHT;
+  // Every view asks for the palette on every frame (theme.js `colors()`), and building one for a
+  // herdr theme runs dozens of contrast searches: keep the last one until the theme changes.
+  const key = `${s.theme}|${s.dark}|${JSON.stringify(t)}`;
+  if (key === lastPalette.key) return lastPalette.value;
+  const value = buildPalette(s, t);
+  lastPalette = { key, value };
+  return value;
+}
+let lastPalette = { key: "", value: null };
+
+function buildPalette(s, t) {
   // herdr's presets give some tokens with alpha (a border at 9% white, a selection at 9%): blend
   // each one onto the surface it is drawn on first, so every token here is opaque and the ratio
   // the contrast test reads is the ratio on screen.
