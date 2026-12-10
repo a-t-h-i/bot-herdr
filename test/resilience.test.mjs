@@ -280,7 +280,7 @@ test("cross-harness failover recomputes the target harness's own skills/MCP allo
       t.skills = { dev: { picked: [], added: [] } }; // nothing ticked: every installed server is denied
     });
     const before = { claude: calls("claude").length, codex: calls("codex").length };
-    const r = agent("f8", "", ["--task", task.id, "--", "do it"], { BH_FAKE_LIMIT: "opus-1", HOME: home });
+    const r = agent("f8", "", ["--task", task.id, "--", "do it"], { BH_FAKE_LIMIT: "opus-1", HOME: home, USERPROFILE: home }); // os.homedir() reads USERPROFILE on Windows
     assert.equal(r.code, 0, r.err);
     const [primary] = calls("claude").slice(before.claude);
     assert.match(primary.argv.join(" "), /mcp__claude-only/, "the primary denies its own installed server");
