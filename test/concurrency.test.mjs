@@ -470,3 +470,53 @@ test("Test 4: failed hc ls is treated as unknown, never as no lead", async () =>
   assert.equal(capped.code, 1);
   assert.match(capped.err, /1 child agents are already working \(the limit is 1\)/);
 });
+
+test("Test 5: non-worktree children (--review, --shared) do not block editing worktree spawns of the same role", () => {
+  const dir = repo();
+  setConfig({ maxConcurrentSpawns: 6 });
+  const task = T.newTask(dir, { request: "Non-worktree collision test", steps: ["Step 1"] });
+
+  const qaReview = runSync(["spawn", "qa", "--review", "--task", task.id, "--name", "qa-rev", "Review src"], dir, {
+    BH_FAKE_RUN_OUT: JSON.stringify({ address: "t-qa-rev" }) + "\n",
+  });
+  assert.equal(qaReview.code, 0, qaReview.err);
+
+  const qaEdit1 = runSync(["spawn", "qa", "--order", ORDER, "--task", task.id, "--name", "qa-edit-1", "Write tests"], dir, {
+    BH_FAKE_RUN_OUT: JSON.stringify({ address: "t-qa-edit-1" }) + "\n",
+  });
+  assert.equal(qaEdit1.code, 0, qaEdit1.err);
+
+  const qaEdit2 = runSync(["spawn", "qa", "--order", ORDER, "--task", task.id, "--name", "qa-edit-2", "More tests"], dir);
+  assert.equal(qaEdit2.code, 1);
+  assert.match(qaEdit2.err, /QA already has an open worktree qa-edit-1: merge or drop it first/);
+
+  const devShared = runSync(["spawn", "dev", "--shared", "--order", ORDER, "--task", task.id, "--name", "dev-sh", "Shared work"], dir, {
+    BH_FAKE_RUN_OUT: JSON.stringify({ address: "t-dev-sh" }) + "\n",
+  });
+  assert.equal(devShared.code, 0, devShared.err);
+
+  const devEdit1 = runSync(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-wt-1", "Isolated work"], dir, {
+    BH_FAKE_RUN_OUT: JSON.stringify({ address: "t-dev-wt-1" }) + "\n",
+  });
+  assert.equal(devEdit1.code, 0, devEdit1.err);
+
+  const devEdit2 = runSync(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-wt-2", "Second worktree"], dir);
+  assert.equal(devEdit2.code, 1);
+  assert.match(devEdit2.err, /Dev already has an open worktree dev-wt-1: merge or drop it first/);
+});
+
+test("Test 6: invalid --step fails before reserving a slot or creating a worktree", () => {
+  const dir = repo();
+  setConfig({ maxConcurrentSpawns: 6 });
+  const task = T.newTask(dir, { request: "Invalid step test", steps: ["Only step"] });
+
+  const bad = runSync(["spawn", "dev", "--order", ORDER, "--task", task.id, "--name", "dev-bad-step", "--step", "999", "Work"], dir);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, new RegExp(`Task ${task.id} has no step 999`));
+
+  const children = T.loadTask(dir, task.id).children ?? [];
+  assert.equal(children.some((c) => c.name === "dev-bad-step"), false, "no open or starting child record left behind");
+  const wtPath = join(dir, ".bot-herdr", "worktrees", `${task.id}-dev-bad-step`);
+  assert.equal(existsSync(wtPath), false, "no worktree directory created");
+  assert.equal(gitOut(dir, "branch", "--list", `*${task.id}-dev-bad-step*`), "", "no child branch created");
+});

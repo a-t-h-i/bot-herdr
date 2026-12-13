@@ -4,17 +4,24 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const tmp = mkdtempSync(join(tmpdir(), "bh-runner-settings-"));
+const APP = join(tmp, "bh-app");
+const XDG = join(tmp, "bh-xdg");
+mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+mkdirSync(XDG, { recursive: true });
+process.env.BH_APP_HOME = APP;
+process.env.XDG_CONFIG_HOME = XDG;
 after(() => {
   try { rmSync(tmp, { recursive: true, force: true }); } catch {}
 });
 
 const { claudeMcpConfigs } = await import("../mods/bot-herdr/engine/lib/tools.mjs");
 const { CHILD_LEAD_DENIES, buildClaudeLaunchArgs, claudeBaseDenies, interactive } = await import("../mods/bot-herdr/engine/lib/runner.mjs");
+const team = await import("../mods/bot-herdr/engine/lib/team.mjs");
 const { argvOf } = await import("../mods/bot-herdr/roster.js");
 const { classifierArgv } = await import("../mods/bot-herdr/engine/classifier/harness.mjs");
 
@@ -96,6 +103,7 @@ test("child and thread-lead Claude launches emit 1 --settings with all denies, c
       "Read(~/.config/gcloud/**)", "Edit(~/.config/gcloud/**)",
       "Read(~/.azure/**)", "Edit(~/.azure/**)",
       "Read(**/data/bot-herdr/config.json)", `Read(${normData}/config.json)`,
+      "Edit(**/.bot-herdr/tasks/*/task.json)", "Write(**/.bot-herdr/tasks/*/task.json)",
       "Edit(**/.bot-herdr/tasks/*/checks.jsonl)", "Write(**/.bot-herdr/tasks/*/resolution.json)",
       "Edit(**/.bot-herdr/tasks/*/gates/**)", "Read(**/.bot-herdr/tasks/*/resolution.json)",
       ...CHILD_LEAD_DENIES,
@@ -121,7 +129,7 @@ test("child and thread-lead Claude launches emit 1 --settings with all denies, c
 test("Orchestrator launch emits 1 --settings with secret/state denies and keeps MCP servers, connectors, and git push", () => {
   const { home, root, dataDir } = makeMcpFixture("orchestrator");
   const agent = { role: "orchestrator", lead: true, harness: "claude", model: "claude-opus-5-5", effort: "", args: "", mcp: [], skills: [] };
-  for (const role of ["main", null]) {
+  for (const role of ["main", "orchestrator", null]) {
     const raw = argvOf(agent, [{ key: "claude", run: ["claude"], installed: true }]);
     const argv = buildClaudeLaunchArgs({ argv: raw, agent, role, cwd: root, root, home, dataDir });
     const settings = extractSingleSettings(argv);
@@ -203,4 +211,60 @@ test("classifierArgv('claude', ...) emits 1 --settings with denies, disabled con
 
   // Non-claude harnesses stay untouched.
   assert.deepEqual(classifierArgv("codex", "", known), ["codex", "--no-daemon", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]);
+});
+
+test("claudeBaseDenies includes Edit and Write denies for task.json", () => {
+  const { dataDir } = makeMcpFixture("task-json-deny");
+  const denies = claudeBaseDenies({ dataDir });
+  assert.ok(denies.includes("Edit(**/.bot-herdr/tasks/*/task.json)"));
+  assert.ok(denies.includes("Write(**/.bot-herdr/tasks/*/task.json)"));
+});
+
+test("team.writeTemplate hardens non-headless Claude launches for children while keeping Orchestrator privileges", () => {
+  const { root } = makeMcpFixture("write-template");
+  writeFileSync(join(APP, "data", "bot-herdr", "config.json"), JSON.stringify({ agents: { headless: false } }));
+  const known = [{ key: "claude", run: ["claude"], installed: true }];
+
+  const child = {
+    role: "dev",
+    name: "Dev",
+    harness: "claude",
+    model: "claude-sonnet-5-5",
+    effort: "",
+    args: "",
+    mcp: ["localSrv"],
+    skills: [],
+  };
+  const childTpl = team.writeTemplate(child, known, { name: "bh-dev-test", body: "Brief", root });
+  assert.ok(childTpl, "child template written");
+  const childSettings = extractSingleSettings(childTpl.argv);
+  assert.equal(childSettings.disableClaudeAiConnectors, true);
+  assert.ok(childSettings.permissions.deny.includes("Edit(**/.bot-herdr/tasks/*/task.json)"));
+  assert.ok(childSettings.permissions.deny.includes("Write(**/.bot-herdr/tasks/*/task.json)"));
+  assert.ok(childSettings.permissions.deny.includes("Bash(git push*)"));
+  assert.ok(childTpl.argv.includes("--strict-mcp-config"));
+  assert.deepEqual(extractMcpConfig(childTpl.argv), { mcpServers: { localSrv: { command: "local-mcp" } } });
+  const childFile = readFileSync(childTpl.file, "utf8");
+  assert.match(childFile, /--strict-mcp-config/);
+  assert.match(childFile, /--settings/);
+
+  const orch = {
+    role: "orchestrator",
+    lead: true,
+    name: "Orchestrator",
+    harness: "claude",
+    model: "claude-opus-5-5",
+    effort: "",
+    args: "",
+    mcp: [],
+    skills: [],
+  };
+  const orchTpl = team.writeTemplate(orch, known, { name: "bh-orch-test", body: "Brief", role: "orchestrator", root });
+  assert.ok(orchTpl, "orchestrator template written");
+  const orchSettings = extractSingleSettings(orchTpl.argv);
+  assert.equal("disableClaudeAiConnectors" in orchSettings, false);
+  assert.equal(orchTpl.argv.includes("--strict-mcp-config"), false);
+  assert.equal(orchTpl.argv.includes("--mcp-config"), false);
+  assert.ok(orchSettings.permissions.deny.includes("Edit(**/.bot-herdr/tasks/*/task.json)"));
+  assert.equal(orchSettings.permissions.deny.includes("Bash(git push*)"), false);
 });

@@ -304,7 +304,7 @@ export function claudeBaseDenies({ dataDir = DATA } = {}) {
   const normData = String(dataDir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   const secretPaths = [".env", ".env.*", "**/.env", "**/.env.*", "~/.ssh/**", "~/.aws/**", "~/.config/gcloud/**", "~/.azure/**"];
   const configPaths = ["**/data/bot-herdr/config.json", ...(normData ? [`${normData}/config.json`] : [])];
-  const statePaths = ["**/.bot-herdr/tasks/*/checks.jsonl", "**/.bot-herdr/tasks/*/resolution.json", "**/.bot-herdr/tasks/*/gates/**"];
+  const statePaths = ["**/.bot-herdr/tasks/*/task.json", "**/.bot-herdr/tasks/*/checks.jsonl", "**/.bot-herdr/tasks/*/resolution.json", "**/.bot-herdr/tasks/*/gates/**"];
   return [...new Set([
     ...ruleSet(["Read", "Edit", "Write"], secretPaths),
     ...ruleSet(["Read", "Edit", "Write"], configPaths),
@@ -374,7 +374,7 @@ function pinnedMcpServers(agent, { home, root }) {
  * claude.ai connectors, and git push/reset --hard.
  */
 export function buildClaudeLaunchArgs({ argv = [], agent = {}, role = null, cwd = process.cwd(), root = cwd, home = homedir(), dataDir = DATA } = {}) {
-  const restricted = role ? role !== "main" : (agent?.role !== "orchestrator" && !agent?.lead);
+  const restricted = role ? (role !== "main" && role !== "orchestrator") : (agent?.role !== "orchestrator" && !agent?.lead);
   const { cleaned, settingsList } = stripClaudeFlags(argv, { cwd, home, stripMcp: restricted });
   const merged = settingsList.reduce((acc, obj) => deepMergeObjects(acc, obj), {});
   const collectedDenies = settingsList.flatMap((s) => (Array.isArray(s?.permissions?.deny) ? s.permissions.deny.filter((x) => typeof x === "string") : []));

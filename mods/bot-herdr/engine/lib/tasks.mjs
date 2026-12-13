@@ -7,7 +7,7 @@
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { appendJsonl, listDir, newId, now, readJson, readJsonl, store, titleFrom, withLock, writeJson } from "./core.mjs";
-import { runGit } from "./workspace.mjs";
+import { runGit, unlinkModules } from "./workspace.mjs";
 
 export const STATUSES = ["backlog", "active", "paused", "resolved", "done", "abandoned"];
 export const STEP_STATUSES = ["todo", "active", "done", "blocked", "skipped"];
@@ -343,6 +343,7 @@ export function deleteTask(root, id, { ifUpdated = null } = {}) {
 
 function removeWorktree(root, path) {
   try {
+    unlinkModules(path);
     runGit(root, ["worktree", "remove", path]);
   } catch (e) {
     throw new Error(`${e.message}\nCommit or discard its changes, then delete it again.`);

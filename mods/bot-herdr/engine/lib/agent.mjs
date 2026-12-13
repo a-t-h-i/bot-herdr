@@ -749,6 +749,9 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     if (r.text && r.text !== shown) say(`\n${stripUnsafeEscapes(r.text.trim())}\n`);
   }
 
+  const classifyResult = (res) => (res.cancelled || res.asked ? null : classifyFailure({ harness: agent.harness, error: res.error, text: res.text, exitCode: res.exitCode, meta: res.meta }));
+  const isExhausted = (failure) => Boolean(failure && (failure.kind === "quota" || (failure.kind === "rate_limit" && (failure.retryAfterMs ?? 0) >= 300_000)));
+
   /** Re-prompts a headless child ONCE if a check is still running or no report was recorded. */
   async function runLandingGate(r, { turnStartedAt, boardCountAtStart }) {
     const runningCheck = checkInProgress(root, task, who);
@@ -761,7 +764,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       T.post(root, task, { kind: "note", text: `Landing gate: re-prompting ${who} once (${why})`, from: "agent", step: step ? Number(step) : null });
     } catch {}
     const follow = await attempt(landingGatePrompt({ runningCheck, hasReport }));
-    settleAttempt(follow, false);
+    const followExhausted = isExhausted(classifyResult(follow.r));
+    settleAttempt(follow, followExhausted);
     if (!childReported(root, task, who, { sinceAt: turnStartedAt, sinceN: boardCountAtStart })) {
       try {
         T.post(root, task, { kind: "flag", text: `${who} ended a second time without reporting`, from: who, step: step ? Number(step) : null });
@@ -820,8 +824,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       const att = await attempt(prompt, retrySession);
       const { r, usage, tools } = att;
       if (tools.length) priorActions.push(...tools);
-      const failure = r.cancelled || r.asked ? null : classifyFailure({ harness: agent.harness, error: r.error, text: r.text, exitCode: r.exitCode, meta: r.meta });
-      const exhausted = failure && (failure.kind === "quota" || (failure.kind === "rate_limit" && (failure.retryAfterMs ?? 0) >= 300_000));
+      const failure = classifyResult(r);
+      const exhausted = isExhausted(failure);
       settleAttempt(att, exhausted);
 
       if (!exhausted && r.error && !r.cancelled && isTransientFailure(failure) && transientRetries < TRANSIENT_RETRY_MAX) {

@@ -39,6 +39,7 @@ import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
 import { detect, tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
 import { fileKey, logReply, replyText } from "./lib/agent.mjs";
+import { buildClaudeLaunchArgs } from "./lib/runner.mjs";
 
 const HELP = `bh: bot-herdr's tools. Run from the project folder. Add --json for machine-readable output.
 
@@ -836,10 +837,12 @@ function reserveSpawn(root, { task, name, agentName, mode, step, writeScope, rea
     const guard = guardSpawn(root, task, undefined, { readOnly });
     if (!guard.ok) throw new Error(guard.reason);
     if (editing && task) {
-      const open = (T.loadTask(root, task).children ?? []).find((c) => RZ.LIVE_CHILD_STATES.has(c.state) && c.agent === agentName);
+      const open = (T.loadTask(root, task).children ?? []).find(
+        (c) => RZ.LIVE_CHILD_STATES.has(c.state) && c.agent === agentName && (Boolean(c.branch) || (c.state === "starting" && Boolean(c.editing))),
+      );
       if (open) throw new Error(`${agentName} already has an open worktree ${open.name}: merge or drop it first`);
     }
-    const reserved = { name, agent: agentName, mode, step, state: "starting", at: now(), writeScope };
+    const reserved = { name, agent: agentName, mode, step, state: "starting", editing: Boolean(editing), at: now(), writeScope };
     if (task) {
       T.updateTask(root, task, (t) => {
         t.children = [...(t.children ?? []), reserved];
@@ -2476,9 +2479,16 @@ async function main(argv) {
       const readOnly = mode !== "child" || (!roleOf(a.role)?.edits && a.role !== "custom");
       const editing = mode === "child" && (Boolean(roleOf(a.role)?.edits) || a.role === "custom") && !flags.shared;
       const stepNum = flags.step ? Number(flags.step) : null;
+      if (task && flags.step) {
+        const target = T.loadTask(root, task);
+        if (!(target.steps ?? []).some((s) => s.n === stepNum)) {
+          throw new Error(`Task ${target.id} has no step ${flags.step}. It has ${(target.steps ?? []).length}.`);
+        }
+      }
       const { guard, reserved } = reserveSpawn(root, { task, name, agentName: a.name, mode, step: stepNum, writeScope: order?.write_scope ?? null, readOnly, editing });
       let worktree = null;
       let current = null;
+      let promoted = false;
       try {
         process.env.BH_SPAWN_DEPTH = String(guard.depth); // every child it starts sees one level deeper
         if (order && task) WO.saveOrder(root, task, name, order);
@@ -2544,10 +2554,13 @@ async function main(argv) {
           const variant = [slug(a.name), mode !== "child" ? mode : "", flags.model ? slug(flags.model) : "", effort !== a.effort ? effort : ""].filter(Boolean).join("-");
           // hc runs a template's `command:` through `sh -c`, which Windows doesn't have: there the
           // command goes to hc run as argv instead.
-          const template = process.platform === "win32" ? null : team.writeTemplate(agent, known, { name: mode === "child" && variant === slug(a.name) ? variant : `bh-${variant}`, body, effort });
+          const launchRole = mode === "child" ? "child" : mode;
+          const template = process.platform === "win32" ? null : team.writeTemplate(agent, known, { name: mode === "child" && variant === slug(a.name) ? variant : `bh-${variant}`, body, effort, role: launchRole, root });
+          const rawArgv = argvOf(agent, known, { effort });
+          const fallbackArgv = agent.harness === "claude" ? buildClaudeLaunchArgs({ argv: rawArgv, agent, role: launchRole, cwd, root }) : rawArgv;
           r = template
             ? team.hc(["run", "--bg", "--name", name, "--cwd", cwd, template.name, first])
-            : team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...withPrompt(argvOf(agent, known, { effort }), first), `${body}\n\n${first}`]);
+            : team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...withPrompt(fallbackArgv, first), `${body}\n\n${first}`]);
         }
         if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
         const address = parseHcAddress(r.out);
@@ -2556,19 +2569,22 @@ async function main(argv) {
           ...(worktree ? { branch: worktree.branch, path: worktree.path, base: worktree.base } : {}),
           ...(address ? { address } : {}),
         });
+        promoted = true;
         if (task && flags.step) T.updateTask(root, task, (t) => {
           const step = T.moveStep(t, flags.step, "start", { agent: name });
           step.skills = { pinned: [...(a.skills ?? [])], picked: entry?.picked ?? [], added: entry?.added ?? [], fallback: !Array.isArray(entry?.picked) };
         });
         return out(flags, { name, agent: a.name, effort, routed, isolation, hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
       } catch (err) {
-        try {
-          removeReservation(root, task, reserved);
-        } catch {}
-        if (worktree) {
+        if (!promoted) {
           try {
-            W.removeChildWorktree({ child: worktree, cwd: W.taskCwd(current, root) });
+            removeReservation(root, task, reserved);
           } catch {}
+          if (worktree) {
+            try {
+              W.removeChildWorktree({ child: worktree, cwd: W.taskCwd(current, root) });
+            } catch {}
+          }
         }
         throw err;
       }

@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { QUIET, ROLES, allowedFor, argvOf, effortsOf, findAgent, looksLikeInstructions, migrateArgs, roleOf, roster, slug } from "../../roster.js";
 import { BH, DATA, ENGINE, accessOf, bhCommand, ensureDir, exists, projectRoot, readJson, readText, writeJson, writeText } from "./core.mjs";
-import { headless } from "./runner.mjs";
+import { buildClaudeLaunchArgs, headless } from "./runner.mjs";
 import * as knowledge from "./knowledge.mjs";
 import { SUPPORTED, installedNames } from "./tools.mjs";
 
@@ -257,7 +257,7 @@ export function agentArgv(agent, { mode = "child", name = null, parent = null, t
  * harness that runs headless gets the agent terminal, which writes its own brief; others get
  * the harness's command with the brief as the template's body.
  */
-export function writeTemplate(agent, known, { name = slug(agent.name), body, effort, mode = "child" } = {}) {
+export function writeTemplate(agent, known, { name = slug(agent.name), body, effort, mode = "child", role = null, root = process.cwd() } = {}) {
   const file = join(templatesDir(), `${name}.md`);
   if (exists(file) && !readText(file).includes(MARK)) return null;
   if (runsHeadless(agent)) {
@@ -265,7 +265,11 @@ export function writeTemplate(agent, known, { name = slug(agent.name), body, eff
     writeText(file, ["---", `description: ${doesOf(agent) || `${agent.name}, an agent set up in bot-herdr.`}`, `command: ${commandLine(argv)}`, MARK, "---", ""].join("\n"));
     return { file, name, argv };
   }
-  const argv = argvOf(agent, known, effort ? { effort } : {});
+  const rawArgv = argvOf(agent, known, effort ? { effort } : {});
+  const launchRole = role ?? (agent.role === "orchestrator" || agent.lead ? "main" : "child");
+  const argv = agent.harness === "claude"
+    ? buildClaudeLaunchArgs({ argv: rawArgv, agent, role: launchRole, cwd: root, root })
+    : rawArgv;
   writeText(file, [
     "---",
     `description: ${doesOf(agent) || `${agent.name}, an agent set up in bot-herdr.`}`,
@@ -284,7 +288,7 @@ export function writeTemplate(agent, known, { name = slug(agent.name), body, eff
 export function sync(root) {
   const { agents, known } = team();
   ensureDir(templatesDir());
-  const written = agents.filter((a) => !a.lead).map((a) => writeTemplate(a, known, { body: brief(a, { mode: "child", root }) })).filter(Boolean);
+  const written = agents.filter((a) => !a.lead).map((a) => writeTemplate(a, known, { body: brief(a, { mode: "child", root }), root })).filter(Boolean);
   removeStale(new Set(agents.map((a) => slug(a.name))));
   return written;
 }
