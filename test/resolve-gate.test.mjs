@@ -88,7 +88,20 @@ test("bh task commit refuses files outside the merged Work Orders' scope, then c
   assert.doesNotMatch(body, /Co-Authored-By/i);
   const T = await lib("lib/tasks.mjs");
   assert.equal(T.loadTask(dir, id).commits.at(-1).sha, made.sha);
-  assert.match(run(["task", "commit", id, "-m", "again"], wt, lead).err, /Nothing to commit/);
+  const again = run(["task", "commit", id, "-m", "again", "--json"], wt, lead);
+  assert.equal(again.code, 0, again.err);
+  const x = JSON.parse(again.out);
+  assert.deepEqual([x.alreadyCommitted, x.sha, x.files, x.message], [true, made.sha, ["src/b.mjs"], "Add b"]);
+  assert.match(run(["task", "commit", id, "-m", "again"], wt, lead).out, new RegExp(`Already committed ${made.sha.slice(0, 7)} on .*: Add b`));
+  assert.equal(T.loadTask(dir, id).commits.length, 1, "a repeat records no second commit");
+});
+
+test("bh task commit on a clean tree with no thread commit yet still has nothing to commit", () => {
+  const dir = repo();
+  const { id, wt, lead } = threadTask(dir);
+  const r = run(["task", "commit", id, "-m", "nothing"], wt, lead);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Nothing to commit/);
 });
 
 test("bh task commit takes files inside a merged worker's write_scope, and is refused off the thread's branch or for a child", async () => {

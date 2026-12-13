@@ -377,7 +377,9 @@ export function worked(root, task) {
   return records.length ? taskTime(records) : (task.steps ?? []).reduce((sum, s) => sum + (s.workedMs ?? 0), 0);
 }
 
-export function post(root, id, { kind, text, from = null, to = null, step = null, file = null, code = null }) {
+export const REPORT_STATUSES = ["done", "partial", "blocked", "unknown"];
+
+export function post(root, id, { kind, text, from = null, to = null, step = null, file = null, code = null, status = null, receipt = undefined }) {
   if (!BOARD_KINDS.includes(kind)) throw new Error(`A board post is one of: ${BOARD_KINDS.join(", ")}.`);
   const path = join(dir(root, id), "board.jsonl");
   return withLock(path, () => {
@@ -386,6 +388,8 @@ export function post(root, id, { kind, text, from = null, to = null, step = null
     if (file !== null || step !== null) Object.assign(entry, { step, file });
     // Every flag has a stable code QA's PASS report names to clear it.
     if (kind === "flag") entry.code = code || `F-${entry.n}`;
+    if (status !== null) entry.status = status;
+    if (receipt !== undefined) entry.receipt = receipt;
     appendJsonl(path, entry);
     return entry;
   });
@@ -422,18 +426,23 @@ export const openFlags = (root, task, entries = board(root, task.id)) => flagSta
 export const boardLine = (e) => `${e.n}. [${e.kind}]${e.from ? ` ${e.from}` : ""}${e.to ? ` → ${e.to}` : ""}: ${e.text}`;
 
 /** A child's report: an entry on the board (the record) and, for a step, its own report on the task. */
-export function report(root, id, { step = null, summary, file, from = null, to = null }) {
+export function report(root, id, { step = null, summary, file, from = null, to = null, status = "done", receipt = null }) {
   const text = String(summary ?? "").trim();
   if (!text) throw new Error("A report needs a one-line summary.");
+  if (!REPORT_STATUSES.includes(status)) throw new Error("A report status is one of: done, partial, blocked, unknown.");
   const n = step === null || step === undefined ? null : Number(step);
+  // The same report again is the same entry: a retried handoff never duplicates the record.
+  const same = (e) => (e.step ?? null) === n && (e.from ?? null) === (from ?? null) && e.file === file && (e.status ?? "done") === status && e.text === text;
+  const existing = board(root, id, { kinds: ["done"] }).find(same);
+  if (existing) return existing;
   updateTask(root, id, (t) => {
     if (n === null) return;
     const s = t.steps.find((x) => x.n === n);
     if (!s) throw new Error(`Task ${t.id} has no step ${step}. It has ${t.steps.length}.`);
     stopClock(s, now());
-    s.report = { file, summary: text, from, at: now() };
+    s.report = { file, summary: text, from, at: now(), status, receipt };
   });
-  return post(root, id, { kind: "done", text, from, to, step: n, file });
+  return post(root, id, { kind: "done", text, from, to, step: n, file, status, receipt });
 }
 
 /** Ends a step's running clock, keeping its status: only the Orchestrator marks a step done. */

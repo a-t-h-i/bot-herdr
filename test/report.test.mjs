@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,7 +38,7 @@ test("bh report: the board entry, the step's report, and the clock stopped", asy
   const r = run(["report", task.id, "--step", "1", "--file", file, "done: built it"], { BH_AGENT: "dev" });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^Reported step 1: done: built it$/m);
-  const entry = T.board(PROJECT, task.id).at(-1);
+  const entry = T.board(PROJECT, task.id, { kinds: ["done"] }).at(-1);
   assert.deepEqual([entry.kind, entry.step, entry.file, entry.from, entry.to], ["done", 1, file, "dev", null]);
   const step = T.loadTask(PROJECT, task.id).steps[0];
   assert.equal(step.status, "active");
@@ -91,4 +92,98 @@ test("bh brief: the panel brief names the plan and a concrete report file", asyn
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, new RegExp(`The plan is \`${plan.id}\``));
   assert.match(r.out, /\.bot-herdr\/reports\/dev\.md/);
+});
+
+// ── Explicit, receipted, idempotent reports ────────────────────────────────────────────────
+
+const gitIn = (dir, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, encoding: "utf8" }).stdout;
+
+/** A committed repo, its tree's hash as bh check computes it on a clean tree, and a run in it. */
+function repoProject() {
+  const dir = mkdtempSync(join(tmp, "repo-"));
+  gitIn(dir, "init", "-q");
+  writeFileSync(join(dir, "a.mjs"), "export const a = 1;\n");
+  gitIn(dir, "add", "-A");
+  gitIn(dir, "commit", "-q", "-m", "init");
+  const head = gitIn(dir, "rev-parse", "HEAD").trim();
+  const hash = createHash("sha1").update(`${head}\n`).digest("hex");
+  const runIn = (args, env = {}) => {
+    const r = spawnSync(process.execPath, [BH, ...args], { cwd: dir, encoding: "utf8", env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_LEAD: "", BH_ROLE: "", BH_STEP: "", ...env } });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+  return { dir, head, hash, runIn };
+}
+
+const receipt = (head, diff, extra = {}) => ({ at: new Date().toISOString(), from: "dev", step: 1, command: "bh check", head, diff, ran: { lint: 1, typecheck: 0, tests: 2 }, fallback: "npm test", exit: 0, outcome: "pass", timedOut: false, ...extra });
+
+test("bh report --status: each status is kept on the entry and the step; another is refused", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const t = T.newTask(PROJECT, { request: "Statuses", steps: ["One"] });
+  for (const status of ["done", "partial", "blocked", "unknown"]) {
+    const r = run(["report", t.id, "--step", "1", "--status", status.toUpperCase(), "--file", `r-${status}.md`, `${status} it`, "--json"], { BH_AGENT: "dev" });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(JSON.parse(r.out).status, status);
+    assert.equal(T.loadTask(PROJECT, t.id).steps[0].report.status, status);
+  }
+  const bad = run(["report", t.id, "--step", "1", "--status", "finished", "--file", "r.md", "nope"], { BH_AGENT: "dev" });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.err, /done, partial, blocked, unknown/);
+  assert.throws(() => T.report(PROJECT, t.id, { file: "x.md", summary: "x", status: "finished" }), /A report status is one of: done, partial, blocked, unknown\./);
+});
+
+test("bh report done: flagged without a passing receipt on this tree, never refused", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { dir, head, hash, runIn } = repoProject();
+  const flags = (id) => T.board(dir, id, { kinds: ["flag"] });
+  const reportOn = (receipts, status = "done") => {
+    const t = T.newTask(dir, { request: "Flag", steps: ["One"] });
+    for (const r of receipts) T.recordCheck(dir, t.id, r);
+    const r = runIn(["report", t.id, "--step", "1", "--status", status, "--file", "r.md", "finished it"], { BH_AGENT: "dev" });
+    assert.equal(r.code, 0, r.err);
+    return t.id;
+  };
+  assert.match(flags(reportOn([]))[0].text, /no check receipt recorded/);
+  assert.match(flags(reportOn([receipt(head, hash, { exit: 1, outcome: "fail" })]))[0].text, /latest check failed \(exit 1\)/);
+  assert.match(flags(reportOn([receipt(head, hash, { exit: 124, outcome: "unknown", timedOut: true })]))[0].text, /timed out/);
+  assert.match(flags(reportOn([receipt(head, "another-tree")]))[0].text, /latest check ran on another tree/);
+  const good = reportOn([receipt(head, hash)]);
+  assert.equal(flags(good).length, 0);
+  assert.deepEqual(T.board(dir, good, { kinds: ["done"] })[0].receipt, { at: T.checks(dir, good)[0].at, exit: 0, outcome: "pass", timedOut: false, head, diff: hash });
+  for (const status of ["partial", "blocked", "unknown"]) assert.equal(flags(reportOn([], status)).length, 0, status);
+});
+
+test("bh report twice with the same arguments is the same entry: no duplicate report or flag", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { dir, runIn } = repoProject();
+  const t = T.newTask(dir, { request: "Twice", steps: ["One"] });
+  const once = () => JSON.parse(runIn(["report", t.id, "--step", "1", "--file", "r.md", "same thing", "--json"], { BH_AGENT: "dev" }).out);
+  const first = once();
+  const reportAt = T.loadTask(dir, t.id).steps[0].report.at;
+  const second = once();
+  assert.equal(second.n, first.n);
+  assert.equal(T.board(dir, t.id, { kinds: ["done"] }).length, 1);
+  assert.equal(T.board(dir, t.id, { kinds: ["flag"] }).length, 1);
+  assert.equal(T.loadTask(dir, t.id).steps[0].report.at, reportAt);
+});
+
+test("a review's Verification claims mark the commands no passing receipt on this tree backs", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { dir, head, hash, runIn } = repoProject();
+  mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+  writeFileSync(join(APP, "data", "bot-herdr", "agents.json"), JSON.stringify({ agents: [{ role: "qa", harness: "claude", model: "", effort: "" }], known: [] }));
+  const t = T.newTask(dir, { request: "Claims", steps: ["One"] });
+  const file = `.bot-herdr/tasks/${t.id}/reports/dev.md`;
+  mkdirSync(join(dir, `.bot-herdr/tasks/${t.id}/reports`), { recursive: true });
+  writeFileSync(join(dir, file), "## Summary\nDid it.\n\n## Verification\n- bh check — pass\n- npm run e2e — pass\n");
+  T.report(dir, t.id, { step: 1, file, summary: "did it", from: "dev" });
+  T.recordCheck(dir, t.id, receipt(head, hash));
+  const log = join(tmp, "hc-review.log");
+  const stand = join(tmp, "hc-review.mjs");
+  writeFileSync(stand, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+  const r = runIn(["spawn", "qa", "--review", "--task", t.id, "--name", "qa-claims", "review it"], { BH_HC: stand });
+  assert.equal(r.code, 0, r.err);
+  const message = JSON.parse(readFileSync(log, "utf8").split("\n").filter(Boolean).at(-1)).at(-1);
+  assert.match(message, /### Verification claims/);
+  assert.match(message, /- npm run e2e — pass \[unreceipted\]/);
+  assert.match(message, /- bh check — pass$/m);
 });

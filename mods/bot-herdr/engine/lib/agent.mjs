@@ -773,7 +773,19 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
         logReply(log, { at: now(), kind: "asked", name: who, text: "" });
       }
     }
+    if (r.error && !r.cancelled && (effectiveRole === "child" || parent)) reportFailedTurn(r.error);
     status(r.error ? "error" : "done", r.error ? String(r.error).split("\n")[0] : undefined);
+  }
+
+  /** A failed child turn is an unknown outcome: the board and the parent hear it, best effort. */
+  function reportFailedTurn(error) {
+    const reason = String(error).split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 240) ?? "unknown error";
+    try {
+      if (task) T.post(root, task, { kind: "note", text: `Turn failed (unknown outcome): ${reason}`, from: who, step: step ? Number(step) : null });
+    } catch {}
+    try {
+      if (parent) team.hc(["send", parent, `[child-outcome] ${who} status=unknown: ${reason}`]);
+    } catch {}
   }
 
   async function cli() {

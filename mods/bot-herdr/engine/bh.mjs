@@ -1124,15 +1124,59 @@ async function reviewContext(root, task, cwd) {
   const hash = changeHash(cwd);
   const risk = task.qa ? qaRiskBrief(task.qa) : `${qaRiskBrief(unreadRisk("this task was not classified with bh classify qa-risk"))}\nThis task was not classified: the engine set a full MEDIUM review.`;
   const previous = (task.gates ?? []).at(-1);
+  const files = [...task.steps.filter((s) => s.report?.file).map((s) => s.report), ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file)];
+  const reportFiles = [...new Set(files.map((f) => f.file))].map((file) => ({ file }));
+  const claims = unreceiptedVerificationLines(root, reportFiles, T.checks(root, task.id), hash);
   return [
     "## What the engine checked and found",
     criteria ? `### Acceptance criteria\n${criteria}` : "",
     reports.length ? `### Reports on the task\n${reports.join("\n")}` : "",
+    claims.length ? `### Verification claims\nA line marked [unreceipted] has no passing check receipt on this tree: re-run it before you rely on it.\n${claims.map((l) => `- ${l}`).join("\n")}` : "",
     `### Check receipts\nThe tree this review reads hashes to ${hash}. A receipt whose diff hash equals it is proof the check ran on this code: cite it, do not re-run. Re-run anything else you rely on.\n${lastReceipts(T.checks(root, task.id)).join("\n") || "No bh check receipt yet: run bh check yourself."}`,
     ...integritySections(task, integrityFindingsOf(task, T.checks(root, task.id).at(-1), cwd)),
     risk,
     previous ? `### The previous round\nRound ${previous.round} ended ${previous.verdict}: ${previous.file}. Check each finding there first and say which are addressed.` : "",
   ].filter(Boolean).join("\n\n");
+}
+
+/** A report's latest check receipt (this child's step, else the step, else the task's) and the tree it reports on. */
+function reportReceipt(root, id, step, from) {
+  const task = T.loadTask(root, id);
+  const child = W.childWorktree(task, process.cwd());
+  const cwd = child ? child.path : W.taskCwd(task, root);
+  const diff = task.git || exists(join(cwd, ".git")) ? changeHash(cwd) : null;
+  const checks = T.checks(root, id);
+  const latest = checks.findLast((r) => r.step === step && r.from === from) ?? checks.findLast((r) => r.step === step) ?? checks.at(-1) ?? null;
+  return { latest, diff };
+}
+
+/** The receipt a report carries: enough to judge it, not the whole run. */
+const compactReceipt = (r) => (r ? { at: r.at, exit: r.exit, outcome: r.outcome ?? (r.exit === 0 ? "pass" : "fail"), timedOut: Boolean(r.timedOut), head: r.head ?? null, diff: r.diff ?? null } : null);
+
+/** Why a "done" report is not backed by a passing check on this tree, else "". */
+function dishonestDone(latest, diff) {
+  if (!latest) return "no check receipt recorded";
+  if (latest.timedOut || latest.outcome === "unknown") return "latest check timed out (outcome unknown)";
+  if (Number(latest.exit) !== 0) return `latest check failed (exit ${latest.exit})`;
+  if (diff && latest.diff && latest.diff !== diff) return "latest check ran on another tree";
+  return "";
+}
+
+/** A passing receipt that ran on the tree hashing to `hash` (any tree when hash is empty). */
+const passedOn = (r, hash) => Number(r.exit) === 0 && !r.timedOut && r.outcome !== "unknown" && (!hash || r.diff === hash);
+
+/** Whether a Verification line is backed by a passing check receipt on this tree. */
+function receipted(line, checks, hash) {
+  const low = line.toLowerCase();
+  const names = (r) => [r.fallback, r.command].some((c) => c && low.includes(String(c).toLowerCase()));
+  const backs = (r) => (low.includes("bh check") && passedOn(r, hash)) || (names(r) && passedOn(r, hash) && r.diff === hash);
+  return checks.some(backs);
+}
+
+/** Every report's Verification lines, each unreceipted one marked `[unreceipted]`. */
+function unreceiptedVerificationLines(root, reportsList, checks, currentHash) {
+  const lines = reportsList.flatMap(({ file }) => mdSection(readText(resolve(root, file), ""), "Verification").split("\n"));
+  return lines.map((l) => l.trim().replace(/^[-*]\s+/, "")).filter(Boolean).map((l) => (receipted(l, checks, currentHash) ? l : `${l} [unreceipted]`));
 }
 
 // ── Thread commits, the resolution receipt gate, shipping and the doctor ─────────────────
@@ -1166,7 +1210,7 @@ function commitThread(root, id, flags) {
   const cwd = W.taskCwd(task, root);
   const branch = threadBranch(task, cwd);
   const files = stageThread(cwd);
-  if (!files.length) throw new Error(`Nothing to commit for ${id}.`);
+  if (!files.length) return alreadyCommitted(task, cwd, branch);
   const scope = WO.checkWriteScope(files, mergedScope(root, task), (flags["allow-outside"] ?? []).map(String));
   if (!scope.ok) {
     git(cwd, ["reset", "-q"]);
@@ -1179,6 +1223,15 @@ function commitThread(root, id, flags) {
     t.commits = [...(t.commits ?? []), { sha, message: msg, files, at: now() }];
   });
   return { sha, branch, files, message: msg };
+}
+
+/** A clean tree whose HEAD is this thread's commit: the commit already landed, else nothing to commit. */
+function alreadyCommitted(task, cwd, branch) {
+  const head = git(cwd, ["rev-parse", "HEAD"]).out.trim();
+  const ours = head && (head === task.commits?.at(-1)?.sha || git(cwd, ["log", "-1", "--pretty=%B"]).out.includes(`Thread: ${task.id}`));
+  if (!ours) throw new Error(`Nothing to commit for ${task.id}.`);
+  const last = task.commits?.findLast((c) => c.sha === head) ?? task.commits?.at(-1);
+  return { sha: head, branch, files: last?.files ?? [], message: last?.message ?? git(cwd, ["log", "-1", "--pretty=%s"]).out.trim(), alreadyCommitted: true };
 }
 
 /** `--summary-file <path>` or `-` (stdin): { text, error }; no flag is an empty summary. */
@@ -1506,7 +1559,7 @@ async function main(argv) {
       if (sub === "commit") {
         refuseFor(["child", "panel", "review"], "bh task commit");
         refuseWrongThread(id, "bh task commit");
-        return out(flags, commitThread(root, id, flags), (x) => `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`);
+        return out(flags, commitThread(root, id, flags), (x) => (x.alreadyCommitted ? `Already committed ${short(x.sha)} on ${x.branch}: ${x.message}` : `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`));
       }
       if (sub === "archive" || sub === "unarchive") {
         const task = T.updateTask(root, id, (t) => {
@@ -1563,11 +1616,18 @@ async function main(argv) {
     }
 
     case "report": {
-      const id = need(sub, 'bh report <task> [--step <n>] --file <path> "<summary>"');
+      const id = need(sub, 'bh report <task> [--step <n>] [--status done|partial|blocked|unknown] --file <path> "<summary>"');
       const summary = need(args.join(" "), 'bh report <task> [--step <n>] --file <path> "<summary>"');
       const file = need(typeof flags.file === "string" ? flags.file : "", 'bh report <task> --file <path> "<summary>"');
       const step = flags.step === undefined ? null : Number(flags.step);
-      const entry = T.report(root, id, { step, file, summary, from: flags.from ?? actor(), to: flags.to ?? (process.env.BH_PARENT || null) });
+      const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
+      if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
+      const from = flags.from ?? actor();
+      const { latest, diff } = reportReceipt(root, id, step, from);
+      const beforeCount = T.board(root, id).length;
+      const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
+      if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
       return out(flags, entry, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}`);
     }
 
