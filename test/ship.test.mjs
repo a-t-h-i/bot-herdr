@@ -282,3 +282,55 @@ test("a timed-out post-merge check fails the ship item without reopening the thr
   assert.equal(texts.some((x) => /test-fail/.test(x) && x.includes(t.id)), false);
   assert.equal(gitOut(dir, "rev-parse", "main"), gitOut(dir, "rev-parse", "HEAD"));
 });
+
+test("shipThread runs post-land install/smoke for bot-herdr repos and reports rollback on failure", () => {
+  const dir = repo();
+  mkdirSync(join(dir, "mods", "bot-herdr", "engine"), { recursive: true });
+  writeFileSync(join(dir, "install.mjs"), "// stub installer\n");
+  writeFileSync(join(dir, "mods", "bot-herdr", "engine", "bh.mjs"), "// stub engine\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "add installer and engine");
+
+  const beforeFirst = gitOut(dir, "rev-parse", "main");
+  const t1 = resolvedThread(dir, { title: "Ship with passing smoke", content: "v2\n" });
+  const installCalls = [];
+  const passRes = SHIP.shipThread(dir, t1.id, {
+    hc: fakeHc().hc,
+    runCheck: green,
+    push: false,
+    runInstall: (call) => {
+      installCalls.push(call);
+      return { ok: true, out: "smoke passed" };
+    },
+  });
+  assert.equal(passRes.ok, true, passRes.reason);
+  assert.equal(passRes.state, "shipped");
+  assert.equal(installCalls.length, 1);
+  assert.equal(installCalls[0].root, dir);
+  assert.equal(installCalls[0].beforeMain, beforeFirst);
+
+  const beforeSecond = gitOut(dir, "rev-parse", "main");
+  const t2 = resolvedThread(dir, { title: "Ship with failing smoke", content: "v3\n" });
+  const failCalls = [];
+  const failRes = SHIP.shipThread(dir, t2.id, {
+    hc: fakeHc().hc,
+    runCheck: green,
+    push: false,
+    runInstall: (call) => {
+      failCalls.push(call);
+      return { ok: false, out: "smoke failed; rolled back" };
+    },
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.state, "failed");
+  assert.equal(failRes.localMerged, true);
+  assert.equal(failRes.installFailed, true);
+  assert.equal(failCalls.length, 1);
+  assert.equal(failCalls[0].beforeMain, beforeSecond);
+  assert.equal(queueOf(dir, t2.id).state, "failed");
+  const notice = convo.readTurns(dir, "main").at(-1);
+  assert.equal(notice.role, "system");
+  assert.equal(notice.ref, t2.id);
+  assert.match(notice.text, /install\/smoke failed/i);
+  assert.match(notice.text, /rollback/i);
+});

@@ -152,9 +152,10 @@ function exclusiveShip(root, fn) {
 
 /**
  * `bh ship <thread>`: { ok, state, … }. `runCheck(cwd, main)` stands in for the post-merge
- * `bh check` ({ exit, out }); `push` overrides Settings → Ship → Push after merge.
+ * `bh check` ({ exit, out }); `push` overrides Settings → Ship → Push after merge; `runInstall`
+ * and `install` control the post-land install/smoke hook for bot-herdr repos.
  */
-export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push = null } = {}) {
+export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push = null, runInstall = null, install = true } = {}) {
   return exclusiveShip(root, () => {
     const task = T.loadTask(root, threadId);
     const resolution = readJson(store(root, "tasks", task.id, "resolution.json"), null);
@@ -163,7 +164,7 @@ export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push
     const ship = { id: task.id, milestone: ms ?? undefined };
     updateShipItem(root, task.id, { state: "shipping", note: "" }, { milestone: ship.milestone });
     if (!task.git || resolution.noGit) return ms == null ? shipNoGit(root, task, hc) : failed(root, ship, `${task.id} has no git isolation: a Goal milestone ships from its own branch.`);
-    return shipGit(root, task, resolution, { hc, runCheck, push, ship });
+    return shipGit(root, task, resolution, { hc, runCheck, push, runInstall, install, ship });
   });
 }
 
@@ -191,7 +192,7 @@ function shipNoGit(root, task, hc) {
 /** The rollback ref a ship saves: the thread's, or `<id>-m<n>` for a Goal milestone. */
 const shipRef = (ship) => rollbackRef(ship.milestone == null ? ship.id : `${ship.id}-m${ship.milestone}`);
 
-function shipGit(root, task, resolution, { hc, runCheck, push, ship }) {
+function shipGit(root, task, resolution, { hc, runCheck, push, runInstall, install, ship }) {
   const main = mainBranchOf(root, task);
   const stale = staleResolution(root, task, resolution);
   if (stale) return failed(root, ship, stale);
@@ -200,6 +201,7 @@ function shipGit(root, task, resolution, { hc, runCheck, push, ship }) {
   if (diverged) return failed(root, ship, diverged);
   const merged = integrate(root, task, main, runCheck);
   if (!merged.ok) return merged.reopen ? reopened(root, ship, merged.reason, hc) : failed(root, ship, merged.reason);
+  const beforeMain = gitOut(root, ["rev-parse", "--verify", "-q", main]);
   const refused = land(root, task, main, merged, shipRef(ship));
   dropWorktree(root, merged.path);
   if (refused) return failed(root, ship, refused);
@@ -209,9 +211,37 @@ function shipGit(root, task, resolution, { hc, runCheck, push, ship }) {
     if (ship.milestone == null) stopLead(task, hc);
     return failed(root, ship, pushError, { localMerged: true, head: merged.head, rollback: shipRef(ship) });
   }
+  const installErr = maybeInstallAfterShip(root, task, beforeMain, merged, { hc, runInstall, install, ship });
+  if (installErr) return installErr;
   if (ship.milestone != null) return shippedMilestone(root, task, main, merged, { hc, ship });
   dropThread(root, task);
   return shipped(root, task, main, merged, hc);
+}
+
+function defaultInstall(root, beforeMain) {
+  const extra = { FORCE_COLOR: "0" };
+  if (process.env.BH_APP_HOME) extra.BH_APP_HOME = process.env.BH_APP_HOME;
+  if (process.env.HERDR_APP_HOME) extra.HERDR_APP_HOME = process.env.HERDR_APP_HOME;
+  const args = [join(root, "install.mjs"), "--skip-tools", "--allow-older", ...(beforeMain ? ["--rollback-ref", beforeMain] : [])];
+  const r = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", timeout: 120000, env: testEnv(process.env, extra), windowsHide: true });
+  const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
+  return { ok: !r.error && r.status === 0, exit: r.status ?? 1, out: r.error ? `${r.error.message}${out ? `\n${out}` : ""}` : out };
+}
+
+function installAfterShip(root, beforeMain, { runInstall } = {}) {
+  return runInstall ? runInstall({ root, beforeMain }) : defaultInstall(root, beforeMain);
+}
+
+function maybeInstallAfterShip(root, task, beforeMain, merged, { hc, runInstall, install, ship }) {
+  if (install === false || !exists(join(root, "install.mjs")) || !exists(join(root, "mods", "bot-herdr", "engine", "bh.mjs"))) return null;
+  const inst = installAfterShip(root, beforeMain, { runInstall });
+  if (inst?.ok) return null;
+  if (ship.milestone == null) stopLead(task, hc);
+  const detail = String(inst?.out || inst?.error || "install/smoke failed").trim();
+  const rollbackNote = beforeMain ? ` Rollback ran against ${beforeMain.slice(0, 7)}.` : " Rollback ran.";
+  const msg = `Post-ship install/smoke failed for ${task.title}: ${detail}.${rollbackNote}`;
+  convo.appendTurn(root, "main", { role: "system", from: "ship", text: msg, tools: [], ref: task.id });
+  return failed(root, ship, msg, { localMerged: true, head: merged.head, rollback: shipRef(ship), installFailed: true });
 }
 
 /** The branch the thread ships into: the one it was made from, else the checkout's, else main. */
