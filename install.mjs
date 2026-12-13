@@ -8,12 +8,15 @@
 //   node install.mjs --switch   then switch the open window to the layout
 //   node install.mjs --skip-tools   don't download the bundled rg, fd and ast-grep
 //   node install.mjs --allow-older  install even when this copy is older than the installed one
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+//   node install.mjs --no-smoke     skip the post-install headless smoke test
+//   node install.mjs --rollback-ref <ref>  git ref or commit to restore if check or smoke fails
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { ensureTools } from "./mods/bot-herdr/engine/lib/install-tools.mjs";
+import { INSTALL_ROLLBACK_REF, restoreFromRollbackRef, runInstallSmoke } from "./mods/bot-herdr/engine/lib/install-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -182,47 +185,83 @@ export function syncModDir(src, dest) {
 }
 
 function resolveAppHome() {
+  if (process.env.HERDR_APP_HOME || process.env.BH_APP_HOME) {
+    return process.env.HERDR_APP_HOME || process.env.BH_APP_HOME;
+  }
   const candidates = [
     join(homedir(), ".config", "herdr-app"),
     process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "herdr-app") : null,
     process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null,
   ].filter(Boolean);
-  return process.env.HERDR_APP_HOME
-    || candidates.find((p) => existsSync(p))
+  return candidates.find((p) => existsSync(p))
     || (process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null)
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "herdr-app");
 }
 
-async function installMod(appHome, args) {
-  const mod = join(appHome, "mods", "bot-herdr");
-  const source = sourceStamp(here);
-  const older = olderThanInstalled(source, readStamp(mod));
-  if (older && !args.has("--allow-older")) {
-    console.error(older);
-    console.error("Nothing was installed. Run `git pull` here first, or pass --allow-older to install this copy anyway.");
-    process.exit(1);
+function parseInstallArgs(argv) {
+  const flags = new Set();
+  let rollbackRef = "";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--rollback-ref" && argv[i + 1]) { rollbackRef = argv[++i]; continue; }
+    if (arg.startsWith("--rollback-ref=")) { rollbackRef = arg.slice("--rollback-ref=".length); continue; }
+    flags.add(arg);
   }
-  syncModDir(join(here, "mods", "bot-herdr"), mod);
-  if (source) writeFileSync(join(mod, STAMP), `${JSON.stringify(source, null, 2)}\n`);
-  console.log(`mod      ${mod}`);
-  if (!args.has("--skip-tools")) {
-    const tools = await ensureTools({ modDir: mod, cacheDir: join(appHome, "cache", "bot-herdr-bin") });
-    console.log(`tools    ${tools.map((t) => `${t.tool} ${t.status}`).join(", ")}`);
-  }
-  return mod;
+  return { flags, rollbackRef };
 }
 
-function installThemes(appHome) {
+function prepareRollback(repoDir, mod, explicitRollbackRef) {
+  let rollbackRef = explicitRollbackRef;
+  if (!rollbackRef) {
+    const prevStamp = readStamp(mod);
+    if (prevStamp?.commit) {
+      const check = spawnSync("git", ["rev-parse", "--verify", "-q", prevStamp.commit], { cwd: repoDir, encoding: "utf8", windowsHide: true });
+      if (check.status === 0) {
+        spawnSync("git", ["update-ref", INSTALL_ROLLBACK_REF, prevStamp.commit], { cwd: repoDir, encoding: "utf8", windowsHide: true });
+        rollbackRef = INSTALL_ROLLBACK_REF;
+      }
+    }
+  }
+  let backupParent = null;
+  let backupDir = null;
+  if (existsSync(mod)) {
+    backupParent = mkdtempSync(join(tmpdir(), "bh-install-backup-"));
+    backupDir = join(backupParent, "mod");
+    cpSync(mod, backupDir, { recursive: true, force: true });
+  }
+  return { rollbackRef, backupParent, backupDir };
+}
+
+async function installMod(repoDir, appHome, flags, ensureToolsFn = ensureTools) {
+  const mod = join(appHome, "mods", "bot-herdr");
+  const source = sourceStamp(repoDir);
+  const older = olderThanInstalled(source, readStamp(mod));
+  if (older && !flags.has("--allow-older")) {
+    console.error(older);
+    console.error("Nothing was installed. Run `git pull` here first, or pass --allow-older to install this copy anyway.");
+    return { ok: false, mod, error: older };
+  }
+  syncModDir(join(repoDir, "mods", "bot-herdr"), mod);
+  if (source) writeFileSync(join(mod, STAMP), `${JSON.stringify(source, null, 2)}\n`);
+  console.log(`mod      ${mod}`);
+  if (!flags.has("--skip-tools")) {
+    const tools = await ensureToolsFn({ modDir: mod, cacheDir: join(appHome, "cache", "bot-herdr-bin") });
+    console.log(`tools    ${tools.map((t) => `${t.tool} ${t.status}`).join(", ")}`);
+  }
+  return { ok: true, mod };
+}
+
+function installThemes(repoDir, appHome) {
   const themeDir = join(appHome, "themes");
   mkdirSync(themeDir, { recursive: true });
-  const themes = readdirSync(join(here, "themes")).filter((name) => name.endsWith(".json")).sort();
-  for (const name of themes) cpSync(join(here, "themes", name), join(themeDir, name));
+  const themes = readdirSync(join(repoDir, "themes")).filter((name) => name.endsWith(".json")).sort();
+  for (const name of themes) cpSync(join(repoDir, "themes", name), join(themeDir, name));
   console.log(`themes   ${themeDir} ${themes.join(", ")}`);
 }
 
-function shipLayout(appHome, args) {
+function shipLayout(repoDir, appHome, flags) {
   const layout = join(appHome, "layouts", "bot-herdr.json");
-  const shipped = installLayout({ file: layout, target: join(here, "layouts", "bot-herdr.json"), force: args.has("--force") });
+  const shipped = installLayout({ file: layout, target: join(repoDir, "layouts", "bot-herdr.json"), force: flags.has("--force") });
   if (shipped.action === "kept" && shipped.reason) console.log(`layout   kept your ${layout} (${shipped.reason})`);
   else if (shipped.action === "kept") console.log(`layout   ${layout} is current`);
   else console.log(`layout   ${layout}${shipped.backup ? ` (your old one is kept as ${basename(shipped.backup)})` : ""}`);
@@ -243,9 +282,9 @@ function mergeKeySection(target, bindings) {
   return added;
 }
 
-function mergeKeys(appHome) {
+function mergeKeys(repoDir, appHome) {
   const keysFile = join(appHome, "keys.json");
-  const ours = JSON.parse(readFileSync(join(here, "keys.json"), "utf8"));
+  const ours = JSON.parse(readFileSync(join(repoDir, "keys.json"), "utf8"));
   const keys = readJsonOrNull(keysFile, {});
   if (!keys) return console.error(`keys     ${keysFile} isn't valid JSON; left alone. Add: ${JSON.stringify(ours)}`);
   let added = 0;
@@ -258,9 +297,9 @@ function mergeKeys(appHome) {
   console.log(`keys     added ${added} to ${keysFile}`);
 }
 
-function mergePrograms(appHome) {
+function mergePrograms(repoDir, appHome) {
   const programsFile = join(appHome, "programs.json");
-  const extra = JSON.parse(readFileSync(join(here, "programs.json"), "utf8")).programs;
+  const extra = JSON.parse(readFileSync(join(repoDir, "programs.json"), "utf8")).programs;
   const programs = readJsonOrNull(programsFile, { programs: {} });
   if (!programs) return console.error(`programs ${programsFile} isn't valid JSON; left alone`);
   programs.programs ??= {};
@@ -275,28 +314,73 @@ function mergePrograms(appHome) {
   console.log(`programs added ${added.join(", ")} to ${programsFile}`);
 }
 
-function checkAndSwitch(mod, args) {
+function checkModInstall(mod, checkMod) {
   const herdrApp = resolveHerdrAppBin();
-  const check = spawnSync(herdrApp, ["check", mod], { stdio: "inherit" });
-  if (check.error) console.log(`check    ${herdrApp} isn't runnable; run: herdr-app check ` + mod);
-  else if (check.status !== 0) process.exit(check.status ?? 1);
-  if (args.has("--switch")) spawnSync(herdrApp, ["do", "layout.switch", "--name", "bot-herdr"], { stdio: "inherit" });
+  const check = checkMod ? checkMod(mod) : spawnSync(herdrApp, ["check", mod], { stdio: "inherit" });
+  if (check?.error) {
+    console.log(`check    ${herdrApp} isn't runnable; run: herdr-app check ` + mod);
+    return { ok: true, herdrApp };
+  }
+  if (check?.status !== 0) {
+    const why = check?.signal ? `signal ${check.signal}` : `exit ${check?.status ?? 1}`;
+    return { ok: false, herdrApp, error: `herdr-app check failed with ${why}` };
+  }
+  return { ok: true, herdrApp };
+}
+
+function switchLayout(herdrApp, flags) {
+  if (flags.has("--switch")) spawnSync(herdrApp, ["do", "layout.switch", "--name", "bot-herdr"], { stdio: "inherit" });
   else console.log('switch   herdr-app do layout.switch --name bot-herdr   (or ctrl+shift+l)');
 }
 
-async function runInstall() {
-  const args = new Set(process.argv.slice(2));
-  const appHome = resolveAppHome();
-  if (!existsSync(appHome)) {
-    console.error(`No Herdr app home at ${appHome}. Open Herdr once, or set HERDR_APP_HOME.`);
-    process.exit(1);
+function rollbackOnFailure({ repoDir, rollbackRef, mod, backupDir, error, smoke }) {
+  const restored = restoreFromRollbackRef({ repoDir, rollbackRef, modDir: mod, fallbackDir: backupDir, syncModDir });
+  console.error(`install  failed: ${error}`);
+  if (restored.ok) {
+    const sha = restored.commit ? ` (${restored.commit.slice(0, 7)})` : "";
+    console.error(`rollback restored previous engine from ${restored.restoredFrom}${sha}`);
+  } else {
+    console.error(`rollback could not restore previous engine: ${restored.error}`);
   }
-  const mod = await installMod(appHome, args);
-  installThemes(appHome);
-  shipLayout(appHome, args);
-  mergeKeys(appHome);
-  mergePrograms(appHome);
-  checkAndSwitch(mod, args);
+  return { ok: false, mod, rolledBack: restored.ok, restoredFrom: restored.restoredFrom, commit: restored.commit, error, smoke };
+}
+
+export async function runInstall(argv = process.argv.slice(2), deps = {}) {
+  const { flags, rollbackRef: explicitRollbackRef } = parseInstallArgs(argv);
+  const repoDir = deps.repoDir ?? here;
+  const appHome = deps.appHome ?? resolveAppHome();
+  const runSmoke = deps.runSmoke ?? runInstallSmoke;
+  const checkMod = deps.checkMod ?? null;
+  const ensureToolsFn = deps.ensureTools ?? ensureTools;
+  if (!existsSync(appHome)) {
+    const error = `No Herdr app home at ${appHome}. Open Herdr once, or set HERDR_APP_HOME.`;
+    console.error(error);
+    return { ok: false, mod: null, error };
+  }
+  const mod = join(appHome, "mods", "bot-herdr");
+  const { rollbackRef, backupParent, backupDir } = prepareRollback(repoDir, mod, explicitRollbackRef);
+  try {
+    const installed = await installMod(repoDir, appHome, flags, ensureToolsFn);
+    if (!installed.ok) return { ok: false, mod: installed.mod, error: installed.error };
+    installThemes(repoDir, appHome);
+    shipLayout(repoDir, appHome, flags);
+    mergeKeys(repoDir, appHome);
+    mergePrograms(repoDir, appHome);
+    const checked = checkModInstall(mod, checkMod);
+    const smoke = !checked.ok || flags.has("--no-smoke") ? null : await runSmoke({ modDir: mod, appHome });
+    if (!checked.ok || (smoke && !smoke.ok)) {
+      const error = !checked.ok ? checked.error : `smoke failed: ${smoke.error}`;
+      return rollbackOnFailure({ repoDir, rollbackRef, mod, backupDir, error, smoke });
+    }
+    if (smoke) {
+      const totalMs = smoke.checks.reduce((sum, c) => sum + (c.durationMs || 0), 0);
+      console.log(`smoke    passed (${smoke.checks.length} check(s), ${totalMs} ms)`);
+    }
+    switchLayout(checked.herdrApp, flags);
+    return { ok: true, mod, smoke };
+  } finally {
+    if (backupParent) try { rmSync(backupParent, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+  }
 }
 
 // ── The redesign's layout migration ───────────────────────────────────────────────────────
@@ -463,5 +547,6 @@ export function installLayout({ file, target, force = false, at = new Date() }) 
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
-  await runInstall();
+  const res = await runInstall();
+  if (!res.ok) process.exitCode = 1;
 }

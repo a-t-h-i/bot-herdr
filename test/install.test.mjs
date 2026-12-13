@@ -3,7 +3,8 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -284,4 +285,141 @@ test("syncModDir updates files in place, prunes stale ones, and keeps runtime pa
   assert.equal(existsSync(join(dest, "obsolete-dir")), false);
   assert.equal(existsSync(join(dest, STAMP)), true);
   assert.equal(existsSync(join(dest, "engine", "bin", "rg.exe")), true);
+});
+
+// ── Post-install headless smoke test and automatic rollback ──────────────────────────────
+
+const git = (cwd, ...args) => spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], { cwd, encoding: "utf8", windowsHide: true });
+const gitOut = (cwd, ...args) => String(git(cwd, ...args).stdout ?? "").trim();
+
+test("runInstall runs real headless smoke check against temp app home and passes", async () => {
+  const { runInstall, STAMP } = await import("../install.mjs");
+  const tmpApp = mkdtempSync(join(tmp, "smoke-pass-app-"));
+  const res = await runInstall(["--skip-tools", "--allow-older"], {
+    appHome: tmpApp,
+    checkMod: () => ({ status: 0 }),
+  });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.smoke.ok, true, res.smoke.error);
+  assert.equal(res.smoke.checks[0].name, "headless-check-and-report");
+  assert.equal(res.smoke.checks[0].ok, true, res.smoke.checks[0].detail);
+  assert.equal(existsSync(join(tmpApp, "mods", "bot-herdr", STAMP)), true);
+});
+
+test("runInstall automatically rolls back from refs/bot-herdr/install-rollback when engine is broken", async () => {
+  const { runInstall, readStamp } = await import("../install.mjs");
+  const { INSTALL_ROLLBACK_REF, runInstallSmoke } = await import("../mods/bot-herdr/engine/lib/install-smoke.mjs");
+  const tmpRepo = mkdtempSync(join(tmp, "smoke-rollback-repo-"));
+  const tmpApp = mkdtempSync(join(tmp, "smoke-rollback-app-"));
+
+  git(tmpRepo, "init", "-q", "-b", "main");
+  for (const item of ["mods/bot-herdr", "themes", "layouts", "keys.json", "programs.json"]) {
+    cpSync(join(ROOT, item), join(tmpRepo, item), { recursive: true });
+  }
+  git(tmpRepo, "add", "-A");
+  assert.equal(git(tmpRepo, "commit", "-q", "-m", "good engine").status, 0);
+  const goodSha = gitOut(tmpRepo, "rev-parse", "HEAD");
+
+  const first = await runInstall(["--skip-tools"], {
+    repoDir: tmpRepo,
+    appHome: tmpApp,
+    checkMod: () => ({ status: 0 }),
+  });
+  assert.equal(first.ok, true, first.error);
+
+  const bhPath = join(tmpRepo, "mods", "bot-herdr", "engine", "bh.mjs");
+  writeFileSync(bhPath, 'throw new Error("deliberately broken engine");\n');
+  git(tmpRepo, "add", "-A");
+  assert.equal(git(tmpRepo, "commit", "-q", "-m", "broken engine").status, 0);
+
+  const res = await runInstall(["--skip-tools", "--allow-older"], {
+    repoDir: tmpRepo,
+    appHome: tmpApp,
+    checkMod: () => ({ status: 0 }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.rolledBack, true);
+  assert.equal(gitOut(tmpRepo, "rev-parse", INSTALL_ROLLBACK_REF), goodSha);
+
+  const installedMod = join(tmpApp, "mods", "bot-herdr");
+  assert.equal(readStamp(installedMod)?.commit, goodSha);
+  const installedBhText = readFileSync(join(installedMod, "engine", "bh.mjs"), "utf8");
+  assert.equal(installedBhText.includes("deliberately broken engine"), false);
+  assert.equal(runInstallSmoke({ modDir: installedMod }).ok, true);
+});
+
+test("runInstall honors BH_APP_HOME when HERDR_APP_HOME is unset and never touches $HOME/.config/herdr-app", async () => {
+  const { runInstall, STAMP } = await import("../install.mjs");
+  const fakeHome = mkdtempSync(join(tmp, "bh-app-only-home-"));
+  const fakeHerdr = join(fakeHome, ".config", "herdr-app");
+  mkdirSync(fakeHerdr, { recursive: true });
+  const bhApp = mkdtempSync(join(tmp, "bh-app-only-target-"));
+  const saved = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    HERDR_APP_HOME: process.env.HERDR_APP_HOME,
+    BH_APP_HOME: process.env.BH_APP_HOME,
+  };
+  try {
+    process.env.HOME = fakeHome;
+    delete process.env.XDG_CONFIG_HOME;
+    delete process.env.HERDR_APP_HOME;
+    process.env.BH_APP_HOME = bhApp;
+    const res = await runInstall(["--skip-tools", "--allow-older", "--no-smoke"], {
+      checkMod: () => ({ status: 0 }),
+    });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.mod, join(bhApp, "mods", "bot-herdr"));
+    assert.equal(existsSync(join(bhApp, "mods", "bot-herdr", STAMP)), true);
+    assert.equal(existsSync(join(fakeHerdr, "mods")), false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("restoreFromRollbackRef removes stale .installed.json when fallback backup had no stamp", async () => {
+  const { syncModDir, STAMP, readStamp } = await import("../install.mjs");
+  const { restoreFromRollbackRef } = await import("../mods/bot-herdr/engine/lib/install-smoke.mjs");
+  const fallbackDir = mkdtempSync(join(tmp, "prestamp-fallback-"));
+  const modDir = mkdtempSync(join(tmp, "prestamp-mod-"));
+  mkdirSync(join(fallbackDir, "engine"), { recursive: true });
+  writeFileSync(join(fallbackDir, "engine", "bh.mjs"), "// pre-stamp good engine\n");
+  mkdirSync(join(modDir, "engine"), { recursive: true });
+  writeFileSync(join(modDir, "engine", "bh.mjs"), "// broken new engine\n");
+  writeFileSync(join(modDir, STAMP), JSON.stringify({ commit: "deadbeef", time: 123 }) + "\n");
+
+  const res = restoreFromRollbackRef({ repoDir: null, rollbackRef: "", modDir, fallbackDir, syncModDir });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.restoredFrom, "pre-install backup");
+  assert.equal(res.commit, null);
+  assert.equal(readFileSync(join(modDir, "engine", "bh.mjs"), "utf8"), "// pre-stamp good engine\n");
+  assert.equal(existsSync(join(modDir, STAMP)), false);
+  assert.equal(readStamp(modDir), null);
+});
+
+test("runInstall fails, skips smoke, and rolls back when checkMod is killed by signal", async () => {
+  const { runInstall, STAMP } = await import("../install.mjs");
+  const tmpApp = mkdtempSync(join(tmp, "sigkill-app-"));
+  const modDir = join(tmpApp, "mods", "bot-herdr");
+  mkdirSync(join(modDir, "engine"), { recursive: true });
+  writeFileSync(join(modDir, "engine", "bh.mjs"), "// previous good engine\n");
+
+  let smokeCalled = false;
+  const res = await runInstall(["--skip-tools", "--allow-older"], {
+    appHome: tmpApp,
+    checkMod: () => ({ status: null, signal: "SIGKILL" }),
+    runSmoke: () => {
+      smokeCalled = true;
+      return { ok: true, checks: [] };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(smokeCalled, false);
+  assert.match(res.error, /signal SIGKILL/);
+  assert.equal(res.rolledBack, true);
+  assert.equal(readFileSync(join(modDir, "engine", "bh.mjs"), "utf8"), "// previous good engine\n");
+  assert.equal(existsSync(join(modDir, STAMP)), false);
 });

@@ -282,3 +282,120 @@ test("a timed-out post-merge check fails the ship item without reopening the thr
   assert.equal(texts.some((x) => /test-fail/.test(x) && x.includes(t.id)), false);
   assert.equal(gitOut(dir, "rev-parse", "main"), gitOut(dir, "rev-parse", "HEAD"));
 });
+
+test("shipThread runs post-land install/smoke for bot-herdr repos and reports rollback on failure", () => {
+  const dir = repo();
+  mkdirSync(join(dir, "mods", "bot-herdr", "engine"), { recursive: true });
+  writeFileSync(join(dir, "install.mjs"), "// stub installer\n");
+  writeFileSync(join(dir, "mods", "bot-herdr", "engine", "bh.mjs"), "// stub engine\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "add installer and engine");
+
+  const beforeFirst = gitOut(dir, "rev-parse", "main");
+  const t1 = resolvedThread(dir, { title: "Ship with passing smoke", content: "v2\n" });
+  const installCalls = [];
+  const passRes = SHIP.shipThread(dir, t1.id, {
+    hc: fakeHc().hc,
+    runCheck: green,
+    push: false,
+    runInstall: (call) => {
+      installCalls.push(call);
+      return { ok: true, out: "smoke passed" };
+    },
+  });
+  assert.equal(passRes.ok, true, passRes.reason);
+  assert.equal(passRes.state, "shipped");
+  assert.equal(installCalls.length, 1);
+  assert.equal(installCalls[0].root, dir);
+  assert.equal(installCalls[0].beforeMain, beforeFirst);
+
+  const beforeSecond = gitOut(dir, "rev-parse", "main");
+  const t2 = resolvedThread(dir, { title: "Ship with failing smoke", content: "v3\n" });
+  const failCalls = [];
+  const failRes = SHIP.shipThread(dir, t2.id, {
+    hc: fakeHc().hc,
+    runCheck: green,
+    push: false,
+    runInstall: (call) => {
+      failCalls.push(call);
+      return { ok: false, out: "smoke failed; rolled back" };
+    },
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.state, "failed");
+  assert.equal(failRes.localMerged, true);
+  assert.equal(failRes.installFailed, true);
+  assert.equal(failCalls.length, 1);
+  assert.equal(failCalls[0].beforeMain, beforeSecond);
+  assert.equal(queueOf(dir, t2.id).state, "failed");
+  const notice = convo.readTurns(dir, "main").at(-1);
+  assert.equal(notice.role, "system");
+  assert.equal(notice.ref, t2.id);
+  assert.match(notice.text, /install\/smoke failed/i);
+  assert.match(notice.text, /Rollback attempted against/i);
+
+  const t3 = resolvedThread(dir, { title: "Ship with confirmed rollback", content: "v4\n" });
+  const restoredRes = SHIP.shipThread(dir, t3.id, {
+    hc: fakeHc().hc,
+    runCheck: green,
+    push: false,
+    runInstall: () => ({ ok: false, out: "install failed\nrollback restored previous engine from ref" }),
+  });
+  assert.equal(restoredRes.ok, false);
+  const restoredNotice = convo.readTurns(dir, "main").at(-1);
+  assert.match(restoredNotice.text, /Rollback restored against/i);
+});
+
+test("defaultInstall forwards HERDR_APP_HOME from BH_APP_HOME and leaves $HOME/.config/herdr-app untouched", () => {
+  const dir = repo();
+  mkdirSync(join(dir, "mods", "bot-herdr", "engine"), { recursive: true });
+  writeFileSync(join(dir, "mods", "bot-herdr", "engine", "bh.mjs"), "// stub engine\n");
+  writeFileSync(join(dir, "install.mjs"), [
+    'import { writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'const target = process.env.HERDR_APP_HOME || process.env.BH_APP_HOME;',
+    'if (!target) throw new Error("missing app home env");',
+    'writeFileSync(join(target, "install-env-marker.json"), JSON.stringify({',
+    '  HERDR_APP_HOME: process.env.HERDR_APP_HOME ?? null,',
+    '  BH_APP_HOME: process.env.BH_APP_HOME ?? null,',
+    '}));',
+    "",
+  ].join("\n"));
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "add marker installer and stub engine");
+
+  const t = resolvedThread(dir, { title: "Ship with real defaultInstall", content: "v2\n" });
+  const fakeHome = mkdtempSync(join(tmp, "fake-home-"));
+  const fakeConfigHerdr = join(fakeHome, ".config", "herdr-app");
+  mkdirSync(fakeConfigHerdr, { recursive: true });
+  const isolatedApp = mkdtempSync(join(tmp, "isolated-app-"));
+  mkdirSync(join(isolatedApp, "data", "bot-herdr"), { recursive: true });
+  writeFileSync(join(isolatedApp, "data", "bot-herdr", "config.json"), JSON.stringify({ agents: { access: "standard" }, classifier: { enabled: false } }));
+
+  const saved = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    BH_APP_HOME: process.env.BH_APP_HOME,
+    HERDR_APP_HOME: process.env.HERDR_APP_HOME,
+  };
+  try {
+    process.env.HOME = fakeHome;
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.BH_APP_HOME = isolatedApp;
+    delete process.env.HERDR_APP_HOME;
+    const res = SHIP.shipThread(dir, t.id, { hc: fakeHc().hc, runCheck: green, push: false });
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.state, "shipped");
+    const markerPath = join(isolatedApp, "install-env-marker.json");
+    assert.equal(existsSync(markerPath), true);
+    const marker = JSON.parse(readFileSync(markerPath, "utf8"));
+    assert.equal(marker.HERDR_APP_HOME, isolatedApp);
+    assert.equal(marker.BH_APP_HOME, isolatedApp);
+    assert.deepEqual(readdirSync(fakeConfigHerdr), []);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
