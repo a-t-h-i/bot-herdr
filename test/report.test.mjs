@@ -187,3 +187,35 @@ test("a review's Verification claims mark the commands no passing receipt on thi
   assert.match(message, /- npm run e2e — pass \[unreceipted\]/);
   assert.match(message, /- bh check — pass$/m);
 });
+
+test("bh report from an already-stopped child or closed task saves to board with lateStopped: true, notifiedParent: false", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { dir, runIn } = repoProject();
+
+  // Case 1: child already merged/dropped/done
+  for (const state of ["merged", "dropped", "done"]) {
+    const t = T.newTask(dir, { request: `Stopped ${state}`, steps: ["One"] });
+    T.updateTask(dir, t.id, (rec) => {
+      rec.children = [{ name: `dev-${state}`, agent: "Dev", step: 1, state, address: `t-${state}` }];
+    });
+    const r = runIn(["report", t.id, "--step", "1", "--file", `r-${state}.md`, `late from ${state}`, "--json"], { BH_AGENT: `dev-${state}`, BH_PARENT: "t0" });
+    assert.equal(r.code, 0, r.err);
+    const out = JSON.parse(r.out);
+    assert.equal(out.lateStopped, true, state);
+    assert.equal(out.notifiedParent, false, state);
+    assert.equal(T.board(dir, t.id, { kinds: ["done"] }).some((e) => e.from === `dev-${state}` && e.text === `late from ${state}`), true);
+  }
+
+  // Case 2: task already done or archived
+  const doneTask = T.newTask(dir, { request: "Done task", steps: ["One"] });
+  T.updateTask(dir, doneTask.id, (rec) => {
+    rec.children = [{ name: "dev-late-done", agent: "Dev", step: 1, state: "open", address: "t-ld" }];
+    T.setStatus(rec, "done");
+  });
+  const rDone = runIn(["report", doneTask.id, "--step", "1", "--file", "r-done.md", "late on done task", "--json"], { BH_AGENT: "dev-late-done", BH_PARENT: "t0" });
+  assert.equal(rDone.code, 0, rDone.err);
+  const doneOut = JSON.parse(rDone.out);
+  assert.equal(doneOut.lateStopped, true);
+  assert.equal(doneOut.notifiedParent, false);
+  assert.equal(T.board(dir, doneTask.id, { kinds: ["done"] }).some((e) => e.text === "late on done task"), true);
+});

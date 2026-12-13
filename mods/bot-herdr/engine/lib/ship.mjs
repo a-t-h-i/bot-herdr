@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
 import { canonicalProjectDir } from "./ask.mjs";
 import * as convo from "./convo.mjs";
+import { cleanupThreadHandovers } from "./handover.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
@@ -181,6 +182,7 @@ function failed(root, ship, reason, extra = {}) {
 function finish(root, task, text, ship = { id: task.id }) {
   updateShipItem(root, task.id, { state: "shipped", note: "" }, { milestone: ship.milestone });
   T.updateTask(root, task.id, (t) => T.setStatus(t, "done"));
+  cleanupThreadHandovers(root, task.id);
   convo.appendTurn(root, "main", { role: "system", from: "ship", text, tools: [], ref: task.id });
 }
 
@@ -401,6 +403,7 @@ function shippedMilestone(root, task, main, merged, { hc, ship }) {
     git(root, ["update-ref", rollbackRef(task.id), merged.head]);
     stopLead(task, hc);
     dropThread(root, task);
+    cleanupThreadHandovers(root, task.id);
   } else {
     const synced = syncGoalBranch(root, task, main);
     if (synced) T.post(root, task.id, { kind: "note", text: `Main did not come back into ${task.git.branch}: ${synced}`, from: "ship" });
@@ -472,6 +475,7 @@ export function archiveGoal(root, id, { hc = team.hc } = {}) {
     t.archived = true;
     if (t.status === "active") T.setStatus(t, "paused");
   });
+  cleanupThreadHandovers(root, id);
   return { archived: id, rollback: head ? rollbackRef(task.id) : null, head: head || null };
 }
 

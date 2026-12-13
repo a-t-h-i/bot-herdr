@@ -16,14 +16,14 @@ import { join } from "node:path";
 import { slug } from "../../roster.js";
 import { DATA, accessOf, appendJsonl, compactMarkerPath, ensureDir, exists, now, projectRoot, readJson, readText, store, writeJson, writeText } from "./core.mjs";
 import * as convo from "./convo.mjs";
-import { buildHandover } from "./handover.mjs";
+import { buildHandover, consumeHandoverFile, consumeThreadHandovers, writeHandoverFile } from "./handover.mjs";
 import { loadOrder } from "./workorder.mjs";
 import { readyShipItems } from "./ship.mjs";
 import * as team from "./team.mjs";
 import * as T from "./tasks.mjs";
 import * as P from "./plans.mjs";
 import * as knowledge from "./knowledge.mjs";
-import { HEADLESS, agentUser, asRoot, compactSession, headless, interactive, launch, turn } from "./runner.mjs";
+import { HEADLESS, agentUser, asRoot, headless, interactive, launch, turn } from "./runner.mjs";
 import { classifyFailure } from "./failures.mjs";
 import { cooldownKey, dirtyTreeHandoff, fallbackPlan, isCooledDown, pickFallback, readCooldowns, recordCooldown, recordFailover, resilienceConfig } from "./resilience.mjs";
 import * as Q from "./ask.mjs";
@@ -273,6 +273,92 @@ export function roleFor(mode, agent) {
 export const ROTATE_AT = 0.65;
 const CONTEXT_FULL = "Context is 65% full: finish this step, then run bh goal checkpoint.";
 
+/** Token limit at which an agent rotates context (or a Goal lead is told to checkpoint). */
+export function contextLimitFor({ role, model, config = resilienceConfig() } = {}) {
+  const g = config?.guardrails ?? {};
+  if (role === "main") return g.mainContextLimitTokens > 0 ? g.mainContextLimitTokens : 300000;
+  if (role === "sub") {
+    const r = Math.floor(contextWindowFor(model) * (g.leadContextRatio > 0 ? g.leadContextRatio : ROTATE_AT));
+    return g.leadContextLimitTokens > 0 ? Math.min(r, g.leadContextLimitTokens) : r;
+  }
+  if (role === "child") {
+    const r = Math.floor(contextWindowFor(model) * (g.childContextRatio > 0 ? g.childContextRatio : ROTATE_AT));
+    return g.childContextLimitTokens > 0 ? Math.min(r, g.childContextLimitTokens) : r;
+  }
+  return Math.floor(contextWindowFor(model) * ROTATE_AT);
+}
+
+/** Parses `<hc from="...">...</hc>`, `[hc from="..."] ...`, or `[child-outcome] <name> ...` sender metadata. */
+export function parseHcSender(text) {
+  const raw = String(text ?? "").trim();
+  const tag = /^<hc\s+from=["']([^"']+)["'][^>]*>([\s\S]*?)(?:<\/hc>)?$/i.exec(raw);
+  if (tag) return splitHcFrom(tag[1], tag[2].trim());
+  const bracket = /^\[hc\s+from=["']?([^"'\]]+)["']?\]\s*([\s\S]*)$/i.exec(raw);
+  if (bracket) return splitHcFrom(bracket[1], bracket[2].trim());
+  const outcome = /^\[child-outcome\]\s+(\S+)(?:\s+[\s\S]*)?$/i.exec(raw);
+  if (outcome) return { from: outcome[1], address: null, name: outcome[1], body: raw };
+  return null;
+}
+
+function splitHcFrom(fromRaw, body) {
+  const from = String(fromRaw ?? "").trim();
+  const parts = from.split(/\s+/).filter(Boolean);
+  return { from, address: parts[0] ?? null, name: parts.length > 1 ? parts.slice(1).join(" ") : (parts[0] ?? null), body };
+}
+
+const isTaskStopped = (t) => Boolean(t?.archived || t?.status === "done" || t?.status === "abandoned");
+const idMatches = (val, ids) => Boolean(val && (ids.has(String(val).trim()) || ids.has(String(val).trim().split(/\s+/)[0])));
+
+function findStoppedSender(root, ids, parsed) {
+  let tasks = [];
+  try {
+    tasks = T.listTasks(root, { all: true });
+  } catch {
+    return null;
+  }
+  let stopped = null;
+  for (const t of tasks) {
+    const taskStopped = isTaskStopped(t);
+    for (const c of t.children ?? []) {
+      if (!idMatches(c.address, ids) && !idMatches(c.name, ids)) continue;
+      if ((c.state === "open" || c.state === "starting") && !taskStopped) return null;
+      if (!stopped || String(t.updated ?? "") >= String(stopped.updated ?? "")) {
+        stopped = { taskId: t.id, childName: c.name || parsed.name || parsed.address || parsed.from, updated: t.updated ?? "" };
+      }
+    }
+    if (t.lead && (idMatches(t.lead.address, ids) || idMatches(t.lead.name, ids))) {
+      if (!taskStopped) return null;
+      if (!stopped || String(t.updated ?? "") >= String(stopped.updated ?? "")) {
+        stopped = { taskId: t.id, childName: t.lead.name || parsed.name || parsed.address || parsed.from, updated: t.updated ?? "" };
+      }
+    }
+  }
+  return stopped;
+}
+
+/**
+ * Intercepts a late report from an already-stopped child/lead before Main takes an LLM turn.
+ * Saves the report body idempotently onto that task's board (`kind: "note"`) and returns `{ handled, taskId, childName }`.
+ */
+export function handleStoppedChildReport(root, text) {
+  const parsed = parseHcSender(text);
+  if (!parsed) return { handled: false };
+  const ids = new Set([parsed.from, parsed.address, parsed.name].filter(Boolean));
+  const outcomeName = /^\[child-outcome\]\s+(\S+)/i.exec(parsed.body ?? "");
+  if (outcomeName) ids.add(outcomeName[1]);
+  const match = findStoppedSender(root, ids, parsed);
+  if (!match) return { handled: false };
+  const body = String(parsed.body ?? "").trim();
+  const noteText = body ? (body.startsWith("Late report") ? body : `Late report: ${body}`) : `Late report from stopped ${match.childName}.`;
+  try {
+    const existing = T.board(root, match.taskId, { kinds: ["note"] });
+    if (!existing.some((e) => e.from === match.childName && e.text === noteText)) {
+      T.post(root, match.taskId, { kind: "note", text: noteText, from: match.childName });
+    }
+  } catch {}
+  return { handled: true, taskId: match.taskId, childName: match.childName };
+}
+
 /** Transient error retry cap and default growing backoff schedule (ms). */
 export const TRANSIENT_RETRY_MAX = 3;
 export const DEFAULT_RETRY_BACKOFF_MS = [2000, 5000, 10000];
@@ -421,8 +507,9 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   // This turn's tool calls as one-line refs (the newest 20), and queued input that is not the user's.
   let turnTools = [];
   const machine = new Set();
-  // A Task lead's rotation handover, waiting to open the next turn.
+  // A rotation handover waiting to open the next turn, and its transient file on disk.
   let pendingHandover = "";
+  let pendingHandoverFile = null;
 
   /** One turn in this thread's conversation log; best effort, it never fails a turn. */
   function logTurn(entry) {
@@ -535,32 +622,22 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   }
 
   /**
-   * Between tasks, before the next message: Claude Code compacts its own saved conversation
-   * headless; any other harness, or a failed compaction, starts over with a handover instead.
+   * Between tasks, before the next message: rotates the conversation to a fresh session with a
+   * capped handover across every harness (including Claude Code; never runs `/compact`).
    * Only a lead (Main, or a thread's Sub-Orchestrator) takes its own marker for this project: an
    * agent the user talks to directly (`--mode lead`), a child, or another project's lead leaves it.
    */
-  async function compactIfPending() {
+  function rotateIfPending() {
     if (effectiveRole !== "main" && effectiveRole !== "sub") return "";
     const marker = readJson(pendingCompact, null);
     if (!marker || marker.project !== root) return "";
     rmSync(pendingCompact, { force: true });
-    if (!state.session) return ""; // nothing to compact: the next message starts the conversation anyway
-    if (agent.harness === "claude") {
-      say(`${DIM}Compacting this conversation: ${marker.reason}.${OFF}`);
-      const { access, allow } = accessOf();
-      const done = await compactSession({ agent, known, state, cwd, root, role: effectiveRole, access, allow });
-      if (done.ok) {
-        state.session = done.session ?? state.session;
-        save();
-        return "";
-      }
-      say(`${DIM}Couldn't compact (${stripUnsafeEscapes(done.error || "no session")}): a new conversation with a handoff.${OFF}`);
-    }
+    if (!state.session && !acp.current) return "";
+    say(`${DIM}Rotating conversation with a handover: ${stripUnsafeEscapes(marker.reason || "task transition")}.${OFF}`);
     acp.current?.close();
     acp.current = null;
     const sessions = { ...(state.sessions ?? {}) };
-    delete sessions[agent.harness]; // the compacted conversation was this harness's
+    delete sessions[agent.harness];
     state = { harness: agent.harness, session: null, sessions, root };
     save();
     return handoff(marker);
@@ -774,7 +851,35 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     return follow.r;
   }
 
+  /** Consumes and immediately deletes any handover file(s) handed to this turn. */
+  function consumePendingHandovers(text) {
+    const fromPending = pendingHandoverFile ? consumeHandoverFile(pendingHandoverFile) : "";
+    pendingHandoverFile = null;
+    const rotated = fromPending || pendingHandover;
+    pendingHandover = "";
+    let envHandover = "";
+    if (process.env.BH_HANDOVER_FILE) {
+      const hp = process.env.BH_HANDOVER_FILE;
+      delete process.env.BH_HANDOVER_FILE;
+      envHandover = consumeHandoverFile(hp);
+    }
+    if ((effectiveRole === "main" || effectiveRole === "sub") && effectiveThread) {
+      consumeThreadHandovers(root, effectiveThread);
+    } else if (effectiveRole === "child" && effectiveThread && /^\s*## Handover:/m.test(text)) {
+      consumeThreadHandovers(root, effectiveThread);
+    }
+    const extra = envHandover && !text.includes(envHandover.slice(0, 80)) ? envHandover : "";
+    return [rotated, extra].filter(Boolean).join("\n\n");
+  }
+
   async function runTurn(text) {
+    if (effectiveRole === "main") {
+      const late = handleStoppedChildReport(root, text);
+      if (late.handled) {
+        say(`${DIM}  · Saved late report from stopped ${stripUnsafeEscapes(late.childName)} to ${late.taskId}; skipping turn.${OFF}`);
+        return { asked: false, cancelled: false, error: null, held: false, resetAt: null, skippedLateReport: true };
+      }
+    }
     turnTools = [];
     const turnStartedAt = now();
     const boardCountAtStart = task ? (T.board(root, task).at(-1)?.n ?? 0) : 0;
@@ -785,13 +890,12 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       say(`${RED}${agent.harness} has no headless mode here. Type /cli to open it.${OFF}`);
       return finish({ text: "", error: `${agent.harness} has no headless mode here: open ${who}'s terminal and type /cli.` });
     }
-    const carried = await compactIfPending();
+    const carried = rotateIfPending();
+    const rotated = consumePendingHandovers(text);
     // The brief on disk is refreshed for every turn that starts a conversation, but the cursor the
     // updates are counted from only moves on a turn that ended well (below).
     if (!state.session && !acp.current) writeBrief();
     const update = state.seen ? briefUpdate(state.seen) : firstUpdate();
-    const rotated = pendingHandover;
-    pendingHandover = "";
     let prompt = [carried, rotated, update, text].filter(Boolean).join("\n\n");
     let basePrompt = prompt;
     const notes = [];
@@ -842,9 +946,9 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       if (!exhausted) {
         let finalR = r;
         if (isHeadlessChild && !r.error && !r.cancelled && !r.asked) finalR = await runLandingGate(r, { turnStartedAt, boardCountAtStart });
-        if (finalR.error && !finalR.cancelled) dropUnchangedChildWorktree();
         finish(finalR, text, notes);
-        if (!finalR.error && !finalR.cancelled) rotateIfFull(usage);
+        if (finalR.error && !finalR.cancelled) dropUnchangedChildWorktree();
+        if (!finalR.error && !finalR.cancelled) rotateIfFull(usage, config);
         stopIfAsked();
         return { asked: Boolean(finalR.asked), cancelled: Boolean(finalR.cancelled), error: finalR.error ?? null, held: false, resetAt: null };
       }
@@ -874,33 +978,43 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     }
   }
 
-  /** A Task lead's conversation starts over in place: the next turn opens with a rotation handover. */
-  function rotateInPlace() {
-    pendingHandover = buildHandover(root, { threadId: effectiveThread, kind: "rotation" });
+  /** Starts the conversation over in place: writes a rotation handover, resets the session, and queues it for the next turn. */
+  function rotateInPlace({ turnInput = 0, limit = 0 } = {}) {
+    const threadId = effectiveThread || task || (effectiveRole === "main" ? "main" : who);
+    pendingHandover = buildHandover(root, { threadId, kind: "rotation" });
+    const filename = effectiveRole === "child" ? `rotation-${slug(who)}-${Date.now()}.md` : `rotation-${Date.now()}.md`;
+    pendingHandoverFile = writeHandoverFile(root, threadId, filename, pendingHandover);
     acp.current?.close();
     acp.current = null;
     const sessions = { ...(state.sessions ?? {}) };
     delete sessions[agent.harness];
     state = { ...state, session: null, sessions };
     save();
-    say(`${DIM}Context is ${Math.round(ROTATE_AT * 100)}% full: the next turn starts a new conversation from a rotation handover.${OFF}`);
+    const detail = limit > 0 ? `${turnInput}/${limit} tokens` : `${Math.round(ROTATE_AT * 100)}% full`;
+    say(`${DIM}Context limit reached (${detail}): the next turn starts a new conversation from a rotation handover.${OFF}`);
   }
 
   /**
-   * After a thread lead's turn (its reply and usage already logged): at 65% of the model's context
-   * window a Goal lead is told once to checkpoint; a Task lead rotates in place. No process is killed.
+   * After a turn (reply and usage already logged): enforces contextLimitFor for Main, thread leads,
+   * and children. A Goal lead is told once to checkpoint; Main, Task leads, and children rotate in place.
    */
-  function rotateIfFull(usage) {
-    if (effectiveRole !== "sub") return;
+  function rotateIfFull(usage, config = resilienceConfig()) {
+    if (effectiveRole !== "main" && effectiveRole !== "sub" && effectiveRole !== "child") return;
     const turnInput = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-    if (turnInput / contextWindowFor(agent.model) < ROTATE_AT) return;
-    const rec = threadRecord();
-    if (!rec) return;
-    if (!isGoalThread(rec)) return rotateInPlace();
-    if (contextWarned) return;
-    contextWarned = true;
-    machine.add(CONTEXT_FULL);
-    queue.push(CONTEXT_FULL);
+    const limit = contextLimitFor({ role: effectiveRole, model: agent.model, config });
+    if (!(limit > 0) || turnInput < limit) return;
+    if (effectiveRole === "sub") {
+      const rec = threadRecord();
+      if (!rec) return;
+      if (isGoalThread(rec)) {
+        if (contextWarned) return;
+        contextWarned = true;
+        machine.add(CONTEXT_FULL);
+        queue.push(CONTEXT_FULL);
+        return;
+      }
+    }
+    return rotateInPlace({ turnInput, limit });
   }
 
   /**
@@ -952,12 +1066,24 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     status(r.error ? "error" : "done", r.error ? String(r.error).split("\n")[0] : undefined);
   }
 
+  /** True when this child is already stopped (`merged`/`dropped`/`done`) or its task is closed. */
+  function isCurrentChildStopped() {
+    if (!task) return false;
+    const loaded = load(T.loadTask, task);
+    if (!loaded) return false;
+    if (isTaskStopped(loaded)) return true;
+    const matches = (loaded.children ?? []).filter((c) => c.name === who || (address && c.address === address));
+    if (!matches.length) return false;
+    return matches.every((c) => c.state !== "open" && c.state !== "starting");
+  }
+
   /** A failed child turn is an unknown outcome: the board and the parent hear it, best effort. */
   function reportFailedTurn(error) {
     const reason = String(error).split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 240) ?? "unknown error";
     try {
       if (task) T.post(root, task, { kind: "note", text: `Turn failed (unknown outcome): ${reason}`, from: who, step: step ? Number(step) : null });
     } catch {}
+    if (isCurrentChildStopped()) return;
     try {
       if (parent) team.hc(["send", parent, `[child-outcome] ${who} status=unknown: ${reason}`]);
     } catch {}

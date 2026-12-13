@@ -29,6 +29,11 @@ export const RESILIENCE_DEFAULTS = {
     maxSpawnDepth: 3,
     requireGitIsolationInAutonomous: true,
     protectedPaths: [".git", "data/bot-herdr/config.json", "data/bot-herdr/agents.json"],
+    mainContextLimitTokens: 300000,
+    leadContextRatio: 0.65,
+    leadContextLimitTokens: 0,
+    childContextRatio: 0.65,
+    childContextLimitTokens: 0,
   },
 };
 
@@ -76,6 +81,11 @@ function mergeResilience(base, patch) {
       maxSpawnDepth: count("maxSpawnDepth"),
       requireGitIsolationInAutonomous: pick("requireGitIsolationInAutonomous"),
       protectedPaths: paths(pg.protectedPaths ?? bg.protectedPaths, d.protectedPaths),
+      mainContextLimitTokens: count("mainContextLimitTokens"),
+      leadContextRatio: count("leadContextRatio"),
+      leadContextLimitTokens: count("leadContextLimitTokens"),
+      childContextRatio: count("childContextRatio"),
+      childContextLimitTokens: count("childContextLimitTokens"),
     },
   };
 }

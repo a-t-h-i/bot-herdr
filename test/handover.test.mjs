@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,9 +19,10 @@ process.env.XDG_CONFIG_HOME = join(tmp, "xdg");
 
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
-const { buildHandover, collapse } = await lib("lib/handover.mjs");
+const { buildHandover, cleanupThreadHandovers, collapse, consumeHandoverFile, consumeThreadHandovers, listHandoverFiles, threadHandoverDir, writeHandoverFile } = await lib("lib/handover.mjs");
 const convo = await lib("lib/convo.mjs");
 const T = await lib("lib/tasks.mjs");
+const P = await lib("lib/plans.mjs");
 const Q = await lib("lib/ask.mjs");
 
 const SECTIONS = ["## Handover:", "## Where things are", "## Decisions and rejected approaches", "## Questions answered", "## Recent Conversation Tail", "## Next"];
@@ -128,4 +129,93 @@ test("bh handover prints the document; --json carries it", () => {
   const x = JSON.parse(r.stdout);
   assert.equal(x.kind, "kickoff");
   assert.match(x.text, /## Next\nPlan the steps\./);
+});
+
+test("buildHandover for threadId main summarizes open threads, plans, pending questions, decisions, and recent turns", () => {
+  const proj = mkdtempSync(join(tmp, "main-handover-"));
+  const openTask = T.newTask(proj, { request: "Open work", title: "Active auth work", steps: ["One"] });
+  const doneTask = T.newTask(proj, { request: "Finished work", title: "Already done", steps: [] });
+  T.updateTask(proj, doneTask.id, (t) => T.setStatus(t, "done"));
+  T.post(proj, openTask.id, { kind: "decision", text: "Use PKCE for OAuth", from: "lead" });
+  const activePlan = P.newPlan(proj, { idea: "Design new search index", title: "Search index plan" });
+  const archivedPlan = P.newPlan(proj, { idea: "Old plan", title: "Archived plan" });
+  P.savePlan(proj, { ...archivedPlan, archived: true, status: "archived" });
+  const pendingQ = Q.ask({ title: "Deploy region", questions: [{ seat: null, text: "EU or US?", options: [], multi: false }], from: "t1", cwd: proj, thread: openTask.id });
+  const mainAns = Q.ask({ title: "Release cadence", questions: [{ seat: null, text: "Weekly?", options: [], multi: false }], from: "t0", cwd: proj, thread: "main" });
+  Q.answer(mainAns.id, [{ picks: [], text: "Yes, weekly" }]);
+  convo.appendTurn(proj, "main", { role: "user", from: "You", text: "Keep auth and search moving" });
+  convo.appendTurn(proj, "main", { role: "lead", from: "Orchestrator", text: "Coordinating both threads now." });
+
+  const doc = buildHandover(proj, { threadId: "main", kind: "rotation" });
+  assert.ok(doc.length <= 6000, String(doc.length));
+  assert.match(doc, /^## Handover: Main \(main, rotation\)/);
+  assert.match(doc, /Main orchestrator: 1 open thread\(s\), 1 active plan\(s\), 1 pending question\(s\)\./);
+  assert.match(doc, new RegExp(`Open threads:[\\s\\S]*${openTask.id}.*Active auth work`));
+  assert.doesNotMatch(doc, /Already done/);
+  assert.match(doc, new RegExp(`Active plans:[\\s\\S]*${activePlan.id}.*Search index plan`));
+  assert.doesNotMatch(doc, /Archived plan/);
+  assert.match(doc, new RegExp(`Pending questions:[\\s\\S]*${pendingQ.id}.*Deploy region`));
+  assert.match(doc, /Use PKCE for OAuth/);
+  assert.match(doc, /Yes, weekly/);
+  assert.match(doc, /Keep auth and search moving/);
+  assert.match(doc, /Coordinating both threads now\./);
+  assert.match(doc, /## Next\nContinue coordinating open threads, plans, and pending questions\./);
+});
+
+test("capped enforces <= 6000 chars even with huge where section while keeping pending questions, answers, and tail", () => {
+  const proj = mkdtempSync(join(tmp, "cap-strict-"));
+  const hugeSteps = Array.from({ length: 120 }, (_, i) => `Step number ${i + 1} with long description ${"x".repeat(60)}`);
+  const task = T.newTask(proj, { request: "Massive thread", title: "Massive", steps: hugeSteps });
+  const pendingQ = Q.ask({ title: "Must keep pending", questions: [{ seat: null, text: "Need decision?", options: [], multi: false }], from: "t1", cwd: proj, thread: task.id });
+  const ansQ = Q.ask({ title: "Must keep answered", questions: [{ seat: null, text: "Target Node?", options: [], multi: false }], from: "t1", cwd: proj, thread: task.id });
+  Q.answer(ansQ.id, [{ picks: [], text: "Node 22" }]);
+  convo.appendTurn(proj, task.id, { role: "user", from: "You", text: "Recent user instruction must survive" });
+
+  const doc = buildHandover(proj, { threadId: task.id, kind: "rotation" });
+  assert.ok(doc.length <= 6000, `expected <= 6000, got ${doc.length}`);
+  assert.match(doc, new RegExp(`${pendingQ.id}.*Must keep pending`), "pending question preserved");
+  assert.match(doc, /Node 22/, "answered question preserved");
+  assert.match(doc, /Recent user instruction must survive/, "recent tail preserved");
+  const whereSection = doc.slice(doc.indexOf("## Where things are"), doc.indexOf("## Decisions and rejected approaches"));
+  assert.doesNotMatch(whereSection, /1\. Step number 1 with long description/, "oldest non-essential where lines trimmed");
+});
+
+test("handover file lifecycle: writeHandoverFile supersedes prior files, consumeHandoverFile deletes on read, cleanupThreadHandovers keeps non-handover files", () => {
+  const proj = mkdtempSync(join(tmp, "lifecycle-"));
+  const tid = "t-20261213-life";
+  const dir = threadHandoverDir(proj, tid);
+  mkdirSync(dir, { recursive: true });
+  const convoPath = join(dir, "conversation.jsonl");
+  const stopPath = join(dir, "stop-after-turn.json");
+  writeFileSync(convoPath, "{}\n");
+  writeFileSync(stopPath, "{}\n");
+
+  const kickoffPath = writeHandoverFile(proj, tid, "kickoff.md", "kickoff body");
+  assert.equal(existsSync(kickoffPath), true);
+  assert.deepEqual(listHandoverFiles(proj, tid), [kickoffPath]);
+
+  // Writing a newer handover supersedes and deletes kickoff.md immediately.
+  const cyclePath = writeHandoverFile(proj, tid, "handover-1.md", "cycle 1 body");
+  assert.equal(existsSync(kickoffPath), false, "kickoff.md deleted when superseded");
+  assert.equal(existsSync(cyclePath), true);
+  assert.deepEqual(listHandoverFiles(proj, tid), [cyclePath]);
+
+  // consumeHandoverFile reads and immediately deletes.
+  assert.equal(consumeHandoverFile(cyclePath), "cycle 1 body");
+  assert.equal(existsSync(cyclePath), false);
+  assert.equal(consumeHandoverFile(cyclePath), "");
+
+  // cleanupThreadHandovers respects keep and leaves non-handover files intact.
+  const rot1 = writeHandoverFile(proj, tid, "rotation-1.md", "rot 1");
+  writeFileSync(join(dir, "handover-2.md"), "h2");
+  const kept = cleanupThreadHandovers(proj, tid, { keep: "rotation-1.md" });
+  assert.equal(kept.length, 1);
+  assert.equal(existsSync(rot1), true);
+  assert.equal(existsSync(join(dir, "handover-2.md")), false);
+
+  const gone = consumeThreadHandovers(proj, tid);
+  assert.deepEqual(gone, [rot1]);
+  assert.deepEqual(listHandoverFiles(proj, tid), []);
+  assert.equal(existsSync(convoPath), true, "conversation.jsonl untouched");
+  assert.equal(existsSync(stopPath), true, "stop-after-turn.json untouched");
 });

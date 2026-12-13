@@ -4,6 +4,9 @@
 // present; the conversation tail is the last two user and two lead turns, in the order they
 // happened, with the lead's noise (long code, JSON, stack traces, long lines) collapsed.
 
+import { rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { exists, listDir, readText, store, writeText } from "./core.mjs";
 import * as T from "./tasks.mjs";
 import * as Q from "./ask.mjs";
 import * as G from "./goal.mjs";
@@ -13,6 +16,7 @@ import { readTurns } from "./convo.mjs";
 import { isGoalThread } from "./workthread.mjs";
 
 export const HANDOVER_KINDS = ["kickoff", "rotation", "cycle"];
+export const HANDOVER_FILE_RE = /^(?:kickoff|handover-[^/]+|rotation-[^/]+)\.md$/i;
 const TOTAL_CAP = 6000;
 const REQUEST_CAP = 1500;
 const LINE_CAP = 400;
@@ -22,6 +26,53 @@ const JSON_MAX = 8;
 const TOOLS_SHOWN = 6;
 const DECISIONS = 10;
 const STACK_LINE = /^\s*at\s+|^\s*File\s+"/;
+
+// ── Handover file lifecycle ──────────────────────────────────────────────────────────────
+
+/** Directory holding a thread's transient handover files (.bot-herdr/threads/<threadId>). */
+export const threadHandoverDir = (root, threadId) => store(root, "threads", threadId);
+
+/** Full paths of existing handover files for `threadId` matching HANDOVER_FILE_RE. */
+export function listHandoverFiles(root, threadId) {
+  if (!threadId) return [];
+  const dir = threadHandoverDir(root, threadId);
+  return listDir(dir)
+    .filter((d) => d.isFile() && HANDOVER_FILE_RE.test(d.name))
+    .map((d) => join(dir, d.name))
+    .sort();
+}
+
+/** Deletes all matching handover files for `threadId` (except `keep` basename if given). */
+export function cleanupThreadHandovers(root, threadId, { keep = null } = {}) {
+  const deleted = [];
+  for (const file of listHandoverFiles(root, threadId)) {
+    if (keep && basename(file) === keep) continue;
+    rmSync(file, { force: true });
+    deleted.push(file);
+  }
+  return deleted;
+}
+
+/** Deletes any superseded handover files for `threadId`, writes `filename`, and returns its path. */
+export function writeHandoverFile(root, threadId, filename, text) {
+  cleanupThreadHandovers(root, threadId);
+  const file = join(threadHandoverDir(root, threadId), filename);
+  writeText(file, text);
+  return file;
+}
+
+/** Reads `filePath` if it exists, deletes it immediately, and returns its contents (or ""). */
+export function consumeHandoverFile(filePath) {
+  if (!filePath || !exists(filePath)) return "";
+  const text = readText(filePath);
+  rmSync(filePath, { force: true });
+  return text;
+}
+
+/** Deletes all matching handover files in `threadHandoverDir(root, threadId)` and returns deleted paths. */
+export function consumeThreadHandovers(root, threadId) {
+  return cleanupThreadHandovers(root, threadId);
+}
 
 // ── Collapsing a turn ────────────────────────────────────────────────────────────────────
 
@@ -109,8 +160,46 @@ function stateSummary(root, task, threadId, marker) {
   return [first, `${done}/${steps.length} steps finished. Request: ${String(task.request ?? "").replace(/\s+/g, " ").slice(0, 200)}`];
 }
 
+function projectOpenQuestions(root) {
+  const project = Q.canonicalProjectDir(root);
+  return tryRead(() => Q.openQuestions(), []).filter((q) => !q.cwd || Q.canonicalProjectDir(q.cwd) === project);
+}
+
+const openThreadsOf = (root) => tryRead(() => T.listTasks(root), []).filter((t) => !t.archived && t.status !== "done" && t.status !== "abandoned");
+const activePlansOf = (root) => tryRead(() => P.listPlans(root), []).filter((p) => !p.archived && p.status !== "archived");
+
+function pendingQuestionLines(questions) {
+  if (!questions.length) return [];
+  return ["Pending questions:", ...questions.map((q) => `- ${q.id}${q.thread ? ` (${q.thread})` : ""}: ${q.title || q.questions?.[0]?.text || "open question"}`)];
+}
+
+function mainSummary(openThreads, activePlans, pendingQs, marker) {
+  const lines = [`Main orchestrator: ${openThreads.length} open thread(s), ${activePlans.length} active plan(s), ${pendingQs.length} pending question(s).`];
+  if (marker?.reason) lines.push(`Why: ${marker.reason}.`);
+  return lines.join("\n");
+}
+
+function mainWhereLines(openThreads, activePlans, pendingQs) {
+  const lines = [];
+  if (openThreads.length) lines.push("Open threads:", ...openThreads.map((t) => `- ${t.id} (${isGoalThread(t) ? "goal" : "task"}, ${t.status}): ${t.title}`));
+  if (activePlans.length) lines.push("Active plans:", ...activePlans.map((p) => `- ${p.id} (${p.status}): ${p.title}`));
+  lines.push(...pendingQuestionLines(pendingQs));
+  return lines;
+}
+
+function mainDecisionLines(root, openThreads) {
+  const all = [];
+  for (const t of openThreads) {
+    for (const e of tryRead(() => T.board(root, t.id, { kinds: ["decision", "rejected"] }), [])) {
+      all.push({ at: String(e.at ?? ""), line: `[${t.id}] ${T.boardLine(e)}` });
+    }
+  }
+  return all.sort((a, b) => a.at.localeCompare(b.at)).slice(-DECISIONS).map((x) => x.line);
+}
+
 function whereLines(root, task, threadId) {
-  if (!task) return [];
+  const pending = pendingQuestionLines(projectOpenQuestions(root).filter((q) => q.thread === threadId));
+  if (!task) return pending;
   const check = tryRead(() => T.checks(root, task.id), []).at(-1);
   const lines = [
     `Branch: ${task.git?.branch ?? "none"}`,
@@ -121,7 +210,7 @@ function whereLines(root, task, threadId) {
     ...milestoneLines(task),
   ];
   const goal = isGoalThread(task) ? tryRead(() => G.goalHandoff(root, threadId), "") : "";
-  return goal ? [...lines, goal] : lines;
+  return [...lines, ...(goal ? [goal] : []), ...pending];
 }
 
 /** A Goal's milestones, one line each (the active one is the one the lead works on). */
@@ -159,7 +248,36 @@ function render({ title, threadId, kind, intro, where, decisions, answered, tail
   ].join("\n\n");
 }
 
-/** Within 6,000 characters: the oldest decisions go first, then the request is shortened. The tail and answers always stay. */
+const ESSENTIAL_WHERE = /^(?:Open threads|Active plans|Pending questions):$/;
+
+/** Removes the oldest removable line from `where`; when `keepEssential` is true, keeps open threads/plans/pending questions. */
+function dropOldestWhere(lines, keepEssential) {
+  let inEssential = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (ESSENTIAL_WHERE.test(line)) {
+      inEssential = true;
+      if (!keepEssential) return [...lines.slice(0, i), ...lines.slice(i + 1)];
+      continue;
+    }
+    if (inEssential && line.startsWith("- ")) {
+      if (!keepEssential) return [...lines.slice(0, i), ...lines.slice(i + 1)];
+      continue;
+    }
+    inEssential = false;
+    return [...lines.slice(0, i), ...lines.slice(i + 1)];
+  }
+  return null;
+}
+
+function hardCap(doc, next) {
+  if (doc.length <= TOTAL_CAP) return doc;
+  const footer = `\n\n## Next\n${next}`;
+  const budget = Math.max(0, TOTAL_CAP - footer.length - 16);
+  return `${doc.slice(0, budget)} …[truncated]${footer}`.slice(0, TOTAL_CAP);
+}
+
+/** Always <= 6,000 characters: trims oldest decisions, shortens intro, trims non-essential where lines, preserving open threads/plans/pending questions, answers, and tail. */
 function capped(parts) {
   let doc = render(parts);
   while (doc.length > TOTAL_CAP && parts.decisions.length) {
@@ -170,13 +288,49 @@ function capped(parts) {
     parts.intro = `${parts.intro.slice(0, REQUEST_CAP)} …[request shortened]`;
     doc = render(parts);
   }
-  return doc;
+  while (doc.length > TOTAL_CAP) {
+    const nextWhere = dropOldestWhere(parts.where, true);
+    if (!nextWhere) break;
+    parts.where = nextWhere;
+    doc = render(parts);
+  }
+  if (doc.length > TOTAL_CAP && parts.intro.length > 200) {
+    parts.intro = `${parts.intro.slice(0, 200)} …[request shortened]`;
+    doc = render(parts);
+  }
+  while (doc.length > TOTAL_CAP) {
+    const nextWhere = dropOldestWhere(parts.where, false);
+    if (!nextWhere) break;
+    parts.where = nextWhere;
+    doc = render(parts);
+  }
+  while (doc.length > TOTAL_CAP && parts.tail.length > 1) {
+    parts.tail = parts.tail.slice(1);
+    doc = render(parts);
+  }
+  return hardCap(doc, parts.next);
 }
 
 /** The handover for a thread: kind `kickoff`, `rotation` or `cycle`. */
 export function buildHandover(root, { threadId, kind = "rotation", sourceThread = null, sinceTurn = 0, next = null, marker = null } = {}) {
   if (!threadId) throw new Error("A handover needs a thread id.");
   if (!HANDOVER_KINDS.includes(kind)) throw new Error(`A handover is one of: ${HANDOVER_KINDS.join(", ")}.`);
+  if (threadId === "main") {
+    const openThreads = openThreadsOf(root);
+    const activePlans = activePlansOf(root);
+    const pendingQs = projectOpenQuestions(root);
+    return capped({
+      title: "Main",
+      threadId: "main",
+      kind,
+      intro: mainSummary(openThreads, activePlans, pendingQs, marker),
+      where: mainWhereLines(openThreads, activePlans, pendingQs),
+      decisions: mainDecisionLines(root, openThreads),
+      answered: answeredLines(root, "main"),
+      tail: tailLines(root, "main", Number(sinceTurn) || 0),
+      next: String(next ?? "").trim() || "Continue coordinating open threads, plans, and pending questions.",
+    });
+  }
   const task = tryRead(() => T.loadTask(root, threadId), null);
   return capped({
     title: task?.title ?? threadId,

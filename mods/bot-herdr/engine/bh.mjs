@@ -28,7 +28,7 @@ import * as G from "./lib/goal.mjs";
 import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
-import { buildHandover } from "./lib/handover.mjs";
+import { buildHandover, cleanupThreadHandovers, writeHandoverFile } from "./lib/handover.mjs";
 import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
 import { digestLog, saveCheckLog } from "./scripts/failure_digest.mjs";
 import * as SHIP from "./lib/ship.mjs";
@@ -381,7 +381,7 @@ async function launchLead(root, task, flags, written = null) {
 function writeKickoff(root, task, flags, extra = "") {
   const handover = buildHandover(root, { threadId: task.id, kind: "kickoff", sourceThread: "main", sinceTurn: Number(flags["since-turn"] ?? 0) || 0 });
   const kickoff = extra ? `${handover}\n\n${extra}` : handover;
-  writeText(store(root, "threads", task.id, "kickoff.md"), kickoff);
+  writeHandoverFile(root, task.id, "kickoff.md", kickoff);
   return kickoff;
 }
 
@@ -692,8 +692,7 @@ function recordCheckpoint(root, id, { result, next, summary, expectedCycle = nul
     t.stage = t.goal.state;
     return t;
   });
-  const handover = store(root, "threads", id, `handover-${cycle}.md`);
-  writeText(handover, buildHandover(root, { threadId: id, kind: "cycle", next }));
+  const handover = writeHandoverFile(root, id, `handover-${cycle}.md`, buildHandover(root, { threadId: id, kind: "cycle", next }));
   writeJson(store(root, "threads", id, "stop-after-turn.json"), { at, cycle, result, by: actor() });
   const g = saved.goal;
   return { id, cycle, result, state: g.state, reason: g.reason, consecutiveFailures: g.consecutiveFailures, nextWakeAt: g.nextWakeAt, handover };
@@ -901,6 +900,21 @@ function removeReservation(root, task, reserved) {
     if (idx >= 0) list.splice(idx, 1);
     writeJson(file, list);
   });
+}
+
+/** True when the reporting child is already stopped (`merged`/`dropped`/`done`) or the task is finished/archived. */
+function isLateStoppedReport(root, id, from) {
+  let task;
+  try {
+    task = T.loadTask(root, id);
+  } catch {
+    return false;
+  }
+  if (task.archived || task.status === "done" || task.status === "abandoned") return true;
+  const ids = new Set([from, actor(), myAddress()].filter(Boolean));
+  const matches = (task.children ?? []).filter((c) => ids.has(c.name) || (c.address && ids.has(c.address)));
+  if (!matches.length) return false;
+  return matches.every((c) => c.state !== "open" && c.state !== "starting");
 }
 
 /** Marks any open non-worktree child matching `from` (or `actor()`) on `task` as done. */
@@ -1581,6 +1595,7 @@ function writeResolution(root, task, r, milestone = null) {
 function recordResolution(root, task, r) {
   const resolution = writeResolution(root, task, r);
   T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
+  cleanupThreadHandovers(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: WT.isGoalThread(task) ? "goal" : "task" });
   return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
 }
@@ -1761,6 +1776,9 @@ async function main(argv) {
           }
           return T.setStatus(t, status);
         }, ifUpdated(flags));
+        if (task.status === "done" || task.status === "abandoned") {
+          cleanupThreadHandovers(root, task.id);
+        }
         if (task.status === "done") {
           compactPending(root, { kind: "done", reason: `task ${task.id} done`, task: task.id });
           try {
@@ -1812,10 +1830,12 @@ async function main(argv) {
           t.archived = sub === "archive";
           return t;
         }, ifUpdated(flags));
+        if (task.archived) cleanupThreadHandovers(root, task.id);
         return out(flags, task, (t) => `${t.id} ${t.archived ? "archived" : "back in the list"}.`);
       }
       if (sub === "delete") {
         const gone = T.deleteTask(root, id, ifUpdated(flags));
+        cleanupThreadHandovers(root, id);
         return out(flags, gone, (g) => `Deleted ${g.deleted}.${g.branch ? ` Its branch ${g.branch} is kept.` : ""}`);
       }
       throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|commit|wake|archive|delete");
@@ -1871,13 +1891,15 @@ async function main(argv) {
       const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
       if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
       const from = flags.from ?? actor();
+      const lateStopped = isLateStoppedReport(root, id, from);
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
-      completeNonWorktreeChild(root, id, from);
+      if (!lateStopped) completeNonWorktreeChild(root, id, from);
       const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
-      return out(flags, entry, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}`);
+      const payload = lateStopped ? { ...entry, lateStopped: true, notifiedParent: false } : entry;
+      return out(flags, payload, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}${e.lateStopped ? " (saved to board; child already stopped)" : ""}`);
     }
 
     case "inbox": {
