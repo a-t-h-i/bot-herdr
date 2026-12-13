@@ -1123,6 +1123,20 @@ function metricLine(a) {
   return `${a.name} (${a.role}): ${Math.round(a.timeMs / 60000)} min, ${a.turns} turns, ${tokens} tokens, ${cost}, ${a.tasks} tasks, ${a.steps} steps`;
 }
 
+/** One summary line for `bh metrics`: per-done-task cost and cache reads, >1h gap share, and regret-free ship rate when present. */
+function metricsTotalsLine(t) {
+  const est = (text, on) => (on ? `≈${text}` : text);
+  const costPerTask = t.costPerCompletedTask == null ? "—" : est(`$${t.costPerCompletedTask.toFixed(2)}`, Boolean(t.estimated?.cost));
+  const cachePerTask = t.cacheReadPerCompletedTask == null ? "—" : String(t.cacheReadPerCompletedTask);
+  const gapPct = `${Math.round((Number(t.longGapTurnShare) || 0) * 100)}%`;
+  const parts = [`${costPerTask}/done task`, `${cachePerTask} cache-read/done task`, `${gapPct} >1h gaps`];
+  if (t.regretFreeShipRate?.ships > 0 && t.regretFreeShipRate.rate !== null) {
+    const r = t.regretFreeShipRate;
+    parts.push(`${Math.round(r.rate * 100)}% regret-free (${r.ships - r.regrets}/${r.ships} ships)`);
+  }
+  return `Totals: ${parts.join(", ")}`;
+}
+
 /** The panel seats: the four domains and every custom agent (not the Orchestrator and not Scout). */
 const SEATS = new Set(["dev", "design", "qa", "research"]);
 const isSeat = (a) => a.role === "custom" || SEATS.has(a.role);
@@ -1887,8 +1901,8 @@ async function main(argv) {
       const at = new Date();
       const tasks = T.listTasks(root, { all: true });
       const records = MX.dedupe([...usageFiles(), ...tasks.flatMap((t) => T.usageOf(root, t.id))]);
-      const answer = MX.metrics({ records, tasks, agents: team.team().agents, prices: MX.readPrices(), window: flags.window, now: at });
-      return out(flags, answer, (a) => a.agents.map(metricLine).join("\n") || `No agent worked in ${a.window}.`);
+      const answer = MX.metrics({ records, tasks, agents: team.team().agents, prices: MX.readPrices(), window: flags.window, now: at, root });
+      return out(flags, answer, (a) => (a.agents.length ? [...a.agents.map(metricLine), metricsTotalsLine(a.totals)].join("\n") : `No agent worked in ${a.window}.`));
     }
 
     case "plan": {

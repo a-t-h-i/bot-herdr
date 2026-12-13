@@ -7,6 +7,7 @@
 // reported turns on the same model (else of all reported turns), split as those were, then priced.
 // A usage file is never changed by any of this.
 
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { slug } from "../../roster.js";
 import { DATA, ENGINE, listDir, readJson, readJsonl, store } from "./core.mjs";
@@ -157,6 +158,7 @@ const counters = () => ({
   tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   costUsd: 0,
   priced: false,
+  unreportedCost: false,
   hasTokens: false,
   tasks: new Set(),
   steps: 0,
@@ -185,6 +187,7 @@ function addTurn(row, r, turn, day) {
   }
   row.estimated.tokens ||= turn.estimated.tokens;
   row.estimated.cost ||= turn.estimated.cost;
+  if (!gaveCost(r)) row.unreportedCost = true;
   if (turn.costUsd !== null) {
     row.costUsd += turn.costUsd;
     row.priced = true;
@@ -233,18 +236,123 @@ function outRow(row, days) {
   };
 }
 
+/** Share of valid turns that followed the same agent's previous turn after a gap over `gapMs`. */
+export function longGapTurnShare(records, { gapMs = 3_600_000 } = {}) {
+  const byAgent = new Map();
+  let validCount = 0;
+  for (const r of records ?? []) {
+    const t = Date.parse(r?.at);
+    if (!Number.isFinite(t)) continue;
+    validCount += 1;
+    const key = String(r.agent ?? r.role ?? "unknown");
+    const list = byAgent.get(key) ?? [];
+    list.push(t);
+    byAgent.set(key, list);
+  }
+  if (validCount < 2) return 0;
+  let longGaps = 0;
+  for (const ts of byAgent.values()) {
+    ts.sort((a, b) => a - b);
+    for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > gapMs) longGaps += 1;
+  }
+  return Number((longGaps / validCount).toFixed(4));
+}
+
+const filesOverlap = (a, b) => [...b].some((f) => a.has(f));
+
+function isRegretCommit(ship, later) {
+  if (/^Revert\b/i.test(later.subject)) {
+    const shortHash = ship.hash.slice(0, 7);
+    return filesOverlap(ship.files, later.files)
+      || (Boolean(ship.subject) && later.subject.includes(ship.subject))
+      || (Boolean(shortHash) && later.subject.includes(shortHash));
+  }
+  return /\b(fix|hotfix)\b/i.test(later.subject) && filesOverlap(ship.files, later.files);
+}
+
+/** Share of `Ship` commits that saw no revert or overlapping fix/hotfix within `windowDays`. */
+export function computeRegretFreeRate(commits, { windowDays = 14 } = {}) {
+  const sorted = (commits ?? [])
+    .map((c) => ({ hash: String(c?.hash ?? ""), t: Date.parse(c?.date), subject: String(c?.subject ?? ""), files: new Set((c?.files ?? []).filter(Boolean)) }))
+    .filter((c) => Number.isFinite(c.t))
+    .sort((a, b) => a.t - b.t);
+  const spanMs = windowDays * 86_400_000;
+  let ships = 0;
+  let regrets = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const ship = sorted[i];
+    if (!/^Ship\b/i.test(ship.subject)) continue;
+    ships += 1;
+    const regretted = sorted.slice(i + 1).some((later) => later.t > ship.t && later.t <= ship.t + spanMs && isRegretCommit(ship, later));
+    if (regretted) regrets += 1;
+  }
+  return { ships, regrets, rate: ships > 0 ? Number(((ships - regrets) / ships).toFixed(4)) : null };
+}
+
+function parseGitLog(stdout) {
+  const commits = [];
+  let current = null;
+  for (const raw of String(stdout ?? "").split(/\r?\n/)) {
+    const line = raw.replace(/\r$/, "");
+    if (!line.trim()) continue;
+    if (line.includes("\x1f")) {
+      const [hash, date, ...rest] = line.split("\x1f");
+      current = { hash, date, subject: rest.join("\x1f"), files: [] };
+      commits.push(current);
+    } else if (current) {
+      current.files.push(line.trim());
+    }
+  }
+  return commits;
+}
+
+/** Regret-free ship rate computed from git history in `root`, or null when git is unavailable. */
+export function regretFreeShipRate(root, { windowDays = 14, git = null } = {}) {
+  if (!root) return null;
+  const args = ["log", "--format=%H%x1f%aI%x1f%s", "--name-only", "-n", "200"];
+  let res;
+  try {
+    res = typeof git === "function"
+      ? git(args, { cwd: root })
+      : spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true });
+  } catch {
+    return null;
+  }
+  if (typeof res === "string") return computeRegretFreeRate(parseGitLog(res), { windowDays });
+  if (!res || res.error || (res.status ?? 1) !== 0) return null;
+  return computeRegretFreeRate(parseGitLog(res.stdout), { windowDays });
+}
+
+/** Count of done tasks whose completion timestamp falls within `span`. */
+function completedTaskCount(tasks, span) {
+  const from = span.from ? span.from.getTime() : -Infinity;
+  const to = span.to.getTime();
+  let count = 0;
+  for (const t of tasks ?? []) {
+    if (t?.status !== "done") continue;
+    const at = Date.parse(t.updated ?? t.finished ?? t.created);
+    if (Number.isFinite(at) && at >= from && at <= to) count += 1;
+  }
+  return count;
+}
+
 /**
  * The answer `bh metrics --json` prints: the window, the team's totals and one row per agent,
  * busiest first (`timeMs`), each with its days as `daily`. Pure: same inputs, same answer.
  */
-export function metrics({ records = [], tasks = [], agents = [], prices = {}, window = DEFAULT_WINDOW, now = new Date() } = {}) {
+export function metrics({ records = [], tasks = [], agents = [], prices = {}, window = DEFAULT_WINDOW, now = new Date(), root = null, commits = null } = {}) {
   const span = windowOf(window, now);
   const index = rosterIndex(agents);
   const listed = within(records, span);
   const { rows, total } = collect(listed, { prices, ratesFor: rateLookup(listed), index });
   for (const [id, n] of stepCounts(tasks, span, index)) if (rows.has(id)) rows.get(id).steps += n;
   const list = [...rows.values()].sort((a, b) => b.timeMs - a.timeMs || a.name.localeCompare(b.name)).map((row) => outRow(row, span.days));
-  return answerOf(span, outRow(total, span.days), list);
+  const extra = {
+    completedTasks: completedTaskCount(tasks, span),
+    longGapTurnShare: longGapTurnShare(listed),
+    regretFreeShipRate: commits ? computeRegretFreeRate(commits) : root ? regretFreeShipRate(root) : null,
+  };
+  return answerOf(span, outRow(total, span.days), list, extra);
 }
 
 /** The records inside the window. */
@@ -268,11 +376,12 @@ function collect(records, { prices, ratesFor, index }) {
     addTurn(row, r, turn, day);
     addTurn(total, r, turn, day);
   }
+  if (total.priced && total.unreportedCost) total.estimated.cost = true;
   return { rows, total };
 }
 
 /** The answer's shape (board contract #4, as amended): tokens and cost are null when nobody reported them and nothing could be estimated. */
-const answerOf = (span, sums, list) => ({
+const answerOf = (span, sums, list, { completedTasks, longGapTurnShare: gapShare, regretFreeShipRate: regret }) => ({
   window: span.window,
   from: span.from?.toISOString() ?? null,
   to: span.to.toISOString(),
@@ -284,6 +393,11 @@ const answerOf = (span, sums, list) => ({
     tasks: sums.tasks,
     steps: list.reduce((n, a) => n + a.steps, 0),
     estimated: sums.estimated,
+    completedTasks,
+    costPerCompletedTask: completedTasks > 0 && sums.costUsd !== null ? Number((sums.costUsd / completedTasks).toFixed(4)) : null,
+    cacheReadPerCompletedTask: completedTasks > 0 && sums.tokens !== null ? Math.round((sums.tokens.cacheRead ?? 0) / completedTasks) : null,
+    longGapTurnShare: gapShare,
+    regretFreeShipRate: regret,
   },
   agents: list,
 });

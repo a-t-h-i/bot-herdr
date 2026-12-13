@@ -12,7 +12,7 @@ import { colors } from "./theme.js";
 import { viewShown } from "./pages.js";
 import { bhJson, projectDir } from "./bh.js";
 import { mentionTone } from "./indicators.js";
-import { WINDOWS, DEFAULT_WINDOW, cells, hero, cardDetail, columnsFor, barHeights, dailyLabel, rankOf } from "./metricsview.js";
+import { WINDOWS, DEFAULT_WINDOW, cells, totalCells, hero, cardDetail, columnsFor, barHeights, dailyLabel, rankOf } from "./metricsview.js";
 
 const REFRESH_MS = 10000;
 const MAX = 1140; // the work pages' widest column
@@ -33,7 +33,7 @@ function cell(c, x, size) {
     .child(div().truncate().text_size(TYPE.xs).text_color(c.muted).child(x.label));
 }
 
-/** Six numbers in rows of `per`. */
+/** Metric cells in rows of `per`. */
 function cellRows(c, list, per, size) {
   const rows = [];
   for (let i = 0; i < list.length; i += per) rows.push(list.slice(i, i + per));
@@ -136,11 +136,11 @@ export class Metrics {
     return v_flex().gap(GAP).child(this.totals(c)).children(this.grid(c, agents, content));
   }
 
-  /** The window's totals in one row (two rows of three on a narrow page). */
+  /** The window's totals in rows of four (rows of two on a narrow page). */
   totals(c) {
-    const per = columnsFor(this.width) === 1 ? 3 : 6;
+    const per = columnsFor(this.width) === 1 ? 2 : 4;
     return v_flex().p(PAD).rounded(SIZE.radius).bg(c.fill).border_1().border_color(c.edge)
-      .child(cellRows(c, cells(this.data.totals), per, TYPE.lg));
+      .child(cellRows(c, totalCells(this.data.totals), per, TYPE.lg));
   }
 
   /** The agent cards in rows of as many columns as the page has room for. */

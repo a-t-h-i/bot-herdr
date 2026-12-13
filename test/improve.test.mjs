@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
 process.env.BH_APP_HOME = APP;
 process.env.XDG_CONFIG_HOME = join(tmp, "xdg");
 
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const IM = await lib("lib/improve.mjs");
@@ -488,6 +489,100 @@ test("detectRegression compares the windows and ignores too-small ones", () => {
   assert.match(worse.reasons.join(" "), /check failure rate/);
   assert.match(worse.reasons.join(" "), /QA failure rate/);
   assert.match(worse.reasons.join(" "), /cost/);
+
+  const baseDone = { checkFailRate: 0, qaFailRate: 0, completedTasks: 2, costPerCompletedTask: 1.0, avgCostUsd: 10, regretFreeShipRate: { ships: 4, regrets: 0, rate: 1 } };
+  const worseDone = IM.detectRegression(baseDone, { tasks: 3, completedTasks: 2, checkFailRate: 0, qaFailRate: 0, costPerCompletedTask: 1.5, avgCostUsd: 1, regretFreeShipRate: { ships: 4, regrets: 2, rate: 0.5 } });
+  assert.equal(worseDone.regressed, true);
+  assert.equal(worseDone.reasons.length, 2);
+  assert.match(worseDone.reasons[0], /cost per completed task/);
+  assert.match(worseDone.reasons[1], /regret-free ship rate/);
+
+  // Fewer than 2 ships in either window does not trip regret-free regression.
+  const fewShips = IM.detectRegression(baseDone, { tasks: 3, completedTasks: 2, checkFailRate: 0, qaFailRate: 0, costPerCompletedTask: 1.1, regretFreeShipRate: { ships: 1, regrets: 1, rate: 0 } });
+  assert.equal(fewShips.regressed, false);
+});
+
+test("computeMetrics includes costEstimated, per-completed-task metrics, longGapTurnShare, and regretFreeShipRate", () => {
+  const dir = repo();
+  const done1 = T.newTask(dir, { request: "done one", steps: ["one"] });
+  T.updateTask(dir, done1.id, (t) => { t.status = "done"; });
+  T.recordUsage(dir, done1.id, { at: "2026-11-20T09:00:00.000Z", agent: "dev", costUsd: 1.0, cacheRead: 1000, ms: 60000, reported: { tokens: true, cost: true } });
+  T.recordUsage(dir, done1.id, { at: "2026-11-20T11:30:00.000Z", agent: "dev", costUsd: 0.5, cacheRead: 500, ms: 60000, reported: { tokens: true, cost: true } });
+  const done2 = T.newTask(dir, { request: "done two", steps: ["one"] });
+  T.updateTask(dir, done2.id, (t) => { t.status = "done"; });
+  T.recordUsage(dir, done2.id, { at: "2026-11-20T12:00:00.000Z", agent: "dev", cacheRead: 500, ms: 60000, reported: { tokens: true, cost: false } });
+
+  const m = IM.computeMetrics(dir, {
+    window: 10,
+    commits: [
+      { hash: "aaaa111", date: "2026-11-01T10:00:00Z", subject: "Ship: one", files: ["a.mjs"] },
+      { hash: "bbbb222", date: "2026-11-02T10:00:00Z", subject: "Ship: two", files: ["b.mjs"] },
+      { hash: "cccc333", date: "2026-11-03T10:00:00Z", subject: "fix one", files: ["a.mjs"] },
+    ],
+  });
+  assert.equal(m.completedTasks, 2);
+  assert.equal(m.costEstimated, true);
+  assert.equal(m.costPerCompletedTask, 0.75);
+  assert.equal(m.cacheReadPerCompletedTask, 1000);
+  assert.equal(m.longGapTurnShare, Number((1 / 3).toFixed(4)));
+  assert.deepEqual(m.regretFreeShipRate, { ships: 2, regrets: 1, rate: 0.5 });
+});
+
+test("rollbackExperiment restores installed mod files and .installed.json via real install.mjs", () => {
+  const dir = mkdtempSync(join(tmp, "e2e-rollback-repo-"));
+  const appHome = mkdtempSync(join(tmp, "e2e-rollback-app-"));
+  assert.equal(git(dir, "init", "-q", "-b", "main").status, 0);
+  git(dir, "config", "user.name", "t");
+  git(dir, "config", "user.email", "t@t");
+  git(dir, "config", "commit.gpgsign", "false");
+  git(dir, "config", "core.autocrlf", "false");
+  for (const item of ["install.mjs", "mods/bot-herdr", "themes", "layouts", "keys.json", "programs.json"]) {
+    cpSync(join(ROOT, item), join(dir, item), { recursive: true });
+  }
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "initial mod").status, 0);
+  const baseSha = gitOut(dir, "rev-parse", "HEAD");
+  const targetRel = "mods/bot-herdr/engine/lib/metrics.mjs";
+  const originalContent = readFileSync(join(dir, targetRel), "utf8");
+
+  const runRealInstall = ({ root }) => {
+    const r = spawnSync(
+      process.execPath,
+      [join(root, "install.mjs"), "--skip-tools", "--no-smoke", "--allow-older"],
+      { cwd: root, encoding: "utf8", timeout: 60000, env: { ...process.env, HERDR_APP_HOME: appHome, FORCE_COLOR: "0" } },
+    );
+    return { ok: (r.status ?? 1) === 0, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  };
+
+  const pre = runRealInstall({ root: dir });
+  assert.equal(pre.ok, true, pre.out);
+  const installedMod = join(appHome, "mods", "bot-herdr");
+  const installedTarget = join(installedMod, "engine", "lib", "metrics.mjs");
+  const stampFile = join(installedMod, ".installed.json");
+  assert.equal(readFileSync(installedTarget, "utf8"), originalContent);
+  assert.equal(JSON.parse(readFileSync(stampFile, "utf8")).commit, baseSha);
+
+  const modifiedContent = `${originalContent}\n// experiment-rollback-marker\n`;
+  const branch = improvement(dir, "mod-rollback", { [targetRel]: modifiedContent });
+  const applied = IM.applyExperiment(dir, {
+    branch,
+    title: "Modify metrics.mjs",
+    runTests: passing,
+    runCheck: passing,
+    runInstall: runRealInstall,
+  });
+  assert.equal(applied.ok, true, applied.experiment?.reason);
+  assert.equal(readFileSync(installedTarget, "utf8"), modifiedContent);
+  assert.equal(JSON.parse(readFileSync(stampFile, "utf8")).commit, applied.experiment.appliedCommit);
+
+  const rolled = IM.rollbackExperiment(dir, { id: applied.experiment.id, reason: "prove rollback restores install", runInstall: runRealInstall });
+  assert.equal(rolled.ok, true);
+  assert.equal(rolled.installed, true);
+  assert.equal(readFileSync(installedTarget, "utf8"), originalContent, "installed mod file restored to pre-apply content");
+  const rolledStamp = JSON.parse(readFileSync(stampFile, "utf8"));
+  assert.equal(rolledStamp.commit, rolled.rollbackCommit);
+  assert.notEqual(rolledStamp.commit, applied.experiment.appliedCommit);
+  assert.equal(gitOut(dir, "rev-parse", `${rolledStamp.commit}^{tree}`), gitOut(dir, "rev-parse", `${baseSha}^{tree}`), "rolled-back installed commit tree matches pre-apply state");
 });
 
 test("verifyExperiment reverts a regression, reinstalls and pauses until the user resumes", () => {
