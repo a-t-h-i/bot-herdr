@@ -340,3 +340,48 @@ test("empty perpetual Goal shows no milestones; legacy Goal materializes M1 on s
   assert.equal(run(["goal", "wake", empty.id], dir).code, 0);
   assert.deepEqual([T.loadTask(dir, empty.id).goal.state, T.loadTask(dir, empty.id).stage], ["running", "running"]);
 });
+
+test("bh gate --milestone allows independent QA PASS on intermediate milestones of a verified Goal, while enforcing scope and final-milestone contract", () => {
+  const dir = repo();
+  const aux = mkdtempSync(join(tmp, "aux-"));
+  const criteriaFile = join(aux, "criteria.md");
+  writeFileSync(criteriaFile, "### Done criteria\n- [command] `node -e \"process.exit(0)\"`\n");
+  const goal = twoMilestones(dir, ["--verify-criteria", criteriaFile]);
+  const head = commitIn(goal.git.path, "outline.md", "# Outline\n");
+  T.updateTask(dir, goal.id, (t) => Object.assign(t, { qa: { risk: "high" } }));
+  T.recordCheck(dir, goal.id, { at: new Date().toISOString(), command: "bh check", head, diff: cleanHash(head), exit: 0 });
+  const report = join(aux, "qa.md");
+  writeFileSync(report, "Milestone 1 looks good.\n");
+  const qaEnv = { BH_AGENT: "qa-review", BH_ROLE: "review" };
+  const leadEnv = { BH_ROLE: "sub", BH_THREAD: goal.id };
+
+  // Whole-Goal PASS gate (without --milestone) still fails on missing frozen-contract receipts.
+  assert.match(run(["gate", goal.id, "--verdict", "PASS", "--file", report, "whole goal"], dir, qaEnv).err, /fresh PASS receipts/);
+  // Non-QA agent with --milestone is still refused.
+  assert.match(run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "dev forged"], dir, { BH_AGENT: "dev" }).err, /independent QA/);
+  // Independent QA PASS on intermediate milestone 1 succeeds while M2 is open, recording milestone: 1.
+  const gated = run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "m1 good", "--json"], dir, qaEnv);
+  assert.equal(gated.code, 0, gated.err);
+  assert.equal(JSON.parse(gated.out).milestone, 1);
+  assert.equal(T.loadTask(dir, goal.id).gates.at(-1).milestone, 1);
+
+  // Gate scoped to milestone 1 is refused by milestone 2 ready and by whole-thread resolve.
+  const ready2 = run(["goal", "milestone", goal.id, "ready", "2", "--summary-file", "-", "--json"], goal.git.path, leadEnv, SUMMARY);
+  assert.equal(ready2.code, 1);
+  assert.ok(JSON.parse(ready2.out).failures.some((f) => /for milestone 1, not milestone 2/.test(f)));
+  const resolved = run(["task", "resolve", goal.id, "--summary-file", "-", "--json"], goal.git.path, leadEnv, SUMMARY);
+  assert.equal(resolved.code, 1);
+  assert.ok(JSON.parse(resolved.out).failures.some((f) => /scoped to milestone 1, not the whole thread/.test(f)));
+
+  // Milestone 1 ready succeeds with the milestone-1 PASS gate; shipping M1 makes M2 the final remaining open milestone.
+  const ready1 = run(["goal", "milestone", goal.id, "ready", "1", "--summary-file", "-", "--json"], goal.git.path, leadEnv, SUMMARY);
+  assert.equal(ready1.code, 0, ready1.out + ready1.err);
+  assert.equal(JSON.parse(ready1.out).resolved, true);
+  const shipped = SHIP.shipThread(dir, goal.id, { hc: fakeHc().hc, runCheck: green, push: false });
+  assert.deepEqual([shipped.ok, shipped.milestone, shipped.resolved], [true, 1, false]);
+
+  // Final remaining milestone of a finite Goal still enforces the frozen contract.
+  assert.match(run(["gate", goal.id, "--milestone", "2", "--verdict", "PASS", "--file", report, "m2 pass"], dir, qaEnv).err, /fresh PASS receipts/);
+  // Gating an already-shipped milestone is refused.
+  assert.match(run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "m1 again"], dir, qaEnv).err, /cannot gate a shipped milestone/);
+});

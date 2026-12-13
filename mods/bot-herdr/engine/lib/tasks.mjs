@@ -666,13 +666,13 @@ export function taskDetail(root, task, entries = []) {
 }
 
 /** A gate verdict on the task, and a `done` board entry for it; round defaults to one past the last. */
-export function recordGate(root, id, { verdict, file, summary, from = null, role = null, head = null, diff = null }) {
+export function recordGate(root, id, { verdict, file, summary, from = null, role = null, head = null, diff = null, milestone = null }) {
   if (!["PASS", "CHANGES_REQUIRED", "BLOCKED"].includes(verdict)) throw new Error("A gate verdict is PASS, CHANGES_REQUIRED or BLOCKED.");
   let gate;
   updateTask(root, id, (t) => {
     // The engine numbers rounds itself: only CHANGES_REQUIRED advances the count; a passed round is ignored.
     const changesCount = (t.gates ?? []).filter((g) => g.verdict === "CHANGES_REQUIRED").length;
-    gate = { round: changesCount + 1, verdict, file, summary, from, role, at: now(), head, ...(diff ? { diff } : {}) };
+    gate = { round: changesCount + 1, verdict, file, summary, from, role, at: now(), head, ...(diff ? { diff } : {}), ...(milestone != null ? { milestone: Number(milestone) } : {}) };
     t.gates = [...(t.gates ?? []), gate];
   });
   post(root, id, { kind: "done", text: summary, from, file });

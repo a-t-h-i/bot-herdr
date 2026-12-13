@@ -1313,12 +1313,14 @@ async function qaLevel(task, cwd) {
   return String(risk?.risk ?? "medium").toLowerCase();
 }
 
-function qaGate(level, head, gate) {
+function qaGate(level, head, gate, milestone = null) {
   if (level === "none" || level === "low") return "";
   if (!gate) return `QA: qa-risk is ${level}, so a QA agent's PASS gate on HEAD is needed (bh gate).`;
   if (gate.verdict !== "PASS") return `QA: the newest gate is ${gate.verdict}, not PASS.`;
   const byQa = gate.role != null ? gate.role === "qa" : G.isIndependentQaName(gate.from); // a legacy gate has no role
   if (!byQa) return `QA: the newest PASS gate is from ${gate.from ?? "someone"}, not a QA agent.`;
+  if (milestone == null && gate.milestone != null) return `QA: the newest PASS gate is scoped to milestone ${gate.milestone}, not the whole thread; run a final QA review.`;
+  if (milestone != null && gate.milestone != null && Number(gate.milestone) !== Number(milestone)) return `QA: the newest PASS gate is for milestone ${gate.milestone}, not milestone ${milestone}.`;
   return !head || gate.head === head ? "" : `QA: the PASS gate is on ${short(gate.head)}, not HEAD ${short(head)}; QA reviews HEAD again.`;
 }
 
@@ -1363,7 +1365,7 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   // So do frozen prose/[qa] acceptance criteria: only a QA report can name them.
   const needsQa = findings.length || task.acceptance?.criteria?.some((c) => c.required !== false && c.kind === "qa");
   const level = needsQa && (saved === "none" || saved === "low") ? "medium" : saved;
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate, milestone), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
 }
 
@@ -1475,8 +1477,28 @@ function assertGoalContractPass(root, task, cwd) {
   }
 }
 
+/** Validates `--milestone <n>` for `bh gate` and returns the milestone number or null. */
+function gateMilestoneFlag(task, raw) {
+  if (raw === undefined) return null;
+  if (Array.isArray(raw) && raw.length > 1) throw new UsageError("bh gate accepts at most one --milestone <n>.");
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  const n = typeof v === "boolean" ? NaN : Number(v);
+  if (!Number.isInteger(n) || n < 1) throw new UsageError("bh gate --milestone takes a positive integer.");
+  if (!WT.isGoalThread(task)) throw new Error(`${task.id} is not a Goal: --milestone applies only to Goals.`);
+  const m = milestoneAt(task, n);
+  if (m.status !== "active" && m.status !== "pending") throw new Error(`Milestone ${n} is ${m.status}: cannot gate a ${m.status} milestone.`);
+  return n;
+}
+
+/** Whether gating `milestone` is an intermediate milestone of a Goal (another open milestone remains, or perpetual). */
+function isIntermediateMilestone(task, milestone) {
+  if (milestone == null) return false;
+  const milestones = WT.normalizeThread(task).goal.milestones;
+  return task.goal?.type === "perpetual" || milestones.some((m) => m.n !== milestone && m.status !== "shipped" && m.status !== "skipped");
+}
+
 /** Enforces Goal QA gate rules: live worktree, independent QA reviewer, and frozen contract receipts when present. */
-function assertGoalGatePass(root, task, cwd, from) {
+function assertGoalGatePass(root, task, cwd, from, { milestone = null } = {}) {
   const missing = W.missingWorktree(task);
   if (missing) throw new Error(missing);
   if (process.env.BH_AGENT && !G.isIndependentQaName(process.env.BH_AGENT)) {
@@ -1485,7 +1507,7 @@ function assertGoalGatePass(root, task, cwd, from) {
   if (from && !G.isIndependentQaName(from)) {
     throw new Error(`Goal ${task.id}: only an independent QA reviewer may record a PASS gate (not ${from}).`);
   }
-  if (hasGoalContract(task)) assertGoalContractPass(root, task, cwd);
+  if (hasGoalContract(task) && !isIntermediateMilestone(task, milestone)) assertGoalContractPass(root, task, cwd);
 }
 
 async function main(argv) {
@@ -1649,10 +1671,11 @@ async function main(argv) {
       const summary = need(args.join(" "), 'bh gate <task> --verdict V --file <report> "<summary>"');
       const file = need(typeof flags.file === "string" ? flags.file : "", "bh gate <task> --file <report>");
       const task = T.loadTask(root, id);
+      const milestone = gateMilestoneFlag(task, flags.milestone);
       const cwd = W.taskCwd(task, root);
       const from = flags.from ?? actor();
       const goalContract = WT.isGoalThread(task) && hasGoalContract(task);
-      if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from);
+      if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from, { milestone });
       const tree = goalContract ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
       // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
       const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
@@ -1660,7 +1683,7 @@ async function main(argv) {
       const agentRun = Boolean(process.env.BH_AGENT || process.env.BH_ROLE);
       const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
       const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
-      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
+      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null, milestone });
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
       let escalated = null;
