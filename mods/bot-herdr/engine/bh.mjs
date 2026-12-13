@@ -1136,7 +1136,7 @@ async function reviewContext(root, task, cwd) {
   const previous = (task.gates ?? []).at(-1);
   const files = [...task.steps.filter((s) => s.report?.file).map((s) => s.report), ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file)];
   const reportFiles = [...new Set(files.map((f) => f.file))].map((file) => ({ file }));
-  const claims = unreceiptedVerificationLines(root, reportFiles, T.checks(root, task.id), hash);
+  const claims = unreceiptedVerificationLines(root, task, reportFiles, T.checks(root, task.id), hash);
   return [
     "## What the engine checked and found",
     criteria ? `### Acceptance criteria\n${criteria}` : "",
@@ -1197,8 +1197,8 @@ function receipted(line, checks, hash) {
 }
 
 /** Every report's Verification lines, each unreceipted one marked `[unreceipted]`. */
-function unreceiptedVerificationLines(root, reportsList, checks, currentHash) {
-  const lines = reportsList.flatMap(({ file }) => mdSection(readText(resolve(root, file), ""), "Verification").split("\n"));
+function unreceiptedVerificationLines(root, task, reportsList, checks, currentHash) {
+  const lines = reportsList.flatMap(({ file }) => mdSection(T.readTaskFile(root, task, file), "Verification").split("\n"));
   return lines.map((l) => l.trim().replace(/^[-*]\s+/, "")).filter(Boolean).map((l) => (receipted(l, checks, currentHash) ? l : `${l} [unreceipted]`));
 }
 
@@ -1323,16 +1323,11 @@ function qaGate(level, head, gate) {
 }
 
 /** A QA PASS must name every test-integrity finding (its ID, or its file and rule). */
-function integrityGate(root, findings, gate) {
+function integrityGate(root, findings, gate, task) {
   if (!findings.length || !gate || gate.verdict !== "PASS") return "";
-  let report = "";
-  try {
-    report = gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
-  } catch {
-    report = "";
-  }
-  const text = `${gate.summary ?? ""}\n${report}`.toLowerCase();
-  const named = (f) => text.includes(String(f.id).toLowerCase()) || (text.includes(String(f.file).toLowerCase()) && text.includes(String(f.rule).toLowerCase()));
+  const raw = `${gate.summary ?? ""}\n${T.readTaskFile(root, task, gate.file)}`;
+  const low = raw.toLowerCase();
+  const named = (f) => T.mentionsCode(raw, f.id) || (low.includes(String(f.file).toLowerCase()) && low.includes(String(f.rule).toLowerCase()));
   const missing = findings.filter((f) => !named(f));
   return missing.length ? "Integrity: QA PASS report must name each test-integrity finding with its reason: " + missing.map((f) => `${f.id} (${f.rule} in ${f.file})`).join(", ") : "";
 }
@@ -1368,23 +1363,17 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   // So do frozen prose/[qa] acceptance criteria: only a QA report can name them.
   const needsQa = findings.length || task.acceptance?.criteria?.some((c) => c.required !== false && c.kind === "qa");
   const level = needsQa && (saved === "none" || saved === "low") ? "medium" : saved;
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
 }
 
 /** The text of a gate's summary and report file, lowercased; "" when unreadable. */
-function gateText(root, gate) {
-  let report = "";
-  try {
-    report = gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
-  } catch {
-    report = "";
-  }
-  return `${gate.summary ?? ""}\n${report}`.toLowerCase();
+function gateText(root, gate, task) {
+  return `${gate.summary ?? ""}\n${T.readTaskFile(root, task, gate?.file)}`.toLowerCase();
 }
 
 /** One frozen acceptance criterion's failure, else "". */
-function acceptanceFailure(root, c, { cwd, check, gate }) {
+function acceptanceFailure(root, c, { task, cwd, check, gate }) {
   const tag = `Acceptance: criterion ${c.id}`;
   if (c.kind === "check") return check && Number(check.exit) === 0 && !check.timedOut && check.outcome !== "unknown" ? "" : `${tag} ([check]) failed: latest bh check is not passing.`;
   if (c.kind === "file") {
@@ -1394,7 +1383,7 @@ function acceptanceFailure(root, c, { cwd, check, gate }) {
   }
   if (c.kind === "command") return commandFailure(cwd, c, tag);
   if (!gate || gate.verdict !== "PASS") return ""; // qaGate already reports the missing QA PASS
-  return new RegExp(`\\b${String(c.id).toLowerCase()}\\b`).test(gateText(root, gate)) ? "" : `Acceptance: QA PASS report must name criterion ${c.id}: ${c.text}`;
+  return new RegExp(`\\b${String(c.id).toLowerCase()}\\b`).test(gateText(root, gate, task)) ? "" : `Acceptance: QA PASS report must name criterion ${c.id}: ${c.text}`;
 }
 
 function commandFailure(cwd, c, tag) {
@@ -1411,7 +1400,7 @@ function acceptanceGate(root, task, cwd, check, gate) {
   const frozen = task.acceptance;
   if (!frozen?.criteria?.length) return [];
   if (frozen.digest && P.acceptanceDigest(frozen.criteria) !== frozen.digest) return ["Acceptance: frozen acceptance criteria digest mismatch."];
-  return frozen.criteria.filter((c) => c.required !== false).map((c) => acceptanceFailure(root, c, { cwd, check, gate })).filter(Boolean);
+  return frozen.criteria.filter((c) => c.required !== false).map((c) => acceptanceFailure(root, c, { task, cwd, check, gate })).filter(Boolean);
 }
 
 /** The resolution receipt `bh ship` reads; a Goal milestone's names its number. */

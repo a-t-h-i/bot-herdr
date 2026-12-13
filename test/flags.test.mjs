@@ -85,6 +85,45 @@ test("collectNewFlagToasts raises one toast per unseen open flag", () => {
   const seen = new Set(["t1:1"]);
   const rows = [{ id: "t1", title: "Alpha", openFlags: [{ n: 1, text: "old" }, { n: 2, text: "new\nmore" }, { n: 3, text: "gone", cleared: true }] }];
   const toasts = collectNewFlagToasts(rows, seen);
-  assert.deepEqual(toasts, [{ key: "t1:2", taskId: "t1", text: "Flag on Alpha: new" }]);
+  assert.deepEqual(toasts, [{ key: "t1:2", taskId: "t1", kind: "task", text: "Flag on Alpha: new" }]);
   assert.deepEqual(collectNewFlagToasts(rows, seen), []);
+});
+
+test("F-10 in a QA PASS clears F-10 and leaves F-1 open", () => {
+  const id = newTask("Token boundary flags");
+  T.post(PROJECT, id, { kind: "flag", text: "First flag", code: "F-1", from: "dev" });
+  T.post(PROJECT, id, { kind: "flag", text: "Tenth flag", code: "F-10", from: "dev" });
+  mkdirSync(join(PROJECT, "r"), { recursive: true });
+  writeFileSync(join(PROJECT, "r", "f10.md"), "Reviewed F-10: benign.\n");
+  T.recordGate(PROJECT, id, { verdict: "PASS", file: "r/f10.md", summary: "Cleared F-10", from: "qa" });
+  assert.deepEqual(T.openFlags(PROJECT, T.loadTask(PROJECT, id)).map((f) => f.code), ["F-1"]);
+});
+
+test("worktree relative QA report clears openFlags when queried from main checkout", () => {
+  const wtRepo = mkdtempSync(join(tmp, "wt-flags-"));
+  const git = (...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: wtRepo, encoding: "utf8" });
+  const bhAt = (cwd, args, extra = {}) => spawnSync(process.execPath, [BH, ...args], {
+    cwd, encoding: "utf8", timeout: 20000, env: { ...env(), PATH: process.env.PATH, ...extra },
+  });
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(wtRepo, ".gitignore"), "/.bot-herdr/\n");
+  writeFileSync(join(wtRepo, "a.txt"), "hello\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+
+  const created = bhAt(wtRepo, ["task", "new", "Worktree flags", "--worktree", "--json"]);
+  assert.equal(created.status, 0, created.stderr || created.stdout);
+  const task = JSON.parse(created.stdout);
+  T.post(wtRepo, task.id, { kind: "flag", text: "Worktree flag", code: "F-1", from: "dev" });
+
+  const rel = `.bot-herdr/tasks/${task.id}/reports/qa.md`;
+  mkdirSync(join(task.git.path, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(task.git.path, rel), "# QA\n- F-1: audited benign.\n");
+  const gated = bhAt(task.git.path, ["gate", task.id, "--verdict", "PASS", "--file", rel, "PASS"], { BH_ROLE: "review", BH_AGENT: "qa-1" });
+  assert.equal(gated.status, 0, gated.stderr || gated.stdout);
+
+  const summary = JSON.parse(bhAt(wtRepo, ["task", "list", "--summary", "--json"]).stdout);
+  assert.deepEqual(summary.find((r) => r.id === task.id).openFlags, []);
+  const shown = JSON.parse(bhAt(wtRepo, ["task", "show", task.id, "--json"]).stdout);
+  assert.deepEqual(shown.openFlags, []);
 });

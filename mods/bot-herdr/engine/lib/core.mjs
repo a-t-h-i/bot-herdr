@@ -129,7 +129,7 @@ export function appendJsonl(path, value) {
 }
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4)); // for Atomics.wait: a synchronous sleep
-const LOCK_WAIT_MS = 30_000; // well past a stale lock's age, so contention or a killed command never fails the next
+const LOCK_WAIT_MS = 60_000; // well past a stale lock's age, so contention or a killed command never fails the next
 const LOCK_STALE_MS = 10_000;
 // On Windows a lock file another process is deleting makes an exclusive create fail with EPERM
 // (or EACCES); EBUSY is what a delete of a file still open comes back as. All mean "held, wait".
@@ -155,7 +155,7 @@ export function withLock(path, fn) {
       if (!HELD.has(e.code)) throw e;
       if (clearStaleLock(lock)) continue;
       if (performance.now() >= until) throw new Error(`bh: ${path} is locked by another command; try again`);
-      Atomics.wait(SLEEP, 0, 0, 10 + Math.floor(Math.random() * 30)); // jitter: waiters never retry in lockstep
+      Atomics.wait(SLEEP, 0, 0, 3 + Math.floor(Math.random() * 12)); // jitter: waiters never retry in lockstep
     }
   }
   try {

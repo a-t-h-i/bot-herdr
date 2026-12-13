@@ -713,7 +713,7 @@ export class Chat {
     this.seenFlags ??= new Set();
     const toasts = collectNewFlagToasts(rows, this.seenFlags);
     if (first) return;
-    for (const t of toasts) this.composer.say(t.text, cx, "warning", { label: "Open thread", run: () => openThread(t.taskId) });
+    for (const t of toasts) this.composer.say(t.text, cx, "warning", { label: "Open thread", run: () => openThread(t.taskId, t.kind) });
   }
 
   /** Reads new question files; a file that went (answered) drops its card; the tabs keep the count. */

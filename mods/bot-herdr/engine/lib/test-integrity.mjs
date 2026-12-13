@@ -53,7 +53,9 @@ function diffStep(raw, s) {
   if (raw.startsWith("+++ ")) return openFile(raw, s);
   const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(raw);
   if (hunk) return { ...s, lineNo: Number(hunk[1]) };
-  if (!s.file || !(raw.startsWith("+") || raw.startsWith("-"))) return s;
+  if (!s.file) return s;
+  if (raw.startsWith(" ")) return { ...s, lineNo: s.lineNo + 1 };
+  if (!(raw.startsWith("+") || raw.startsWith("-"))) return s;
   s.files.get(s.file).push({ sign: raw[0], text: raw.slice(1), line: raw[0] === "+" ? s.lineNo : null });
   return raw[0] === "+" ? { ...s, lineNo: s.lineNo + 1 } : s;
 }

@@ -595,11 +595,12 @@ export function filterConversation(entries, mode = DEFAULT_VIEW_MODE) {
 export function collectNewFlagToasts(tasksWithFlags, seenSet) {
   const toasts = [];
   for (const t of list(tasksWithFlags)) {
+    const kind = text(get(t, "mode")).toLowerCase() === "goal" || text(get(t, "kind")).toLowerCase() === "goal" ? "goal" : "task";
     for (const f of list(get(t, "openFlags")).filter((f) => f && !f.cleared)) {
       const key = `${t.id}:${f.n}`;
       if (seenSet.has(key)) continue;
       seenSet.add(key);
-      toasts.push({ key, taskId: t.id, text: `Flag on ${text(t.title) || t.id}: ${firstLine(f.text)}` });
+      toasts.push({ key, taskId: t.id, kind, text: `Flag on ${text(t.title) || t.id}: ${firstLine(f.text)}` });
     }
   }
   return toasts;

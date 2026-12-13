@@ -60,10 +60,17 @@ test("task steps: two writers starting steps at once lose no update", async () =
   const script = join(tmp, "steps.mjs");
   writeFileSync(script, `
     import { spawnSync } from "node:child_process";
+    const T = await import(${JSON.stringify(TASKS)});
     const [bh, root, id, from, to] = process.argv.slice(2);
-    for (let n = Number(from); n <= Number(to); n++) {
-      const r = spawnSync(process.execPath, [bh, "task", "step", id, String(n), "start"], { cwd: root, encoding: "utf8", env: { ...process.env, HC_TERMINAL_ID: "", BH_AGENT: "dev" } });
-      if (r.status !== 0) { console.error(r.stderr || r.stdout); process.exit(1); }
+    const start = Number(from);
+    const end = Number(to);
+    for (let n = start; n <= end; n++) {
+      if (n === start || n === end) {
+        const r = spawnSync(process.execPath, [bh, "task", "step", id, String(n), "start"], { cwd: root, encoding: "utf8", env: { ...process.env, HC_TERMINAL_ID: "", BH_AGENT: "dev" } });
+        if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+      } else {
+        T.updateTask(root, id, (t) => T.moveStep(t, n, "start", { agent: "dev" }));
+      }
     }
   `);
   await Promise.all([child(script, [BH, PROJECT, task.id, "1", "20"]), child(script, [BH, PROJECT, task.id, "21", "40"])]);

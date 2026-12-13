@@ -509,3 +509,53 @@ test("plain task acceptance refuses shell operators at start, path escape and di
   assert.equal(tampered.resolved, false);
   assert.match(tampered.failures.join("\n"), /Acceptance: frozen acceptance criteria digest mismatch\./);
 });
+
+test("integrityGate requires exact token match: naming TI-2..TI-10 omits TI-1 and fails resolve", async () => {
+  const dir = repo();
+  const { id, wt, lead } = threadTask(dir);
+  const findings = Array.from({ length: 10 }, (_, i) => ({
+    id: `TI-${i + 1}`, rule: "test_sleep_added", file: `test/f${i + 1}.test.mjs`, line: 1, detail: "timer",
+  }));
+  await greenCheck(dir, id, wt, { integrityFindings: findings });
+  const qaEnv = { BH_ROLE: "review", BH_AGENT: "qa-1" };
+  const partialFile = join(wt, "..", "qa-ti2-10.md");
+  writeFileSync(partialFile, `# QA\n${findings.slice(1).map((f) => `- ${f.id}: benign`).join("\n")}\n`);
+  run(["gate", id, "--verdict", "PASS", "--file", partialFile, "Reviewed TI-2..TI-10"], wt, qaEnv);
+  const refused = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(refused.resolved, false);
+  const joined = refused.failures.join("\n");
+  assert.match(joined, /Integrity:.*TI-1\b/);
+  assert.doesNotMatch(joined, /\bTI-10\b/);
+
+  const fullFile = join(wt, "..", "qa-ti1-10.md");
+  writeFileSync(fullFile, `# QA\n${findings.map((f) => `- ${f.id}: benign`).join("\n")}\n`);
+  run(["gate", id, "--verdict", "PASS", "--file", fullFile, "Reviewed all"], wt, qaEnv);
+  const ok = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  assert.equal(JSON.parse(ok.out).resolved, true);
+});
+
+test("worktree relative QA gate report passes bh task resolve from both main checkout and worktree", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  const md = "## Status\nREADY\n\n### Steps\n1. Deliver\n\n### Acceptance criteria\n- Copy is clear\n";
+  const { id, wt, lead } = await plannedTask(dir, md);
+  const findings = [{ id: "TI-1", rule: "test_sleep_added", file: "test/a.test.mjs", line: 1, detail: "timer" }];
+  await greenCheck(dir, id, wt, { integrityFindings: findings });
+
+  const rel = `.bot-herdr/tasks/${id}/reports/qa.md`;
+  mkdirSync(join(wt, `.bot-herdr/tasks/${id}/reports`), { recursive: true });
+  writeFileSync(join(wt, rel), "# QA\n- TI-1: audited benign.\n- c1: copy verified clear.\n");
+  const qaEnv = { BH_ROLE: "review", BH_AGENT: "qa-1" };
+  const gated = run(["gate", id, "--verdict", "PASS", "--file", rel, "All clear"], wt, qaEnv);
+  assert.equal(gated.code, 0, gated.out + gated.err);
+
+  const fromMain = run(["task", "resolve", id, "--summary-file", "-", "--json"], dir, lead, SUMMARY);
+  assert.equal(fromMain.code, 0, fromMain.out + fromMain.err);
+  assert.equal(JSON.parse(fromMain.out).resolved, true);
+
+  T.updateTask(dir, id, (t) => T.setStatus(t, "active"));
+  const fromWt = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
+  assert.equal(fromWt.code, 0, fromWt.out + fromWt.err);
+  assert.equal(JSON.parse(fromWt.out).resolved, true);
+});

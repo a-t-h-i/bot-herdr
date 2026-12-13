@@ -5,7 +5,7 @@
 // .bot-herdr/tasks/<id>/task.json, board.jsonl, reports/
 
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { appendJsonl, listDir, newId, now, readJson, readJsonl, store, titleFrom, withLock, writeJson } from "./core.mjs";
 import { runGit } from "./workspace.mjs";
 
@@ -395,26 +395,43 @@ export function post(root, id, { kind, text, from = null, to = null, step = null
   });
 }
 
-/** A gate report's text, empty when it cannot be read. */
-function gateText(root, gate) {
-  try {
-    return gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
-  } catch {
-    return "";
+/** Reads a task report or gate file from the caller's root, main checkout, or task/child worktrees. */
+export function readTaskFile(root, task, filePath) {
+  if (!filePath) return "";
+  const bases = [root, root ? dirname(store(root)) : null, task?.git?.path, ...(task?.children ?? []).map((c) => c.path)];
+  const paths = isAbsolute(filePath) ? [filePath] : [...new Set(bases.filter(Boolean))].map((b) => resolve(b, filePath));
+  for (const p of paths) {
+    try {
+      return readFileSync(p, "utf8");
+    } catch {}
   }
+  return "";
+}
+
+/** Whether `text` mentions `code` as a standalone token (so `TI-10` never matches `TI-1`). */
+export function mentionsCode(text, code) {
+  const raw = String(code ?? "").trim();
+  if (!raw) return false;
+  const esc = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9_-])${esc}(?![a-z0-9_-])`, "i").test(String(text ?? ""));
+}
+
+/** A gate report's text, empty when it cannot be read. */
+function gateText(root, gate, task = null) {
+  return readTaskFile(root, task, gate?.file);
 }
 
 /** The PASS gate after a flag that names its code (in its summary or report), else null. */
-export function flagClearedByGate(root, flagEntry, gates) {
-  const code = String(flagEntry.code ?? `F-${flagEntry.n}`).toLowerCase();
-  const names = (g) => `${g.summary ?? ""}\n${gateText(root, g)}`.toLowerCase().includes(code);
+export function flagClearedByGate(root, flagEntry, gates, task = null) {
+  const code = String(flagEntry.code ?? `F-${flagEntry.n}`);
+  const names = (g) => mentionsCode(`${g.summary ?? ""}\n${gateText(root, g, task)}`, code);
   return (gates ?? []).find((g) => g.verdict === "PASS" && String(g.at ?? "") >= String(flagEntry.at ?? "") && names(g)) ?? null;
 }
 
 /** Every flag on the task's board, each marked cleared or not by a later QA PASS that names it. */
 export function flagStates(root, task, entries = board(root, task.id)) {
   return entries.filter((e) => e.kind === "flag").map((e) => {
-    const g = flagClearedByGate(root, e, task.gates);
+    const g = flagClearedByGate(root, e, task.gates, task);
     return { ...e, cleared: Boolean(g), clearedBy: g?.from ?? null, clearedAt: g?.at ?? null };
   });
 }

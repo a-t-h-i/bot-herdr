@@ -8,8 +8,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { BH, DATA, appendJsonl, newId, now, readJson, store, withLock, writeJson } from "./core.mjs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { BH, DATA, appendJsonl, ensureDir, newId, now, readJson, store, withLock, writeJson } from "./core.mjs";
 import * as T from "./tasks.mjs";
 import * as W from "./workspace.mjs";
 import * as S from "./scripts.mjs";
@@ -1016,16 +1016,39 @@ function baseTestCopy(cwd, base, files, git) {
   const skip = new Set([".git", ".bot-herdr", "node_modules"]);
   cpSync(cwd, dir, { recursive: true, filter: (src) => !skip.has(relative(cwd, src).split(sep)[0]) });
   if (existsSync(join(cwd, "node_modules"))) symlinkSync(join(cwd, "node_modules"), join(dir, "node_modules"), "junction");
-  for (const f of files) writeFileSync(join(dir, f), String(git(cwd, ["show", `${base}:${f}`])) + "\n");
+  for (const f of files) {
+    ensureDir(dirname(join(dir, f)));
+    writeFileSync(join(dir, f), String(git(cwd, ["show", `${base}:${f}`])) + "\n");
+  }
   return dir;
+}
+
+/** Maps each failing test name to the file named by the `test at <file>:<line>:` line above it. */
+function failFileMap(out, files) {
+  const byName = new Map();
+  let current = "";
+  for (const line of out.split(/\r?\n/)) {
+    const at = /^\s*test at\s+(.+?):\d+(?::\d*)?\s*$/.exec(line);
+    if (at) {
+      const p = normPath(at[1]);
+      current = files.find((f) => p === normPath(f) || p.endsWith(`/${normPath(f)}`)) ?? p;
+      continue;
+    }
+    const fail = /^\s*(?:✖|not ok \d+ -)\s+(.+?)(?:\s+\(\d[\d.]*m?s\))?\s*$/.exec(line);
+    if (fail && current) byName.set(fail[1].trim(), current);
+  }
+  return byName;
 }
 
 /** The failing tests in `node --test` output; the file alone when it failed without a named test. */
 export function parseTestFailures(out, files, exit) {
-  const names = [...String(out).matchAll(/^\s*(?:✖|not ok \d+ -)\s+(.+?)(?:\s+\(\d[\d.]*m?s\))?\s*$/gm)].map((m) => m[1].trim());
+  const text = String(out);
+  const names = [...text.matchAll(/^\s*(?:✖|not ok \d+ -)\s+(.+?)(?:\s+\(\d[\d.]*m?s\))?\s*$/gm)].map((m) => m[1].trim());
   const unique = [...new Set(names)].filter((n) => !files.includes(n) && !/^failing tests:?$/i.test(n));
-  if (unique.length) return unique.map((test) => ({ file: files.find((f) => out.includes(f)) ?? files.join(", "), test, detail: "" }));
-  return exit === 0 ? [] : files.map((file) => ({ file, test: "(file)", detail: clip(firstLine(out) || `node --test exited ${exit}`, 200) }));
+  const byName = failFileMap(text, files);
+  const fallback = files.find((f) => text.includes(f)) ?? files.join(", ");
+  if (unique.length) return unique.map((test) => ({ file: byName.get(test) ?? fallback, test, detail: "" }));
+  return exit === 0 ? [] : files.map((file) => ({ file, test: "(file)", detail: clip(firstLine(text) || `node --test exited ${exit}`, 200) }));
 }
 
 /** Runs the base-branch versions of the test files the Goal changed against the Goal's code, in a temp copy. */
