@@ -142,6 +142,22 @@ test("a failing post-merge check reopens the thread with the check's last lines 
   assert.notEqual(gitOut(dir, "rev-parse", "main"), t.head);
 });
 
+test("a failing post-merge check keeps its raw log in the main store and hands the digest to the reopened thread", () => {
+  const dir = repo();
+  const t = resolvedThread(dir);
+  const out = ["✖ ships cleanly (2ms)", "  AssertionError [ERR_ASSERTION]: boom", ...Array.from({ length: 80 }, (_, i) => `noise ${i}`)].join("\n");
+  const r = SHIP.shipThread(dir, t.id, { hc: fakeHc().hc, runCheck: () => ({ exit: 1, out }), push: false });
+  assert.equal(r.state, "reopened");
+  assert.equal(existsSync(join(dir, ".bot-herdr", "worktrees", `ship-${t.id}`)), false);
+  const logs = readdirSync(join(dir, ".bot-herdr", "logs")).filter((f) => f.endsWith(`ship-${t.id}.log`));
+  assert.equal(logs.length, 1);
+  assert.equal(readFileSync(join(dir, ".bot-herdr", "logs", logs[0]), "utf8"), out);
+  const blocker = T.board(dir, t.id, { kinds: ["blocker"] }).at(-1).text;
+  assert.match(blocker, /- ships cleanly/);
+  assert.match(blocker, new RegExp(`Full log: \\.bot-herdr/logs/${logs[0]}`));
+  assert.doesNotMatch(blocker, /noise 79/);
+});
+
 test("a stale resolution or a dirty main checkout fails cleanly and keeps the thread", () => {
   const dir = repo();
   const t = resolvedThread(dir);

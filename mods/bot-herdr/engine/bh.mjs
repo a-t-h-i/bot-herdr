@@ -29,6 +29,7 @@ import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
 import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
+import { digestLog, saveCheckLog } from "./scripts/failure_digest.mjs";
 import * as SHIP from "./lib/ship.mjs";
 import * as WT from "./lib/workthread.mjs";
 import * as SCH from "./lib/scheduler.mjs";
@@ -873,6 +874,14 @@ function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefin
   const durations = { lintMs, targetedMs, fullMs, integrityMs: 0, totalMs: Date.now() - t0 };
   const outcome = timedOut ? "unknown" : exit === 0 ? "pass" : "fail";
   return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
+}
+
+/** The lint and targeted-test reports, printed whole when the check is not red. */
+function printCheckReports(lint, targeted) {
+  console.log("## Lint and typecheck (check_changed)");
+  console.log(lint.report ?? "");
+  console.log("\n## Tests for what changed (run_changed_tests)");
+  console.log(targeted.report ?? "");
 }
 
 /** `--suite-timeout <seconds>` or BH_CHECK_TIMEOUT_MS: a shorter cap on the test run, else the defaults. */
@@ -2043,6 +2052,8 @@ async function main(argv) {
       const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
       if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
       const exit = receipt.exit;
+      const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
+      receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
       if (task) T.recordCheck(root, task.id, receipt);
       if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
       if (exit !== 0 && !timedOut && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
@@ -2050,11 +2061,11 @@ async function main(argv) {
         console.log(JSON.stringify(receipt, null, 2));
         process.exit(exit);
       }
-      console.log("## Lint and typecheck (check_changed)");
-      console.log(lint.report ?? "");
-      console.log("\n## Tests for what changed (run_changed_tests)");
-      console.log(targeted.report ?? "");
-      if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})\n${tail(full.out, 40)}`);
+      const red = exit !== 0 && !timedOut;
+      if (!red) printCheckReports(lint, targeted);
+      if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
+      if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+      if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
       if (!anything) {
         console.log("\nNO CHECKS: nothing could verify these files");
         process.exit(0);

@@ -15,7 +15,8 @@ import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
 import { parseDurationMs, stopLead } from "./workthread.mjs";
 import { writeEvent } from "./scheduler.mjs";
-import { tail, testEnv } from "../scripts/lib/common.mjs";
+import { testEnv } from "../scripts/lib/common.mjs";
+import { digestLog, saveCheckLog } from "../scripts/failure_digest.mjs";
 
 export const SHIP_STATES = ["ready", "shipping", "shipped", "reopened", "failed"];
 export const shipQueueFile = (root) => store(root, "ship", "queue.json");
@@ -248,17 +249,23 @@ function integrate(root, task, main, runCheck) {
   const merge = git(path, [...gitIdentity(path), "merge", "--no-ff", task.git.branch, "-m", `Ship ${task.title} (${task.id})`]);
   if (merge.code !== 0) return conflictOf(root, path, merge);
   const check = runCheck ? runCheck(path, main) : defaultCheck(path, main);
-  if (Number(check?.exit ?? 1) !== 0 && checkTimedOut(check)) {
-    dropWorktree(root, path);
-    return { ok: false, reopen: false, timedOut: true, reason: `The post-merge bh check timed out on ${main}` };
-  }
-  if (Number(check?.exit ?? 1) !== 0) {
-    dropWorktree(root, path);
-    writeEvent(root, "test-fail", { source: "bh ship", thread: task.id, branch: main, out: tail(String(check?.out ?? ""), 20) });
-    return { ok: false, reopen: true, reason: `The post-merge bh check failed on ${main}:\n${tail(String(check?.out ?? ""), 40)}` };
-  }
+  if (Number(check?.exit ?? 1) !== 0) return checkFailed(root, path, task, main, check);
   const head = gitOut(path, ["rev-parse", "HEAD"]);
   return { ok: true, path, head, stat: statOf(gitOut(path, ["diff", "--shortstat", `${main}..${head}`])) };
+}
+
+/** A red or timed-out post-merge check: the raw log saved under the main store (it outlives the worktree), then why. */
+function checkFailed(root, path, task, main, check) {
+  const raw = String(check?.out ?? "");
+  const logFile = saveCheckLog(root, `ship-${task.id}`, raw);
+  dropWorktree(root, path);
+  if (checkTimedOut(check)) {
+    const sec = TIMED_OUT_SEC.exec(raw)?.[1] ?? check?.timeoutSec;
+    return { ok: false, reopen: false, timedOut: true, logFile, reason: `The post-merge bh check timed out on ${main}${sec ? ` (timed out after ${sec} s)` : ""}. Full log: ${logFile}` };
+  }
+  const { summary } = digestLog(raw, { root, exit: check?.exit, maxLines: 40 });
+  writeEvent(root, "test-fail", { source: "bh ship", thread: task.id, branch: main, out: summary, logFile });
+  return { ok: false, reopen: true, logFile, reason: `The post-merge bh check failed on ${main}:\n${summary}\nFull log: ${logFile}` };
 }
 
 function conflictOf(root, path, merge) {
@@ -270,6 +277,7 @@ function conflictOf(root, path, merge) {
 }
 
 const TIMED_OUT = /timed out after \d+ s/i;
+const TIMED_OUT_SEC = /timed out after (\d+) s/i;
 
 /** A check that ran out of time says nothing about the code: unknown, never red. */
 const checkTimedOut = (check) => Boolean(check?.timedOut || Number(check?.exit) === 124 || TIMED_OUT.test(String(check?.out ?? "")));
