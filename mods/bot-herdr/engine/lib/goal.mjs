@@ -678,6 +678,7 @@ function latestMatchingGate(task, head, diff) {
   for (let i = gates.length - 1; i >= 0; i--) {
     const g = gates[i];
     if (!g) continue;
+    if (g.milestone != null) continue;
     if (!g.diff || !diff || g.diff !== diff) continue;
     if (head && (!g.head || g.head !== head)) continue;
     if (!isIndependentQaGate(g)) continue;

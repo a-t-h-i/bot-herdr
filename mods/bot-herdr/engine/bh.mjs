@@ -60,7 +60,7 @@ Tasks
   bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
   bh board read <task> [--kinds a,b] [--since N]
   bh report <task> [--step N] --file <path> "<summary>"   record a report on the task (the board entry is the record)
-  bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] --file <report> "<summary>"   record the QA gate's verdict
+  bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] [--milestone <n>] --file <report> "<summary>"   record the QA gate's verdict
   bh inbox [--task T] [--peek]    reports addressed to me that I have not seen yet
   bh usage [--task T] [--since ISO date]   tokens, cost and minutes per agent and model
   bh metrics [--window today|7d|30d|all]   how much each agent worked: time, turns, tokens, cost, tasks, steps (JSON)
@@ -1349,6 +1349,17 @@ function cleanGate(task, cwd) {
   return dirty.length ? `Clean worktree: uncommitted ${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? " …" : ""}; bh task commit first.` : "";
 }
 
+/** A verified finite Goal's final milestone (or whole-thread resolve) still requires fresh frozen-contract PASS receipts. */
+function goalContractGate(root, task, cwd, milestone = null) {
+  if (!WT.isGoalThread(task) || !hasGoalContract(task) || isIntermediateMilestone(task, milestone)) return "";
+  try {
+    assertGoalContractPass(root, task, cwd);
+    return "";
+  } catch (e) {
+    return `Goal contract: ${e.message}`;
+  }
+}
+
 /**
  * Every gate of `bh task resolve` (and of `bh goal milestone ready`, with `milestone` scoping gate 1
  * to its steps), each failure kept: { head, summary, check, gate, failures }.
@@ -1365,7 +1376,7 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   // So do frozen prose/[qa] acceptance criteria: only a QA report can name them.
   const needsQa = findings.length || task.acceptance?.criteria?.some((c) => c.required !== false && c.kind === "qa");
   const level = needsQa && (saved === "none" || saved === "low") ? "medium" : saved;
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate, milestone), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate, milestone), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), goalContractGate(root, task, cwd, milestone), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
 }
 

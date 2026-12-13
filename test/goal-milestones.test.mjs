@@ -23,6 +23,7 @@ const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const SHIP = await lib("lib/ship.mjs");
 const T = await lib("lib/tasks.mjs");
+const G = await lib("lib/goal.mjs");
 
 const STAND = join(tmp, "fake-hc.mjs");
 writeFileSync(STAND, 'if (process.argv[2] === "ls") process.stdout.write(JSON.stringify({ terminals: [] }));\n');
@@ -384,4 +385,88 @@ test("bh gate --milestone allows independent QA PASS on intermediate milestones 
   assert.match(run(["gate", goal.id, "--milestone", "2", "--verdict", "PASS", "--file", report, "m2 pass"], dir, qaEnv).err, /fresh PASS receipts/);
   // Gating an already-shipped milestone is refused.
   assert.match(run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "m1 again"], dir, qaEnv).err, /cannot gate a shipped milestone/);
+});
+
+test("milestone-scoped QA PASS gate cannot satisfy whole-Goal [qa] criteria in verifyGoal or unlock assertGoalDone", () => {
+  const dir = repo();
+  const aux = mkdtempSync(join(tmp, "aux-"));
+  const criteriaFile = join(aux, "criteria.md");
+  writeFileSync(criteriaFile, "### Done criteria\n- [file] outline.md exists\n- [qa] Whole Goal is complete\n");
+  const goal = twoMilestones(dir, ["--verify-criteria", criteriaFile]);
+  commitIn(goal.git.path, "outline.md", "# Outline\n");
+  const report = join(aux, "qa.md");
+  writeFileSync(report, "Milestone 1 outline review passed.\n");
+  const qaEnv = { BH_AGENT: "qa-review", BH_ROLE: "review" };
+
+  const gated = run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "m1 ok", "--json"], dir, qaEnv);
+  assert.equal(gated.code, 0, gated.err);
+
+  const res = G.verifyGoal(dir, goal.id);
+  assert.notEqual(res.verdict, "PASS");
+  const qaCriterion = res.criteria.find((c) => c.kind === "qa");
+  assert.ok(qaCriterion, "expected a [qa] criterion result");
+  assert.equal(qaCriterion.ok, false);
+  assert.notEqual(res.goal.status, "reached");
+  assert.equal(G.assertGoalDone(dir, T.loadTask(dir, goal.id)).ok, false);
+});
+
+test("skipping the remaining milestone after gating M1 still enforces frozen-contract PASS receipts on ready", () => {
+  const dir = repo();
+  const aux = mkdtempSync(join(tmp, "aux-"));
+  const criteriaFile = join(aux, "criteria.md");
+  writeFileSync(criteriaFile, "### Done criteria\n- [file] never-created.txt exists\n");
+  const goal = twoMilestones(dir, ["--verify-criteria", criteriaFile]);
+  const head = commitIn(goal.git.path, "outline.md", "# Outline\n");
+  T.updateTask(dir, goal.id, (t) => Object.assign(t, { qa: { risk: "high" } }));
+  T.recordCheck(dir, goal.id, { at: new Date().toISOString(), command: "bh check", head, diff: cleanHash(head), exit: 0 });
+  const report = join(aux, "qa.md");
+  writeFileSync(report, "Milestone 1 looks good.\n");
+  const qaEnv = { BH_AGENT: "qa-review", BH_ROLE: "review" };
+  const leadEnv = { BH_ROLE: "sub", BH_THREAD: goal.id };
+
+  const gated = run(["gate", goal.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "m1 ok", "--json"], dir, qaEnv);
+  assert.equal(gated.code, 0, gated.err);
+
+  const skipped = run(["goal", "milestone", goal.id, "skip", "2", "--reason", "not needed"], dir);
+  assert.equal(skipped.code, 0, skipped.err);
+
+  const ready1 = run(["goal", "milestone", goal.id, "ready", "1", "--summary-file", "-", "--json"], goal.git.path, leadEnv, SUMMARY);
+  assert.equal(ready1.code, 1);
+  assert.ok(JSON.parse(ready1.out).failures.some((f) => /fresh PASS receipts/.test(f)), ready1.out);
+});
+
+test("bh gate --milestone validates flags and allows perpetual verified Goals on their sole milestone", () => {
+  const dir = repo();
+  const aux = mkdtempSync(join(tmp, "aux-"));
+  const report = join(aux, "qa.md");
+  writeFileSync(report, "QA review.\n");
+  const qaEnv = { BH_AGENT: "qa-review", BH_ROLE: "review" };
+
+  // Non-Goal plain task fails with /not a Goal/.
+  const plain = T.newTask(dir, { request: "Plain task", title: "Plain" });
+  const plainRes = run(["gate", plain.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "plain"], dir, qaEnv);
+  assert.notEqual(plainRes.code, 0);
+  assert.match(plainRes.err, /not a Goal/);
+
+  // Perpetual verified Goal with 1 milestone allows --milestone 1 --verdict PASS and validates bad flags.
+  const criteriaFile = join(aux, "criteria.md");
+  writeFileSync(criteriaFile, "### Done criteria\n- [file] never-created.txt exists\n");
+  const perp = json(["goal", "new", "Keep docs tidy", "--title", "Perp", "--perpetual", "--milestone", "Pass 1 :: tidy docs", "--verify-criteria", criteriaFile], dir);
+  commitIn(perp.git.path, "outline.md", "# Outline\n");
+
+  const dup = run(["gate", perp.id, "--milestone", "1", "--milestone", "2", "--verdict", "PASS", "--file", report, "dup"], dir, qaEnv);
+  assert.notEqual(dup.code, 0);
+  assert.match(dup.err, /at most one/);
+
+  const zero = run(["gate", perp.id, "--milestone", "0", "--verdict", "PASS", "--file", report, "zero"], dir, qaEnv);
+  assert.notEqual(zero.code, 0);
+  assert.match(zero.err, /positive integer/);
+
+  const bare = run(["gate", perp.id, "--verdict", "PASS", "--file", report, "bare", "--milestone"], dir, qaEnv);
+  assert.notEqual(bare.code, 0);
+  assert.match(bare.err, /positive integer/);
+
+  const ok = run(["gate", perp.id, "--milestone", "1", "--verdict", "PASS", "--file", report, "perpetual m1", "--json"], dir, qaEnv);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(JSON.parse(ok.out).milestone, 1);
 });
