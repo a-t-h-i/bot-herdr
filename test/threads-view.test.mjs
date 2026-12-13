@@ -176,3 +176,21 @@ test("the audit renders every thread page and the peek, each against the M1 page
   // One Library sub-tab shows at a time: each comes under its own predecessor, never their sum.
   for (const [page, from] of [["library-knowledge", "knowledge"], ["library-learning", "learning"], ["library-issues", "issues"]]) assert.deepEqual(REPLACES[page], [from]);
 });
+
+test("Summary view keeps flag entries", () => {
+  const entries = [{ word: "flag", text: "Deny refusal" }, { word: "reply", text: "chatter" }];
+  assert.deepEqual(TV.filterConversation(entries, "summary").map((e) => e.word), ["flag"]);
+  assert.equal(TV.conversationEntry({ kind: "board", boardKind: "flag", text: "x" }, 0).word, "flag");
+});
+
+test("collectNewFlagToasts marks goal threads as kind goal even with t- id and tasks as kind task", () => {
+  const seen = new Set();
+  const rows = [
+    { id: "t-20261212-b5e3", title: "Goal from plan", mode: "goal", openFlags: [{ n: 1, text: "Check gate" }] },
+    { id: "t-plain", title: "Plain task", mode: "task", openFlags: [{ n: 2, text: "Check lint" }] },
+  ];
+  assert.deepEqual(TV.collectNewFlagToasts(rows, seen), [
+    { key: "t-20261212-b5e3:1", taskId: "t-20261212-b5e3", kind: "goal", text: "Flag on Goal from plan: Check gate" },
+    { key: "t-plain:2", taskId: "t-plain", kind: "task", text: "Flag on Plain task: Check lint" },
+  ]);
+});

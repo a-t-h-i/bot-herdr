@@ -628,8 +628,9 @@ export function testCounts(text) {
   return { total: Number(total ?? 0), pass: Number(pass ?? total ?? 0), fail: Number(fail ?? 0), skipped: Number(skipped ?? 0) };
 }
 
-/** The project's own test command ("" when it has none): what `bh check` falls back to. */
-export function testCommand(root, tool = detect(root)) {
+/** The project's own test command ("" when it has none): what `bh check` falls back to; the fast tier prefers `test:fast`. */
+export function testCommand(root, tool = detect(root), { tier = "fast" } = {}) {
+  if (tier === "fast" && tool.pkg?.scripts?.["test:fast"]) return runScript(tool.pm, "test:fast");
   if (tool.pkg?.scripts?.test) return runScript(tool.pm, "test");
   const py = join(root, "pyproject.toml");
   if (tool.python && (existsSync(join(root, "pytest.ini")) || existsSync(join(root, "tests")) || (existsSync(py) && /pytest/.test(readFileSync(py, "utf8"))))) return `${resolveCmd("python3")} -m pytest -q`;

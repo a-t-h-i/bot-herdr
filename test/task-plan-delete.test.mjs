@@ -187,3 +187,19 @@ test("delete refuses ids that are not plain names, so no folder outside the stor
   assert.throws(() => P.deletePlan(root, "../tasks"), /No plan/);
   assert.throws(() => T.deleteTask(root, "../plans"), /No task/);
 });
+
+test("bh plan task freezes Acceptance criteria over Done criteria on task.json", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const P = await lib("lib/plans.mjs");
+  const root = repo();
+  const made = JSON.parse(bh(["plan", "new", "Plan I", "--json"], root).stdout);
+  const plan = P.loadPlan(root, made.id);
+  P.writeDraft(plan, "## Status\nREADY\n\n### Steps\n1. Do it\n\n### Done criteria\n- [check] goal check\n\n### Acceptance criteria\n- [file] `README.md` exists\n- Plain prose check\n");
+  P.savePlan(root, plan);
+  const started = bh(["plan", "task", made.id, "--no-git", "--json"], root);
+  assert.equal(started.status, 0, started.stderr);
+  const saved = T.loadTask(root, made.task);
+  assert.equal(saved.acceptance.plan, made.id);
+  assert.equal(saved.acceptance.digest, P.acceptanceDigest(saved.acceptance.criteria));
+  assert.deepEqual(saved.acceptance.criteria.map((c) => [c.id, c.kind]), [["c1", "file"], ["c2", "qa"]]);
+});

@@ -276,6 +276,13 @@ const CONTEXT_FULL = "Context is 65% full: finish this step, then run bh goal ch
 const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake |The user answered your questions)/;
 
 /** Runs the agent until the user quits. `first`: a message to start with. */
+/** A Claude Code permission denial as a flag line: the tool and the path or command it was refused. */
+export function formatDenial(d) {
+  const input = d?.tool_input ?? {};
+  const detail = String(input.file_path ?? input.path ?? input.command ?? input.url ?? "").split("\n")[0].slice(0, 200);
+  return `Deny refusal: ${d?.tool_name ?? d?.tool ?? "tool"}${detail ? ` (${detail})` : ""}`;
+}
+
 export async function runAgent({ word, mode = "lead", name = null, parent = null, task = null, step = null, plan = null, model = null, effort = null, depth = null, first = "", thread = null }) {
   const root = projectRoot();
   const cwd = process.cwd();
@@ -588,6 +595,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       } else if (e.kind === "usage") {
         const { kind, ...rest } = e;
         usage = { ...usage, ...rest };
+      } else if (e.kind === "denied" && task) {
+        for (const d of e.denials ?? []) T.post(root, task, { kind: "flag", text: formatDenial(d), from: who, step: step ? Number(step) : null });
       } else if (e.kind === "ask" && address) {
         // The harness's own question tool: the same card as bh ask; the answers come back as a message.
         askCard(e, { address, who, cwd, thread: effectiveThread, say });
@@ -764,7 +773,19 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
         logReply(log, { at: now(), kind: "asked", name: who, text: "" });
       }
     }
+    if (r.error && !r.cancelled && (effectiveRole === "child" || parent)) reportFailedTurn(r.error);
     status(r.error ? "error" : "done", r.error ? String(r.error).split("\n")[0] : undefined);
+  }
+
+  /** A failed child turn is an unknown outcome: the board and the parent hear it, best effort. */
+  function reportFailedTurn(error) {
+    const reason = String(error).split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 240) ?? "unknown error";
+    try {
+      if (task) T.post(root, task, { kind: "note", text: `Turn failed (unknown outcome): ${reason}`, from: who, step: step ? Number(step) : null });
+    } catch {}
+    try {
+      if (parent) team.hc(["send", parent, `[child-outcome] ${who} status=unknown: ${reason}`]);
+    } catch {}
   }
 
   async function cli() {

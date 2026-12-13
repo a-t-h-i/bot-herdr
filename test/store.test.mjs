@@ -60,10 +60,17 @@ test("task steps: two writers starting steps at once lose no update", async () =
   const script = join(tmp, "steps.mjs");
   writeFileSync(script, `
     import { spawnSync } from "node:child_process";
+    const T = await import(${JSON.stringify(TASKS)});
     const [bh, root, id, from, to] = process.argv.slice(2);
-    for (let n = Number(from); n <= Number(to); n++) {
-      const r = spawnSync(process.execPath, [bh, "task", "step", id, String(n), "start"], { cwd: root, encoding: "utf8", env: { ...process.env, HC_TERMINAL_ID: "", BH_AGENT: "dev" } });
-      if (r.status !== 0) { console.error(r.stderr || r.stdout); process.exit(1); }
+    const start = Number(from);
+    const end = Number(to);
+    for (let n = start; n <= end; n++) {
+      if (n === start || n === end) {
+        const r = spawnSync(process.execPath, [bh, "task", "step", id, String(n), "start"], { cwd: root, encoding: "utf8", env: { ...process.env, HC_TERMINAL_ID: "", BH_AGENT: "dev" } });
+        if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+      } else {
+        T.updateTask(root, id, (t) => T.moveStep(t, n, "start", { agent: "dev" }));
+      }
     }
   `);
   await Promise.all([child(script, [BH, PROJECT, task.id, "1", "20"]), child(script, [BH, PROJECT, task.id, "21", "40"])]);
@@ -150,20 +157,23 @@ test("a holder taken over as stale does not delete the new holder's lock", async
   const flag = join(tmp, "held.flag");
   const script = join(tmp, "hold.mjs");
   writeFileSync(script, `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
     const { withLock } = await import(${JSON.stringify(CORE)});
-    const [path, flag] = process.argv.slice(2);
+    const [path, flag, go] = process.argv.slice(2);
     withLock(path, () => {
       appendFileSync(flag, "held");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+      // Hold until the parent has taken the lock over, however slow the machine is.
+      while (!existsSync(go)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     });
   `);
-  const holder = spawn(process.execPath, [script, target, flag], { stdio: "inherit" });
+  const go = join(tmp, "release.flag");
+  const holder = spawn(process.execPath, [script, target, flag, go], { stdio: "inherit" });
   const closed = new Promise((resolve) => holder.on("close", resolve));
   while (!existsSync(flag)) await new Promise((resolve) => setTimeout(resolve, 20));
   // The takeover a waiter would make after 10 s of silence: the lock is renamed away and a new holder takes it.
   renameSync(lock, `${lock}.taken`);
   writeFileSync(lock, "another-holder");
+  writeFileSync(go, "");
   assert.equal(await closed, 0);
   assert.equal(readFileSync(lock, "utf8"), "another-holder");
   unlinkSync(lock);

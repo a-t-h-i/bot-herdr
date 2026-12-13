@@ -129,7 +129,7 @@ export function appendJsonl(path, value) {
 }
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4)); // for Atomics.wait: a synchronous sleep
-const LOCK_WAIT_MS = 15_000; // longer than a stale lock's age, so a killed command never fails the next
+const LOCK_WAIT_MS = 60_000; // well past a stale lock's age, so contention or a killed command never fails the next
 const LOCK_STALE_MS = 10_000;
 // On Windows a lock file another process is deleting makes an exclusive create fail with EPERM
 // (or EACCES); EBUSY is what a delete of a file still open comes back as. All mean "held, wait".
@@ -145,8 +145,8 @@ const BUSY = new Set(["EPERM", "EBUSY", "EACCES"]);
 export function withLock(path, fn) {
   const lock = `${path}.lock`;
   ensureDir(dirname(lock));
-  const token = randomUUID();
-  const until = Date.now() + LOCK_WAIT_MS;
+  const token = `${process.pid} ${randomUUID()}`;
+  const until = performance.now() + LOCK_WAIT_MS; // monotonic: a suspend never eats the wait
   let fd;
   while (fd === undefined) {
     try {
@@ -154,8 +154,8 @@ export function withLock(path, fn) {
     } catch (e) {
       if (!HELD.has(e.code)) throw e;
       if (clearStaleLock(lock)) continue;
-      if (Date.now() >= until) throw new Error(`bh: ${path} is locked by another command; try again`);
-      Atomics.wait(SLEEP, 0, 0, 25);
+      if (performance.now() >= until) throw new Error(`bh: ${path} is locked by another command; try again`);
+      Atomics.wait(SLEEP, 0, 0, 3 + Math.floor(Math.random() * 12)); // jitter: waiters never retry in lockstep
     }
   }
   try {
@@ -183,14 +183,14 @@ function take(lock, token) {
 
 /** Removes the lock while it is still ours; a delete another process is holding open is retried for 1 s. */
 function release(lock, token) {
-  const until = Date.now() + 1000;
+  const until = performance.now() + 1000;
   for (;;) {
     try {
       if (readFileSync(lock, "utf8") !== token) return; // taken over: not ours to remove
       unlinkSync(lock);
       return;
     } catch (e) {
-      if (e.code === "ENOENT" || !BUSY.has(e.code) || Date.now() >= until) return;
+      if (e.code === "ENOENT" || !BUSY.has(e.code) || performance.now() >= until) return;
       Atomics.wait(SLEEP, 0, 0, 25);
     }
   }
@@ -219,7 +219,7 @@ function clearStaleLock(lock) {
     } catch {
       return true; // gone already: try to create it at once
     }
-    if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MS) return false;
+    if (Date.now() - statSync(lock).mtimeMs < staleAfter(token)) return false;
     const stale = `${lock}.${process.pid}.${randomUUID().slice(0, 8)}.stale`;
     renameSync(lock, stale);
     if (readFileSync(stale, "utf8") !== token) {
@@ -242,6 +242,25 @@ function clearStaleLock(lock) {
     try {
       unlinkSync(guard);
     } catch {}
+  }
+}
+
+/**
+ * How old a lock must be to clear. A lock whose stamped holder still runs never is: the wall clock
+ * jumps across a suspend (Android, laptops) by hours, so age alone would clear a live holder mid-write.
+ */
+function staleAfter(token) {
+  const pid = Number(/^(\d+) /.exec(token)?.[1]);
+  return pid && pid !== process.pid && alive(pid) ? Infinity : LOCK_STALE_MS;
+}
+
+/** Whether a process runs: signal 0 checks without sending; EPERM means it runs as another user. */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
   }
 }
 
@@ -344,9 +363,10 @@ export const myAddress = () => process.env.HC_TERMINAL_ID || null;
 
 export function sh(cmd, args, opts = {}) {
   try {
-    return { code: 0, out: execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts }) };
+    return { code: 0, out: execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts }), timedOut: false, signal: null };
   } catch (e) {
-    return { code: e.status ?? 1, out: String(e.stdout ?? ""), err: String(e.stderr ?? e.message ?? "") };
+    const timedOut = Boolean(e.code === "ETIMEDOUT" || e.signal === "SIGTERM" || e.signal === "SIGKILL");
+    return { code: e.status ?? 1, out: String(e.stdout ?? ""), err: String(e.stderr ?? e.message ?? ""), timedOut, signal: e.signal ?? null };
   }
 }
 

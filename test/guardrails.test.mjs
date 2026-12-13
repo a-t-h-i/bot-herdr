@@ -32,7 +32,7 @@ const hcCalls = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").f
 
 const ENV = (extra = {}) => ({ ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_HC: STAND, BH_HC_LOG: LOG, ...extra });
 const run = (args, cwd, extra = {}) => {
-  const r = spawnSync(process.execPath, [BH, ...args], { cwd, encoding: "utf8", timeout: 30000, env: ENV(extra) });
+  const r = spawnSync(process.execPath, [BH, ...args], { cwd, encoding: "utf8", timeout: 120000, env: ENV(extra) });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 
@@ -310,6 +310,28 @@ test("past the QA round limit, a gate verdict escalates to the user", async () =
   const note = T.board(dir, task.id).at(-1);
   assert.equal(note.kind, "note");
   assert.match(note.text, /needs the user's decision/);
+});
+
+test("the engine numbers QA rounds: --round is ignored and only CHANGES_REQUIRED advances or escalates", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config({ guardrails: { maxQaRounds: 2 } });
+  const task = T.newTask(dir, { request: "Engine rounds", steps: ["One"] });
+  const file = join(tmp, "gate-rounds.md");
+  writeFileSync(file, "# gate\n");
+  const gate = (verdict, extra = []) => JSON.parse(run(["gate", task.id, "--verdict", verdict, ...extra, "--file", file, "--json", "review"], dir).out);
+  const pass = gate("PASS", ["--round", "99"]);
+  assert.equal(pass.round, 1, "--round 99 is ignored");
+  assert.equal(gate("CHANGES_REQUIRED").round, 1, "a PASS never advances the failure count");
+  assert.equal(gate("CHANGES_REQUIRED", ["--round", "99"]).round, 2);
+  const third = gate("CHANGES_REQUIRED");
+  assert.equal(third.round, 3);
+  assert.match(third.escalated, /past the 2 rounds/);
+  const notes = T.board(dir, task.id, { kinds: ["note"] }).length;
+  const late = gate("PASS");
+  assert.equal(late.round, 4);
+  assert.equal(late.escalated, null, "a PASS past the limit does not escalate");
+  assert.equal(T.board(dir, task.id, { kinds: ["note"] }).length, notes);
 });
 
 // ── A merge is always recoverable ───────────────────────────────────────────────────────

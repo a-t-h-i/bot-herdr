@@ -31,10 +31,11 @@ const put = (dir, rel, text) => {
   writeFileSync(join(dir, rel), text);
 };
 
-function setupTamperGoal() {
+function setupTamperGoal(extra = {}) {
   const dir = mkdtempSync(join(tmp, "tamper-"));
   git(dir, "init", "-q", "-b", "main");
   put(dir, "README.md", "# tamper\n");
+  for (const [rel, text] of Object.entries(extra)) put(dir, rel, text);
   put(dir, "scripts/verify.mjs", 'import { existsSync } from "node:fs"; process.exit(existsSync("ok.txt") ? 0 : 1);\n');
   put(dir, "test/existing.test.mjs", 'import { test } from "node:test";\ntest("existing", () => { if (1 !== 1) throw new Error(); });\n');
   git(dir, "add", "-A");
@@ -148,4 +149,29 @@ test("missing worktree refuses verification instead of silently checking main ch
   rmSync(wt, { recursive: true, force: true });
 
   assert.throws(() => G.verifyGoal(dir, task.id), /worktree .* is gone/i);
+});
+
+test("verifyGoal runs base-branch versions of changed tests against Goal code in a throwaway copy and flags failures", () => {
+  const addTest = (want) => `import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/add.mjs";\ntest("add sums", () => { assert.equal(add(1, 2), ${want}); });\n`;
+  const { dir, task, wt } = setupTamperGoal({ "src/add.mjs": "export const add = (a, b) => a + b;\n", "test/add.test.mjs": addTest(3) });
+  put(wt, "ok.txt", "yes\n");
+  put(wt, "src/add.mjs", "export const add = (a, b) => a - b;\n");
+  put(wt, "test/add.test.mjs", addTest(-1));
+  const before = readFileSync(join(wt, "test/add.test.mjs"), "utf8");
+  const res = G.verifyGoal(dir, task.id, { noRevert: true });
+  assert.equal(readFileSync(join(wt, "test/add.test.mjs"), "utf8"), before, "the Goal worktree is untouched");
+  assert.ok(res.baseTestFailures.some((b) => b.file === "test/add.test.mjs" && b.test === "add sums"), JSON.stringify(res.baseTestFailures));
+  assert.deepEqual(T.loadTask(dir, task.id).goal.baseTestFailures, res.baseTestFailures);
+  const flag = T.board(dir, task.id, { kinds: ["flag"] }).at(-1);
+  assert.match(flag.text, /test\/add\.test\.mjs: add sums/);
+});
+
+test("runBaseBranchTests returns nothing, without a temp copy, when no base test file changed", () => {
+  const calls = [];
+  const git = (cwd, args) => {
+    calls.push(args[0]);
+    return args[0] === "diff" ? "src/a.mjs\ntest/new.test.mjs" : "";
+  };
+  assert.deepEqual(G.runBaseBranchTests("/nowhere", "main", { git: (c, a) => (a[0] === "cat-file" ? (() => { throw new Error("missing"); })() : git(c, a)) }), []);
+  assert.ok(!calls.includes("show"));
 });

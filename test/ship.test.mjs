@@ -142,6 +142,22 @@ test("a failing post-merge check reopens the thread with the check's last lines 
   assert.notEqual(gitOut(dir, "rev-parse", "main"), t.head);
 });
 
+test("a failing post-merge check keeps its raw log in the main store and hands the digest to the reopened thread", () => {
+  const dir = repo();
+  const t = resolvedThread(dir);
+  const out = ["✖ ships cleanly (2ms)", "  AssertionError [ERR_ASSERTION]: boom", ...Array.from({ length: 80 }, (_, i) => `noise ${i}`)].join("\n");
+  const r = SHIP.shipThread(dir, t.id, { hc: fakeHc().hc, runCheck: () => ({ exit: 1, out }), push: false });
+  assert.equal(r.state, "reopened");
+  assert.equal(existsSync(join(dir, ".bot-herdr", "worktrees", `ship-${t.id}`)), false);
+  const logs = readdirSync(join(dir, ".bot-herdr", "logs")).filter((f) => f.endsWith(`ship-${t.id}.log`));
+  assert.equal(logs.length, 1);
+  assert.equal(readFileSync(join(dir, ".bot-herdr", "logs", logs[0]), "utf8"), out);
+  const blocker = T.board(dir, t.id, { kinds: ["blocker"] }).at(-1).text;
+  assert.match(blocker, /- ships cleanly/);
+  assert.match(blocker, new RegExp(`Full log: \\.bot-herdr/logs/${logs[0]}`));
+  assert.doesNotMatch(blocker, /noise 79/);
+});
+
 test("a stale resolution or a dirty main checkout fails cleanly and keeps the thread", () => {
   const dir = repo();
   const t = resolvedThread(dir);
@@ -248,4 +264,21 @@ test("a Goal's milestones are queue entries of their own: an update names its mi
   SHIP.updateShipItem(dir, "g-20260101-gggg", { state: "failed" }, { milestone: 3 });
   assert.deepEqual(SHIP.readShipQueue(dir).at(-1), { ...SHIP.readShipQueue(dir).at(-1), thread: "g-20260101-gggg", kind: "goal", milestone: 3, state: "failed" }, "an unknown milestone gets its own entry");
   assert.equal(SHIP.readShipQueue(dir).find((x) => x.milestone === 2).state, "ready");
+});
+
+test("a timed-out post-merge check fails the ship item without reopening the thread or a test-fail event", () => {
+  const dir = repo();
+  const t = resolvedThread(dir);
+  const { hc, calls } = fakeHc();
+  const r = SHIP.shipThread(dir, t.id, { hc, runCheck: () => ({ exit: 124, timedOut: true, out: "timed out after 5 s" }), push: false });
+  assert.equal(r.state, "failed");
+  assert.match(r.reason, /timed out/);
+  assert.equal(queueOf(dir, t.id).state, "failed");
+  assert.equal(T.loadTask(dir, t.id).status, "resolved");
+  assert.equal(calls.some((a) => a[0] === "send"), false, "no lead is woken");
+  const events = join(APP, "data", "bot-herdr", "events");
+  const files = existsSync(events) ? readdirSync(events, { recursive: true }).map(String) : [];
+  const texts = files.filter((f) => f.endsWith(".json") || f.endsWith(".jsonl")).map((f) => readFileSync(join(events, f), "utf8"));
+  assert.equal(texts.some((x) => /test-fail/.test(x) && x.includes(t.id)), false);
+  assert.equal(gitOut(dir, "rev-parse", "main"), gitOut(dir, "rev-parse", "HEAD"));
 });

@@ -569,7 +569,7 @@ export const VIEW_MODES = [
 ];
 export const DEFAULT_VIEW_MODE = "normal";
 
-const SUMMARY_WORDS = new Set(["question", "blocker", "approval", "decision", "done"]);
+const SUMMARY_WORDS = new Set(["question", "blocker", "approval", "decision", "done", "flag"]);
 
 /** Valid view mode id, else Normal. */
 export const viewModeOrDefault = (mode) => (VIEW_MODES.some((m) => m.id === mode) ? mode : DEFAULT_VIEW_MODE);
@@ -586,6 +586,24 @@ export function filterConversation(entries, mode = DEFAULT_VIEW_MODE) {
   const items = list(entries).filter(Boolean);
   if (viewModeOrDefault(mode) !== "summary") return items;
   return items.filter((e) => SUMMARY_WORDS.has(text(get(e, "word")).toLowerCase()) || Boolean(get(e, "needsYou")));
+}
+
+/**
+ * One toast per open flag not seen before, across the polled task summaries; marks each seen so
+ * it never repeats. A cleared flag leaves the summary's openFlags and so raises nothing.
+ */
+export function collectNewFlagToasts(tasksWithFlags, seenSet) {
+  const toasts = [];
+  for (const t of list(tasksWithFlags)) {
+    const kind = text(get(t, "mode")).toLowerCase() === "goal" || text(get(t, "kind")).toLowerCase() === "goal" ? "goal" : "task";
+    for (const f of list(get(t, "openFlags")).filter((f) => f && !f.cleared)) {
+      const key = `${t.id}:${f.n}`;
+      if (seenSet.has(key)) continue;
+      seenSet.add(key);
+      toasts.push({ key, taskId: t.id, kind, text: `Flag on ${text(t.title) || t.id}: ${firstLine(f.text)}` });
+    }
+  }
+  return toasts;
 }
 
 /** One-line summary text for a thread detail record. */

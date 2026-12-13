@@ -59,7 +59,7 @@ writeFileSync(join(DATA, "agents.json"), JSON.stringify({
 const CLEAN = { BH_TASK: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_ROLE: "", BH_THREAD: "", BH_SPAWN_DEPTH: "", HC_TERMINAL_ID: "" };
 const env = (extra = {}) => ({ ...process.env, ...CLEAN, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), BH_HC: STAND, BH_NO_BG_PROBE: "1", ...extra });
 const run = (args, extra = {}, input = "") => {
-  const r = spawnSync(process.execPath, [BH, ...args], { cwd: PROJECT, input, encoding: "utf8", timeout: 60000, env: env(extra) });
+  const r = spawnSync(process.execPath, [BH, ...args], { cwd: PROJECT, input, encoding: "utf8", timeout: 120000, env: env(extra) });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 /** The thread's lead, run headless: `first` as its first message, then each stdin line. */

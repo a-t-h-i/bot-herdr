@@ -64,7 +64,7 @@ writeFileSync(holderScript, [
 ].join("\n"));
 
 /** One summary row's fields, exactly: nothing heavy may ride along on the 4 s poll. */
-const SUMMARY_KEYS = ["activeAgents", "archived", "blocked", "created", "done", "github", "goal", "id", "latestGate", "mode", "needsYou", "openComments", "plan", "running", "spendUsd", "status", "title", "total", "track", "updated", "workedMs"];
+const SUMMARY_KEYS = ["activeAgents", "archived", "blocked", "created", "done", "github", "goal", "id", "latestGate", "mode", "needsYou", "openComments", "openFlags", "plan", "running", "spendUsd", "status", "title", "total", "track", "updated", "workedMs"];
 
 test("bh task list --summary: light rows with progress, agents, cost, time and the last gate", async () => {
   const T = await lib("lib/tasks.mjs");
@@ -88,8 +88,8 @@ test("bh task list --summary: light rows with progress, agents, cost, time and t
     t.triage = { by: "rules", size: "large" };
     t.skills = { dev: { picked: null, added: ["docx"] } };
   });
-  T.recordGate(PROJECT, busy.id, { verdict: "PASS", round: 1, file: "reports/pass.md", summary: "round one", from: "qa" });
-  T.recordGate(PROJECT, busy.id, { verdict: "CHANGES_REQUIRED", round: 2, file: "reports/changes.md", summary: "round two", from: "qa" });
+  T.recordGate(PROJECT, busy.id, { verdict: "PASS", file: "reports/pass.md", summary: "round one", from: "qa" });
+  T.recordGate(PROJECT, busy.id, { verdict: "CHANGES_REQUIRED", file: "reports/changes.md", summary: "round two", from: "qa" });
   T.recordUsage(PROJECT, busy.id, { agent: "dev", step: 3, input: 100, output: 50, costUsd: 0.64, ms: 90000, at: busyAt });
 
   const quiet = T.newTask(PROJECT, { request: "Quiet finished work", title: "Quiet finished work", steps: ["Only"] });
@@ -128,7 +128,7 @@ test("bh task list --summary: light rows with progress, agents, cost, time and t
   assert.deepEqual(row.activeAgents, ["dev", "di"], "each agent once, and only while it works");
   assert.equal(row.spendUsd, 0.64);
   assert.equal(row.workedMs, 90000);
-  assert.deepEqual(row.latestGate, { verdict: "CHANGES_REQUIRED", round: 2 });
+  assert.deepEqual(row.latestGate, { verdict: "CHANGES_REQUIRED", round: 1 });
   // No blobs, no steps, no comments, no children: the poll stays small.
   const heavyRow = json(["task", "list", "--all"]).find((r) => r.id === busy.id);
   assert.ok(JSON.stringify(row).length * 4 < JSON.stringify(heavyRow).length, `${JSON.stringify(row).length} vs ${JSON.stringify(heavyRow).length}`);

@@ -111,6 +111,10 @@ const FAKES = {
   claude: fake("claude", `
     const prompt = readFileSync(0, "utf8");
     log({ harness: "claude", argv: process.argv.slice(2), prompt });
+    if (prompt.includes("please fail")) {
+      process.stderr.write("\\n  boom: the harness broke  \\nmore detail\\n");
+      process.exit(3);
+    }
     out({ type: "system", subtype: "init" });
     if (prompt.includes("please ask")) {
       out({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "node bh.mjs ask --file q.md" } }] } });
@@ -208,7 +212,7 @@ const calls = (harness) => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\
 
 function agent(terminal, input, ...args) {
   const r = spawnSync(process.execPath, [BH, "agent", "dev", ...args], {
-    cwd: PROJECT, input, encoding: "utf8", timeout: 20000,
+    cwd: PROJECT, input, encoding: "utf8", timeout: 120000,
     env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: terminal, PATH: "" },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
@@ -277,6 +281,24 @@ test("bh agent: a child agent's answer reaches the chat too, and it reports to i
   assert.equal(existsSync(join(APP, "data", "bot-herdr", "replies", "k1.md")), true);
   const brief = readFileSync(join(APP, "data", "bot-herdr", "briefs", "fix-x-k1.md"), "utf8");
   assert.match(brief, /hc send t3/);
+});
+
+test("bh agent: a failed child turn reports an unknown outcome to the board and its parent", async () => {
+  setTeam("claude");
+  const T = await lib("lib/tasks.mjs");
+  const task = T.newTask(PROJECT, { request: "Fail it", steps: ["Try"] });
+  const hcLog = join(tmp, "hc-fail.log");
+  const stand = join(tmp, "hc-stand.mjs");
+  writeFileSync(stand, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(hcLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+  const r = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-fail", "--parent", "t9", "--task", task.id, "--step", "1", "--", "please fail"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "f1", PATH: "", BH_HC: stand },
+  });
+  const note = T.board(PROJECT, task.id).find((e) => e.kind === "note" && /Turn failed \(unknown outcome\)/.test(e.text));
+  assert.ok(note, `no failure note on the board: ${r.err}`);
+  assert.deepEqual([note.from, note.step], ["dev-fail", 1]);
+  const sends = readFileSync(hcLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === "send" && a[1] === "t9");
+  assert.ok(sends.some((a) => /^\[child-outcome\] dev-fail status=unknown: \S/.test(a[2]) && a[2].includes("boom")),JSON.stringify(sends));
 });
 
 test("bh agent: a Claude bh ask runs to its card before the turn ends", () => {

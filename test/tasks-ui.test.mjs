@@ -350,6 +350,8 @@ test("formatUsd(), formatWorked(), stepEventTone(), conflictMessage(): pure form
   assert.equal(stepEventTone({ kind: "check", text: "Checks passed" }), "success");
   assert.equal(stepEventTone({ kind: "check", text: "Checks failed" }), "danger");
   assert.equal(stepEventTone({ kind: "report" }), "accent");
+  assert.equal(stepEventTone({ kind: "board", detail: "flag" }), "warning");
+  assert.equal(stepEventTone({ kind: "check", text: "Checks passed", detail: "2 integrity findings" }), "warning");
   assert.equal(stepEventTone({ kind: "board", detail: "blocker" }), "warning");
   assert.equal(stepEventTone({ kind: "merge" }), "muted");
 

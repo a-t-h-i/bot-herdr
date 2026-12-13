@@ -329,6 +329,7 @@ function claudeTurn({ agent, known, state, briefFile, prompt, cwd, on, access, a
       if (event.is_error || (event.subtype && event.subtype !== "success")) turn.error = event.result?.trim() || (event.errors ?? []).join("; ") || `stopped: ${event.subtype}`;
       else if (typeof event.result === "string" && event.result.trim()) turn.text = event.result;
       const u = event.usage ?? {};
+      if (Array.isArray(event.permission_denials) && event.permission_denials.length) emit({ kind: "denied", denials: event.permission_denials });
       emit({ kind: "usage", ...numbers({ input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: u.cache_creation_input_tokens, costUsd: event.total_cost_usd, ms: event.duration_ms }) });
     }
   }, { session: id, idleMs, env: claudeEnv(access, { root }) });

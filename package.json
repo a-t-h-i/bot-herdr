@@ -7,7 +7,9 @@
   "license": "Apache-2.0",
   "scripts": {
     "install-mod": "node install.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node test/run-tier.mjs all",
+    "test:fast": "node test/run-tier.mjs fast",
+    "test:slow": "node test/run-tier.mjs slow"
   },
   "devDependencies": {
     "typescript": "^5.8.0"

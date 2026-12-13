@@ -8,7 +8,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
@@ -28,13 +28,15 @@ import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
+import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
+import { digestLog, saveCheckLog } from "./scripts/failure_digest.mjs";
 import * as SHIP from "./lib/ship.mjs";
 import * as WT from "./lib/workthread.mjs";
 import * as SCH from "./lib/scheduler.mjs";
 import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
-import { tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
+import { detect, tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
 import { fileKey, logReply, replyText } from "./lib/agent.mjs";
 
 const HELP = `bh: bot-herdr's tools. Run from the project folder. Add --json for machine-readable output.
@@ -58,7 +60,7 @@ Tasks
   bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
   bh board read <task> [--kinds a,b] [--since N]
   bh report <task> [--step N] --file <path> "<summary>"   record a report on the task (the board entry is the record)
-  bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] --file <report> "<summary>"   record the QA gate's verdict
+  bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] [--milestone <n>] --file <report> "<summary>"   record the QA gate's verdict
   bh inbox [--task T] [--peek]    reports addressed to me that I have not seen yet
   bh usage [--task T] [--since ISO date]   tokens, cost and minutes per agent and model
   bh metrics [--window today|7d|30d|all]   how much each agent worked: time, turns, tokens, cost, tasks, steps (JSON)
@@ -382,6 +384,7 @@ function plannedGoal(work, maxSpendUsd) {
  * running in place, or becomes a Goal: git isolation, the plan's steps and skills. Returns { task, isolation }.
  */
 function startPlanned(root, plan, draft, { flags, asMode, criteria }) {
+  const acceptance = asMode === "task" ? frozenAcceptance(plan) : null;
   const thread = draft ?? WT.createThread(root, { kind: "task", stage: "planning", plan: plan.id, title: plan.title, request: plan.idea, by: myAddress() });
   if (!draft) P.savePlan(root, Object.assign(plan, { task: thread.id }));
   const work ={ ...thread, title: plan.title, base: git(root, ["rev-parse", "HEAD"]).out.trim() || thread.base || null };
@@ -400,9 +403,18 @@ function startPlanned(root, plan, draft, { flags, asMode, criteria }) {
     // The plan's picks come with it; an agent the plan did not cover starts from its pins.
     t.skills = plannedSkills(plan, team.team().agents);
     T.setSteps(t, T.stepsFromMarkdown(plan.markdown));
+    if (acceptance) t.acceptance = acceptance;
     return t;
   });
   return { task, isolation };
+}
+
+/** A plain task's acceptance criteria, frozen at start (a bad [command] refuses the start), else null. */
+function frozenAcceptance(plan) {
+  const criteria = P.criteriaFromMarkdown(plan.markdown, [], { prefer: "acceptance" });
+  if (!criteria.length) return null;
+  for (const c of criteria.filter((x) => x.kind === "command")) G.parseArgv(c.command);
+  return { frozenAt: now(), plan: plan.id, digest: P.acceptanceDigest(criteria), criteria };
 }
 
 // ── bh goal: WorkThread Goals ────────────────────────────────────────────────────────────
@@ -774,6 +786,7 @@ function checkBeforeDone(root, task, n, flags) {
   if (!config.guardrails.requireCheckBeforeDone || flags.force) return "";
   const last = T.checks(root, task.id).at(-1);
   if (!last || Number(last.exit ?? 0) === 0) return "";
+  if (last.outcome === "unknown" || last.timedOut) return ""; // a timed-out check is unknown, not red
   return `Step ${n} not marked done: the latest bh check failed (exit ${last.exit}). Fix it and run bh check, or pass --force when this change cannot be checked here.`;
 }
 
@@ -787,12 +800,18 @@ function scriptSummary(run) {
   }
 }
 
+// Measured 2026-12-13 on an 8-core ARM host: test:fast 155 s, test:slow 534 s, npm test ~700 s.
+// Fast gets >= 3x its run, the full suite >= 2x, so a loaded machine never cuts a passing run short.
+export const FAST_SUITE_TIMEOUT_MS = 480_000;
+export const FULL_SUITE_TIMEOUT_MS = 1_500_000;
+
 /** The project's own test command, run whole: `npm test` is not one binary, so it gets a shell. */
-function runSuite(cwd, command) {
+function runSuite(cwd, command, { timeoutMs = /test:fast/.test(command) ? FAST_SUITE_TIMEOUT_MS : FULL_SUITE_TIMEOUT_MS } = {}) {
   // The project's tests are their own run: not part of a caller's node --test, nor of its herdr session.
   const env = testEnv(process.env, { FORCE_COLOR: "0" });
-  const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: 600000, env });
-  return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: timeoutMs, env });
+  const timedOut = Boolean(r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM" || r.signal === "SIGKILL");
+  return { code: timedOut ? 124 : (r.status ?? 1), timedOut, timeoutSec: timedOut ? Math.round(timeoutMs / 1000) : null, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
 
 /** The tree a check saw: HEAD's sha, its diff from HEAD, and every untracked file's path and content. */
@@ -815,22 +834,87 @@ function changes(root, base) {
   return { files: [...files], diff, untracked };
 }
 
-/** The check scripts' outcome: lint and typecheck what changed, then either targeted tests or, when a changed file has none, the full suite. */
-function runChecks(cwd, base) {
-  const extra = [...(base ? ["--base", base] : []), "--json"];
-  const lint = scriptSummary(S.run(cwd, "check_changed", extra, { capture: true }));
-  const plan = scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--dry-run"], { capture: true }));
+/** Targeted runs naming more test files than this would drag slow tests in: the fast tier runs instead. */
+const WIDE_FANOUT = 15;
+
+/** The suite command a check falls back to: the whole suite with `--full`, else the fast tier when a changed file has no test or the targeted fanout is wide. */
+function suiteCommand(cwd, plan, full) {
+  if (full) return testCommand(cwd, detect(cwd), { tier: "full" });
+  const fast = testCommand(cwd, detect(cwd), { tier: "fast" });
+  if (/test:fast/.test(fast ?? "") && (plan.testCount ?? 0) > WIDE_FANOUT) return fast;
   const uncovered = (plan.untested ?? []).filter((file) => !file.startsWith(".bot-herdr/") && fileKind(file) === "code");
-  const command = uncovered.length ? testCommand(cwd) : "";
+  return uncovered.length ? fast : "";
+}
+
+/** Which tests a check ran: the whole suite, its fast tier, or only targeted tests. */
+const tierOf = (full, command) => (full ? "full" : command ? (/test:fast/.test(command) ? "fast" : "full") : "targeted");
+
+/** A stage's result and how long it took. */
+function timed(run) {
+  const t0 = Date.now();
+  const value = run();
+  return [value, Date.now() - t0];
+}
+
+/** Which stage ran out of time, if any: { timedOut, timeoutSec }. */
+function timeoutOf(lint, targeted, full, command) {
+  const hit = [lint, command ? null : targeted, full].find((part) => part?.timedOut);
+  return { timedOut: Boolean(hit), timeoutSec: hit ? (hit.timeoutSec ?? null) : null };
+}
+
+/** The check scripts' outcome: lint and typecheck what changed, then targeted tests, the fast tier when a changed file has none or the fanout is wide, or the whole suite with `full`. */
+function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefined } = {}) {
+  const t0 = Date.now();
+  const extra = [...(base ? ["--base", base] : []), "--json"];
+  const [lint, lintMs] = timed(() => scriptSummary(S.run(cwd, "check_changed", extra, { capture: true })));
+  const plan = scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--dry-run"], { capture: true }));
+  const command = suiteCommand(cwd, plan, wantFull);
   // Falling back runs the whole suite: the targeted command must not read as if it ran too.
   const planned = { ...plan, report: (plan.report ?? "").split("\n").filter((line) => !line.startsWith("$ ")).join("\n") };
-  const targeted = command ? planned : scriptSummary(S.run(cwd, "run_changed_tests", extra, { capture: true }));
-  const full = command ? runSuite(cwd, command) : null;
+  const targetedSec = Math.max(1, Math.round((suiteTimeoutMs ?? FAST_SUITE_TIMEOUT_MS) / 1000));
+  const [targeted, targetedMs] = command ? [planned, 0] : timed(() => scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--timeout", String(targetedSec)], { capture: true })));
+  const suiteMs = suiteTimeoutMs ?? (wantFull ? FULL_SUITE_TIMEOUT_MS : undefined);
+  const [full, fullMs] = command ? timed(() => runSuite(cwd, command, { timeoutMs: suiteMs })) : [null, 0];
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
   const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0) };
   const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran);
   const codes = [lint.code, full?.code, command ? undefined : targeted.code].filter((code) => code !== undefined);
-  return { cwd, lint, targeted, full, command, ran, counts, anything, exit: !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0 };
+  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command);
+  const exit = timedOut ? 124 : !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0;
+  const durations = { lintMs, targetedMs, fullMs, integrityMs: 0, totalMs: Date.now() - t0 };
+  const outcome = timedOut ? "unknown" : exit === 0 ? "pass" : "fail";
+  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
+}
+
+/** The lint and targeted-test reports, printed whole when the check is not red. */
+function printCheckReports(lint, targeted) {
+  console.log("## Lint and typecheck (check_changed)");
+  console.log(lint.report ?? "");
+  console.log("\n## Tests for what changed (run_changed_tests)");
+  console.log(targeted.report ?? "");
+}
+
+/** `--suite-timeout <seconds>` or BH_CHECK_TIMEOUT_MS: a shorter cap on the test run, else the defaults. */
+function suiteTimeoutOf(flags) {
+  const seconds = Number(flags["suite-timeout"]);
+  if (seconds > 0) return seconds * 1000;
+  const ms = Number(process.env.BH_CHECK_TIMEOUT_MS);
+  return ms > 0 ? ms : undefined;
+}
+
+/**
+ * The same-tier ratchet: a passing fast or full check that skips more tests, or runs fewer, than
+ * the task's last passing check of that tier fails. Returns why, or "".
+ */
+function ratchetOf(earlier, receipt) {
+  const { tier, counts } = receipt;
+  if (receipt.timedOut || receipt.exit !== 0 || (tier !== "fast" && tier !== "full")) return "";
+  const prev = earlier.findLast((r) => r.tier === tier && r.exit === 0 && !r.timedOut && Number(r.counts?.total ?? 0) > 0);
+  if (!prev) return "";
+  const [skipped, before] = [Number(counts?.skipped ?? 0), Number(prev.counts?.skipped ?? 0)];
+  const [total, was] = [Number(counts?.total ?? 0), Number(prev.counts?.total ?? 0)];
+  if (skipped <= before && total >= was) return "";
+  return `the ${tier} tier went from ${was} tests (${before} skipped) to ${total} tests (${skipped} skipped); a passing ${tier} check may not skip more or run fewer tests than the last one.`;
 }
 
 /** What ran, in one line before the verdict. */
@@ -860,7 +944,13 @@ function mdSection(md, title) {
 function lastReceipts(list) {
   const byStep = new Map();
   for (const receipt of list) byStep.set(receipt.step ?? "task", receipt);
-  return [...byStep].map(([step, r]) => `- step ${step}: ${r.command}: ran ${r.ran?.lint ?? 0} lint, ${r.ran?.typecheck ?? 0} typecheck, ${r.ran?.tests ?? 0} tests${r.fallback ? `, fallback ${r.fallback}` : ""}, exit ${r.exit}, head ${String(r.head ?? "").slice(0, 7)}, diff ${String(r.diff ?? "").slice(0, 12)}`);
+  return [...byStep].map(([step, r]) => `- step ${step}: ${r.command}: ran ${r.ran?.lint ?? 0} lint, ${r.ran?.typecheck ?? 0} typecheck, ${r.ran?.tests ?? 0} tests${r.fallback ? `, fallback ${r.fallback}` : ""}, exit ${r.exit}, head ${String(r.head ?? "").slice(0, 7)}, diff ${String(r.diff ?? "").slice(0, 12)}${receiptMarks(r)}`);
+}
+
+/** A receipt's warnings: it ran nothing, or it ran out of time. */
+function receiptMarks(r) {
+  const empty = (r.ran?.tests ?? 0) === 0 && (r.ran?.typecheck ?? 0) === 0;
+  return `${empty ? " [ran nothing]" : ""}${r.timedOut || r.outcome === "unknown" ? " [timed out]" : ""}`;
 }
 
 /** Every turn every agent recorded under DATA/usage. */
@@ -1005,10 +1095,38 @@ function lessonExport(flags, kind, root, args) {
   return out(flags, result, (x) => `Wrote ${x.path}${flags.open ? " and opened it" : ""}.`);
 }
 
+/** One test-integrity finding as one line: `[TI-1] rule in file:line: detail`. */
+const findingLine = (f) => `[${f.id}] ${f.rule} in ${f.file}${f.line ? `:${f.line}` : ""}: ${f.detail}`;
+
+/** One amber flag per finding, skipping any the board already carries with the same code and text. */
+function postIntegrityFlags(root, task, findings, receipt) {
+  const posted = T.board(root, task.id, { kinds: ["flag"] });
+  for (const f of findings) {
+    const text = findingLine(f);
+    if (posted.some((e) => e.code === f.id && e.text === text)) continue;
+    T.post(root, task.id, { kind: "flag", text, code: f.id, step: receipt.step, from: receipt.from });
+  }
+}
+
+/** The findings a review must clear: the newest receipt's, else a fresh scan of the task's tree. */
+function integrityFindingsOf(task, check, cwd) {
+  if (Array.isArray(check?.integrityFindings)) return check.integrityFindings;
+  return task.git && cwd ? scanRepoIntegrity(cwd, task.base || "HEAD").findings : [];
+}
+
+/** The review sections for test-integrity findings and base-branch test failures. */
+function integritySections(task, findings) {
+  const base = task.goal?.baseTestFailures ?? [];
+  return [
+    findings.length ? `### Test integrity findings (must address each by ID)\n${findings.map((f) => `- ${findingLine(f)}`).join("\n")}` : "",
+    base.length ? `### Base-branch test failures (must address each by name)\n${base.map((b) => `- ${b.file}: ${b.test}${b.detail ? ` — ${b.detail}` : ""}`).join("\n")}` : "",
+  ];
+}
+
 /** What a review needs before it reads code: the acceptance criteria, the reports, the receipts and the risk. */
 async function reviewContext(root, task, cwd) {
   const { qaRiskBrief, unreadRisk } = await import("./classifier/qa-risk.mjs");
-  const criteria = task.plan ? mdSection(readText(join(store(root, "plans", task.plan, "plan.md")), ""), "Acceptance criteria") : "";
+  const criteria = task.acceptance?.criteria?.length ? "" : task.plan ? mdSection(readText(join(store(root, "plans", task.plan, "plan.md")), ""), "Acceptance criteria") : "";
   const reports = [
     ...task.steps.filter((s) => s.report).map((s) => `- step ${s.n}: ${s.report.file} — ${s.report.summary}`),
     ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file && !task.steps.some((s) => s.report?.file === e.file)).map((e) => `- board #${e.n}: ${e.file} — ${e.text}`),
@@ -1016,14 +1134,72 @@ async function reviewContext(root, task, cwd) {
   const hash = changeHash(cwd);
   const risk = task.qa ? qaRiskBrief(task.qa) : `${qaRiskBrief(unreadRisk("this task was not classified with bh classify qa-risk"))}\nThis task was not classified: the engine set a full MEDIUM review.`;
   const previous = (task.gates ?? []).at(-1);
+  const files = [...task.steps.filter((s) => s.report?.file).map((s) => s.report), ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file)];
+  const reportFiles = [...new Set(files.map((f) => f.file))].map((file) => ({ file }));
+  const claims = unreceiptedVerificationLines(root, task, reportFiles, T.checks(root, task.id), hash);
   return [
     "## What the engine checked and found",
     criteria ? `### Acceptance criteria\n${criteria}` : "",
+    ...acceptanceSections(task),
     reports.length ? `### Reports on the task\n${reports.join("\n")}` : "",
+    claims.length ? `### Verification claims\nA line marked [unreceipted] has no passing check receipt on this tree: re-run it before you rely on it.\n${claims.map((l) => `- ${l}`).join("\n")}` : "",
     `### Check receipts\nThe tree this review reads hashes to ${hash}. A receipt whose diff hash equals it is proof the check ran on this code: cite it, do not re-run. Re-run anything else you rely on.\n${lastReceipts(T.checks(root, task.id)).join("\n") || "No bh check receipt yet: run bh check yourself."}`,
+    ...integritySections(task, integrityFindingsOf(task, T.checks(root, task.id).at(-1), cwd)),
     risk,
     previous ? `### The previous round\nRound ${previous.round} ended ${previous.verdict}: ${previous.file}. Check each finding there first and say which are addressed.` : "",
   ].filter(Boolean).join("\n\n");
+}
+
+/** Frozen acceptance criteria: the ones QA must name by ID, and the ones the engine runs at resolve. */
+function acceptanceSections(task) {
+  const all = task.acceptance?.criteria ?? [];
+  const line = (c) => `- [${c.id}] ${c.kind === "qa" ? "" : `[${c.kind}] `}${c.text}${c.required === false ? " (optional)" : ""}`;
+  const qa = all.filter((c) => c.kind === "qa");
+  const run = all.filter((c) => c.kind !== "qa");
+  return [
+    qa.length ? `### Acceptance criteria (name each ID in your gate report)\n${qa.map(line).join("\n")}` : "",
+    run.length ? `### Acceptance criteria the engine verifies at bh task resolve\n${run.map(line).join("\n")}` : "",
+  ];
+}
+
+/** A report's latest check receipt (this child's step, else the step, else the task's) and the tree it reports on. */
+function reportReceipt(root, id, step, from) {
+  const task = T.loadTask(root, id);
+  const child = W.childWorktree(task, process.cwd());
+  const cwd = child ? child.path : W.taskCwd(task, root);
+  const diff = task.git || exists(join(cwd, ".git")) ? changeHash(cwd) : null;
+  const checks = T.checks(root, id);
+  const latest = checks.findLast((r) => r.step === step && r.from === from) ?? checks.findLast((r) => r.step === step) ?? checks.at(-1) ?? null;
+  return { latest, diff };
+}
+
+/** The receipt a report carries: enough to judge it, not the whole run. */
+const compactReceipt = (r) => (r ? { at: r.at, exit: r.exit, outcome: r.outcome ?? (r.exit === 0 ? "pass" : "fail"), timedOut: Boolean(r.timedOut), head: r.head ?? null, diff: r.diff ?? null } : null);
+
+/** Why a "done" report is not backed by a passing check on this tree, else "". */
+function dishonestDone(latest, diff) {
+  if (!latest) return "no check receipt recorded";
+  if (latest.timedOut || latest.outcome === "unknown") return "latest check timed out (outcome unknown)";
+  if (Number(latest.exit) !== 0) return `latest check failed (exit ${latest.exit})`;
+  if (diff && latest.diff && latest.diff !== diff) return "latest check ran on another tree";
+  return "";
+}
+
+/** A passing receipt that ran on the tree hashing to `hash` (any tree when hash is empty). */
+const passedOn = (r, hash) => Number(r.exit) === 0 && !r.timedOut && r.outcome !== "unknown" && (!hash || r.diff === hash);
+
+/** Whether a Verification line is backed by a passing check receipt on this tree. */
+function receipted(line, checks, hash) {
+  const low = line.toLowerCase();
+  const names = (r) => [r.fallback, r.command].some((c) => c && low.includes(String(c).toLowerCase()));
+  const backs = (r) => (low.includes("bh check") && passedOn(r, hash)) || (names(r) && passedOn(r, hash) && r.diff === hash);
+  return checks.some(backs);
+}
+
+/** Every report's Verification lines, each unreceipted one marked `[unreceipted]`. */
+function unreceiptedVerificationLines(root, task, reportsList, checks, currentHash) {
+  const lines = reportsList.flatMap(({ file }) => mdSection(T.readTaskFile(root, task, file), "Verification").split("\n"));
+  return lines.map((l) => l.trim().replace(/^[-*]\s+/, "")).filter(Boolean).map((l) => (receipted(l, checks, currentHash) ? l : `${l} [unreceipted]`));
 }
 
 // ── Thread commits, the resolution receipt gate, shipping and the doctor ─────────────────
@@ -1057,7 +1233,7 @@ function commitThread(root, id, flags) {
   const cwd = W.taskCwd(task, root);
   const branch = threadBranch(task, cwd);
   const files = stageThread(cwd);
-  if (!files.length) throw new Error(`Nothing to commit for ${id}.`);
+  if (!files.length) return alreadyCommitted(task, cwd, branch);
   const scope = WO.checkWriteScope(files, mergedScope(root, task), (flags["allow-outside"] ?? []).map(String));
   if (!scope.ok) {
     git(cwd, ["reset", "-q"]);
@@ -1070,6 +1246,15 @@ function commitThread(root, id, flags) {
     t.commits = [...(t.commits ?? []), { sha, message: msg, files, at: now() }];
   });
   return { sha, branch, files, message: msg };
+}
+
+/** A clean tree whose HEAD is this thread's commit: the commit already landed, else nothing to commit. */
+function alreadyCommitted(task, cwd, branch) {
+  const head = git(cwd, ["rev-parse", "HEAD"]).out.trim();
+  const ours = head && (head === task.commits?.at(-1)?.sha || git(cwd, ["log", "-1", "--pretty=%B"]).out.includes(`Thread: ${task.id}`));
+  if (!ours) throw new Error(`Nothing to commit for ${task.id}.`);
+  const last = task.commits?.findLast((c) => c.sha === head) ?? task.commits?.at(-1);
+  return { sha: head, branch, files: last?.files ?? [], message: last?.message ?? git(cwd, ["log", "-1", "--pretty=%s"]).out.trim(), alreadyCommitted: true };
 }
 
 /** `--summary-file <path>` or `-` (stdin): { text, error }; no flag is an empty summary. */
@@ -1101,8 +1286,17 @@ function stepsGate(task, milestone = null) {
 /** `bh check`'s hash of a clean tree at `head` (changeHash with no diff and no untracked file). */
 const cleanHeadHash = (head) => createHash("sha1").update(`${head}\n`).digest("hex");
 
-function checkGate(task, head, check) {
+/** A receipt that ran no test and no typecheck while the diff touches code: it proved nothing. */
+function emptyOnCode(task, check, cwd) {
+  if (!task.git || !cwd || !check.ran) return false;
+  if (Number(check.ran.tests ?? 0) !== 0 || Number(check.ran.typecheck ?? 0) !== 0) return false;
+  return changes(cwd, task.base).files.some((f) => !f.startsWith(".bot-herdr/") && fileKind(f) === "code");
+}
+
+function checkGate(task, head, check, cwd) {
   if (!check) return "Check: no bh check receipt yet; run bh check.";
+  if (check.timedOut || check.outcome === "unknown") return "Check: the latest bh check timed out (outcome unknown); re-run bh check.";
+  if (emptyOnCode(task, check, cwd)) return "Check: the latest bh check ran 0 tests and 0 typecheck on a diff that touches code; run tests and bh check again.";
   if (Number(check.exit) !== 0) return `Check: the latest bh check failed (exit ${check.exit}).`;
   if (!task.git) return "";
   if (!head) return "Check: the thread's HEAD could not be read.";
@@ -1119,13 +1313,25 @@ async function qaLevel(task, cwd) {
   return String(risk?.risk ?? "medium").toLowerCase();
 }
 
-function qaGate(level, head, gate) {
+function qaGate(level, head, gate, milestone = null) {
   if (level === "none" || level === "low") return "";
   if (!gate) return `QA: qa-risk is ${level}, so a QA agent's PASS gate on HEAD is needed (bh gate).`;
   if (gate.verdict !== "PASS") return `QA: the newest gate is ${gate.verdict}, not PASS.`;
   const byQa = gate.role != null ? gate.role === "qa" : G.isIndependentQaName(gate.from); // a legacy gate has no role
   if (!byQa) return `QA: the newest PASS gate is from ${gate.from ?? "someone"}, not a QA agent.`;
+  if (milestone == null && gate.milestone != null) return `QA: the newest PASS gate is scoped to milestone ${gate.milestone}, not the whole thread; run a final QA review.`;
+  if (milestone != null && gate.milestone != null && Number(gate.milestone) !== Number(milestone)) return `QA: the newest PASS gate is for milestone ${gate.milestone}, not milestone ${milestone}.`;
   return !head || gate.head === head ? "" : `QA: the PASS gate is on ${short(gate.head)}, not HEAD ${short(head)}; QA reviews HEAD again.`;
+}
+
+/** A QA PASS must name every test-integrity finding (its ID, or its file and rule). */
+function integrityGate(root, findings, gate, task) {
+  if (!findings.length || !gate || gate.verdict !== "PASS") return "";
+  const raw = `${gate.summary ?? ""}\n${T.readTaskFile(root, task, gate.file)}`;
+  const low = raw.toLowerCase();
+  const named = (f) => T.mentionsCode(raw, f.id) || (low.includes(String(f.file).toLowerCase()) && low.includes(String(f.rule).toLowerCase()));
+  const missing = findings.filter((f) => !named(f));
+  return missing.length ? "Integrity: QA PASS report must name each test-integrity finding with its reason: " + missing.map((f) => `${f.id} (${f.rule} in ${f.file})`).join(", ") : "";
 }
 
 function summaryGate({ text, error }) {
@@ -1143,6 +1349,17 @@ function cleanGate(task, cwd) {
   return dirty.length ? `Clean worktree: uncommitted ${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? " …" : ""}; bh task commit first.` : "";
 }
 
+/** A verified finite Goal's final milestone (or whole-thread resolve) still requires fresh frozen-contract PASS receipts. */
+function goalContractGate(root, task, cwd, milestone = null) {
+  if (!WT.isGoalThread(task) || !hasGoalContract(task) || isIntermediateMilestone(task, milestone)) return "";
+  try {
+    assertGoalContractPass(root, task, cwd);
+    return "";
+  } catch (e) {
+    return `Goal contract: ${e.message}`;
+  }
+}
+
 /**
  * Every gate of `bh task resolve` (and of `bh goal milestone ready`, with `milestone` scoping gate 1
  * to its steps), each failure kept: { head, summary, check, gate, failures }.
@@ -1153,9 +1370,50 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   const summary = readSummary(flags);
   const check = T.checks(root, task.id).at(-1) ?? null;
   const gate = (task.gates ?? []).at(-1) ?? null;
-  const level = await qaLevel(task, cwd);
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check), qaGate(level, head, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const findings = integrityFindingsOf(task, check, cwd);
+  const saved = await qaLevel(task, cwd);
+  // Integrity findings make a QA PASS mandatory whatever the task's risk.
+  // So do frozen prose/[qa] acceptance criteria: only a QA report can name them.
+  const needsQa = findings.length || task.acceptance?.criteria?.some((c) => c.required !== false && c.kind === "qa");
+  const level = needsQa && (saved === "none" || saved === "low") ? "medium" : saved;
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate, milestone), integrityGate(root, findings, gate, task), ...acceptanceGate(root, task, cwd, check, gate), goalContractGate(root, task, cwd, milestone), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
+}
+
+/** The text of a gate's summary and report file, lowercased; "" when unreadable. */
+function gateText(root, gate, task) {
+  return `${gate.summary ?? ""}\n${T.readTaskFile(root, task, gate?.file)}`.toLowerCase();
+}
+
+/** One frozen acceptance criterion's failure, else "". */
+function acceptanceFailure(root, c, { task, cwd, check, gate }) {
+  const tag = `Acceptance: criterion ${c.id}`;
+  if (c.kind === "check") return check && Number(check.exit) === 0 && !check.timedOut && check.outcome !== "unknown" ? "" : `${tag} ([check]) failed: latest bh check is not passing.`;
+  if (c.kind === "file") {
+    const abs = resolve(cwd, c.path || "");
+    if (!G.insideRepo(cwd, abs)) return `${tag} ([file]) path escapes the repository: ${c.path}`;
+    return exists(abs) ? "" : `${tag} ([file]) missing: ${c.path}`;
+  }
+  if (c.kind === "command") return commandFailure(cwd, c, tag);
+  if (!gate || gate.verdict !== "PASS") return ""; // qaGate already reports the missing QA PASS
+  return new RegExp(`\\b${String(c.id).toLowerCase()}\\b`).test(gateText(root, gate, task)) ? "" : `Acceptance: QA PASS report must name criterion ${c.id}: ${c.text}`;
+}
+
+function commandFailure(cwd, c, tag) {
+  try {
+    const res = G.defaultRunCommand(cwd, c.command);
+    return G.matchExpect(res, c.expect) ? "" : `${tag} ([command] ${c.command}) failed: expected ${c.expect}, got exit ${res.exit}${res.out ? `: ${tail(res.out, 3)}` : ""}`;
+  } catch (e) {
+    return `${tag} ([command] ${c.command}) failed: ${e.message}`;
+  }
+}
+
+/** The frozen acceptance criteria of a plain task, verified from task.json (never the live plan.md). */
+function acceptanceGate(root, task, cwd, check, gate) {
+  const frozen = task.acceptance;
+  if (!frozen?.criteria?.length) return [];
+  if (frozen.digest && P.acceptanceDigest(frozen.criteria) !== frozen.digest) return ["Acceptance: frozen acceptance criteria digest mismatch."];
+  return frozen.criteria.filter((c) => c.required !== false).map((c) => acceptanceFailure(root, c, { task, cwd, check, gate })).filter(Boolean);
 }
 
 /** The resolution receipt `bh ship` reads; a Goal milestone's names its number. */
@@ -1230,8 +1488,28 @@ function assertGoalContractPass(root, task, cwd) {
   }
 }
 
+/** Validates `--milestone <n>` for `bh gate` and returns the milestone number or null. */
+function gateMilestoneFlag(task, raw) {
+  if (raw === undefined) return null;
+  if (Array.isArray(raw) && raw.length > 1) throw new UsageError("bh gate accepts at most one --milestone <n>.");
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  const n = typeof v === "boolean" ? NaN : Number(v);
+  if (!Number.isInteger(n) || n < 1) throw new UsageError("bh gate --milestone takes a positive integer.");
+  if (!WT.isGoalThread(task)) throw new Error(`${task.id} is not a Goal: --milestone applies only to Goals.`);
+  const m = milestoneAt(task, n);
+  if (m.status !== "active" && m.status !== "pending") throw new Error(`Milestone ${n} is ${m.status}: cannot gate a ${m.status} milestone.`);
+  return n;
+}
+
+/** Whether gating `milestone` is an intermediate milestone of a Goal (another open milestone remains, or perpetual). */
+function isIntermediateMilestone(task, milestone) {
+  if (milestone == null) return false;
+  const milestones = WT.normalizeThread(task).goal.milestones;
+  return task.goal?.type === "perpetual" || milestones.some((m) => m.n !== milestone && m.status !== "shipped" && m.status !== "skipped");
+}
+
 /** Enforces Goal QA gate rules: live worktree, independent QA reviewer, and frozen contract receipts when present. */
-function assertGoalGatePass(root, task, cwd, from) {
+function assertGoalGatePass(root, task, cwd, from, { milestone = null } = {}) {
   const missing = W.missingWorktree(task);
   if (missing) throw new Error(missing);
   if (process.env.BH_AGENT && !G.isIndependentQaName(process.env.BH_AGENT)) {
@@ -1240,7 +1518,7 @@ function assertGoalGatePass(root, task, cwd, from) {
   if (from && !G.isIndependentQaName(from)) {
     throw new Error(`Goal ${task.id}: only an independent QA reviewer may record a PASS gate (not ${from}).`);
   }
-  if (hasGoalContract(task)) assertGoalContractPass(root, task, cwd);
+  if (hasGoalContract(task) && !isIntermediateMilestone(task, milestone)) assertGoalContractPass(root, task, cwd);
 }
 
 async function main(argv) {
@@ -1370,7 +1648,7 @@ async function main(argv) {
       if (sub === "commit") {
         refuseFor(["child", "panel", "review"], "bh task commit");
         refuseWrongThread(id, "bh task commit");
-        return out(flags, commitThread(root, id, flags), (x) => `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`);
+        return out(flags, commitThread(root, id, flags), (x) => (x.alreadyCommitted ? `Already committed ${short(x.sha)} on ${x.branch}: ${x.message}` : `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`));
       }
       if (sub === "archive" || sub === "unarchive") {
         const task = T.updateTask(root, id, (t) => {
@@ -1391,8 +1669,8 @@ async function main(argv) {
       if (sub === "post") {
         refuseWrongThread(id, "bh board post");
         const [kind, ...words] = args.slice(1);
-        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null });
-        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}.`);
+        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null });
+        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}.`);
       }
       const kinds = flags.kinds ? String(flags.kinds).split(",") : null;
       return out(flags, T.board(root, id, { kinds, since: Number(flags.since ?? 0) }), (l) => l.map(T.boardLine).join("\n") || "The board is empty.");
@@ -1404,10 +1682,11 @@ async function main(argv) {
       const summary = need(args.join(" "), 'bh gate <task> --verdict V --file <report> "<summary>"');
       const file = need(typeof flags.file === "string" ? flags.file : "", "bh gate <task> --file <report>");
       const task = T.loadTask(root, id);
+      const milestone = gateMilestoneFlag(task, flags.milestone);
       const cwd = W.taskCwd(task, root);
       const from = flags.from ?? actor();
       const goalContract = WT.isGoalThread(task) && hasGoalContract(task);
-      if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from);
+      if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from, { milestone });
       const tree = goalContract ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
       // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
       const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
@@ -1415,11 +1694,11 @@ async function main(argv) {
       const agentRun = Boolean(process.env.BH_AGENT || process.env.BH_ROLE);
       const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
       const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
-      const gate = T.recordGate(root, id, { verdict, round: flags.round ? Number(flags.round) : null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
+      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null, milestone });
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
       let escalated = null;
-      if (maxQaRounds > 0 && gate.round > maxQaRounds) {
+      if (verdict === "CHANGES_REQUIRED" && maxQaRounds > 0 && gate.round > maxQaRounds) {
         escalated = `QA round ${gate.round} is past the ${maxQaRounds} rounds the guardrails allow: this needs the user's decision.`;
         T.post(root, id, { kind: "note", text: escalated, from, to: null });
       }
@@ -1427,11 +1706,18 @@ async function main(argv) {
     }
 
     case "report": {
-      const id = need(sub, 'bh report <task> [--step <n>] --file <path> "<summary>"');
+      const id = need(sub, 'bh report <task> [--step <n>] [--status done|partial|blocked|unknown] --file <path> "<summary>"');
       const summary = need(args.join(" "), 'bh report <task> [--step <n>] --file <path> "<summary>"');
       const file = need(typeof flags.file === "string" ? flags.file : "", 'bh report <task> --file <path> "<summary>"');
       const step = flags.step === undefined ? null : Number(flags.step);
-      const entry = T.report(root, id, { step, file, summary, from: flags.from ?? actor(), to: flags.to ?? (process.env.BH_PARENT || null) });
+      const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
+      if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
+      const from = flags.from ?? actor();
+      const { latest, diff } = reportReceipt(root, id, step, from);
+      const beforeCount = T.board(root, id).length;
+      const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
+      if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
       return out(flags, entry, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}`);
     }
 
@@ -1905,25 +2191,39 @@ async function main(argv) {
       const child = task ? W.childWorktree(task, process.cwd()) : null;
       const cwd = child ? child.path : W.taskCwd(task, root);
       const base = flags.base ?? child?.base ?? task?.base ?? null;
-      const { lint, targeted, full, command, ran, counts, anything, exit } = runChecks(cwd, base);
-      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, fallback: command || null, exit };
+      const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
+      const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
+      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
+      const t0 = Date.now();
+      const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
+      durations.integrityMs = Date.now() - t0;
+      durations.totalMs += durations.integrityMs;
+      receipt.integrityFindings = integrity.findings;
+      const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
+      if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
+      const exit = receipt.exit;
+      const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
+      receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
       if (task) T.recordCheck(root, task.id, receipt);
-      if (exit !== 0 && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
+      if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
+      if (exit !== 0 && !timedOut && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
       if (flags.json) {
         console.log(JSON.stringify(receipt, null, 2));
         process.exit(exit);
       }
-      console.log("## Lint and typecheck (check_changed)");
-      console.log(lint.report ?? "");
-      console.log("\n## Tests for what changed (run_changed_tests)");
-      console.log(targeted.report ?? "");
-      if (full) console.log(`\nNo targeted test covered the change: ran the full suite (${command})\n${tail(full.out, 40)}`);
+      const red = exit !== 0 && !timedOut;
+      if (!red) printCheckReports(lint, targeted);
+      if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
+      if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+      if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
       if (!anything) {
         console.log("\nNO CHECKS: nothing could verify these files");
         process.exit(0);
       }
       console.log(`\n${ranLine(ran, full)}`);
-      console.log(verdictLine(exit, ran, counts, lint));
+      console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
+      if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
+      if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
       process.exit(exit);
     }
 

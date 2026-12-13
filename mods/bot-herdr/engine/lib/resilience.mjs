@@ -334,6 +334,7 @@ function thrashOf(root, taskId, maxStepRetries) {
   const receipts = T.checks(root, taskId);
   const tail = [];
   for (let i = receipts.length - 1; i >= 0; i--) {
+    if (receipts[i]?.outcome === "unknown" || receipts[i]?.timedOut) continue; // a timeout is unknown, not a failure
     if (Number(receipts[i]?.exit ?? 0) === 0) break; // a pass ends the run
     tail.push(receipts[i]);
   }
