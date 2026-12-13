@@ -26,6 +26,7 @@ import * as knowledge from "./knowledge.mjs";
 import { HEADLESS, agentUser, asRoot, headless, interactive, launch, turn } from "./runner.mjs";
 import { classifyFailure } from "./failures.mjs";
 import { cooldownKey, dirtyTreeHandoff, fallbackPlan, isCooledDown, pickFallback, readCooldowns, recordCooldown, recordFailover, resilienceConfig } from "./resilience.mjs";
+import { earliestChainResetAt, scheduleQuotaRetry } from "./quota-retry.mjs";
 import * as Q from "./ask.mjs";
 import * as W from "./workspace.mjs";
 import { contextWindowFor, isGoalThread } from "./workthread.mjs";
@@ -700,15 +701,21 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   }
 
   /** A clean stop when no fallback is left: it says what ran out and when it is back. */
-  function held(r, failure, skipped = []) {
-    const when = failure.resetAt ? ` It is back at ${String(failure.resetAt).replace("T", " ").replace(/\.\d+Z$/, " UTC")}.` : "";
+  function held(r, failure, skipped = [], retry = null) {
+    const fmt = (isoAt) => String(isoAt).replace("T", " ").replace(/\.\d+Z$/, " UTC");
+    const when = failure.resetAt ? ` It is back at ${fmt(failure.resetAt)}.` : "";
     const why = skipped.length
       ? ` No fallback is left: ${skipped.map((s) => `${s.harness}${s.model ? ` ${s.model}` : ""} (${s.reason})`).join("; ")}.`
       : " No fallback is configured.";
-    const note = `**Held — ${failure.reason}.**${when}${why} The work in the worktree is untouched; the next turn after the reset continues from it.`;
+    const retryNote = retry?.scheduled && retry.entry?.wakeAt
+      ? ` Auto-retry scheduled for ${fmt(retry.entry.wakeAt)}.`
+      : retry?.capped
+        ? ` Auto-retry paused after ${retry.attemptsWithoutProgress} consecutive retries without progress.`
+        : "";
+    const note = `**Held — ${failure.reason}.**${when}${why}${retryNote} The work in the worktree is untouched; the next turn after the reset continues from it.`;
     if (task) {
       try {
-        T.post(root, task, { kind: "note", text: `Held: ${failure.reason}.${when}`, from: who });
+        T.post(root, task, { kind: "note", text: `Held: ${failure.reason}.${when}${retryNote}`, from: who });
       } catch {}
     }
     return { ...r, error: null, cancelled: false, text: note };
@@ -885,6 +892,8 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     const boardCountAtStart = task ? (T.board(root, task).at(-1)?.n ?? 0) : 0;
     const isHeadlessChild = mode === "child" && effectiveRole === "child" && Boolean(task);
     ({ agent, known } = current());
+    const primary = { harness: agent.harness, model: agent.model };
+    const agentFallbacks = Array.isArray(agent.fallbacks) ? agent.fallbacks : [];
     agent = team.withAllowlist(agent, skillEntry());
     if (!headless(agent.harness)) {
       say(`${RED}${agent.harness} has no headless mode here. Type /cli to open it.${OFF}`);
@@ -954,10 +963,21 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       }
 
       recordCooldown({ harness: agent.harness, model: agent.model, kind: failure.kind, reason: failure.reason, until: failure.resetAt });
-      const plan = hops >= maxHops ? null : pickFallback({ agent, current: here(), config, known, cooldowns: readCooldowns(), visited });
+      const cooldowns = readCooldowns();
+      const plan = hops >= maxHops ? null : pickFallback({ agent, current: here(), config, known, cooldowns, visited });
       if (!plan) {
-        const skipped = hops >= maxHops ? [] : (fallbackPlan({ agent, current: here(), config, known, cooldowns: readCooldowns(), visited })?.skipped ?? []);
-        finish(held(r, failure, skipped), text, notes);
+        const skipped = hops >= maxHops ? [] : (fallbackPlan({ agent, current: here(), config, known, cooldowns, visited })?.skipped ?? []);
+        let retry = null;
+        if (effectiveThread && effectiveThread !== "main") {
+          const { earliestResetAtMs } = earliestChainResetAt({
+            primary,
+            fallbacks: [...agentFallbacks, ...(config.fallbacks ?? [])],
+            cooldowns,
+            fallbackResetAt: failure.resetAt ?? null,
+          });
+          retry = scheduleQuotaRetry(root, effectiveThread, { resetAtMs: earliestResetAtMs, reason: failure.reason });
+        }
+        finish(held(r, failure, skipped, retry), text, notes);
         stopIfAsked();
         return { asked: false, cancelled: false, error: null, held: true, resetAt: failure.resetAt ?? null };
       }

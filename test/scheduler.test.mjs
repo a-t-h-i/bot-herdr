@@ -21,6 +21,7 @@ writeFileSync(join(DATA, "config.json"), JSON.stringify({ agents: { access: "sta
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const SCH = await lib("lib/scheduler.mjs");
+const QR = await lib("lib/quota-retry.mjs");
 const SHIP = await lib("lib/ship.mjs");
 const T = await lib("lib/tasks.mjs");
 const TH = await lib("lib/thread.mjs");
@@ -326,4 +327,44 @@ test("an exited lead terminal is treated as dead by wakeThread and mid-cycle sch
   assert.deepEqual(report.woke.map((w) => [w.id, w.cycle]), [[g.id, 2]]);
   assert.equal(sched.runs().length, 1);
   assert.equal(sched.calls.some((c) => c[0] === "send"), false);
+});
+
+test("quota-reset auto-retry via scheduler.tick: fires once from handover, deletes entry, and skips stale threads", async () => {
+  const dir = project();
+  const task = T.newTask(dir, { request: "Resume after quota", steps: ["One"] });
+  const runningGoal = goal(dir, { state: "running", cycle: 1 });
+  const pausedTask = T.newTask(dir, { request: "Paused" });
+  T.updateTask(dir, pausedTask.id, (t) => T.setStatus(t, "paused"));
+  const doneTask = T.newTask(dir, { request: "Done" });
+  T.updateTask(dir, doneTask.id, (t) => T.setStatus(t, "done"));
+  const archivedTask = T.newTask(dir, { request: "Archived" });
+  T.updateTask(dir, archivedTask.id, (t) => void (t.archived = true));
+  const breakerGoal = goal(dir, { state: "running", cycle: 1 });
+
+  for (const id of [task.id, runningGoal.id, pausedTask.id, doneTask.id, archivedTask.id, breakerGoal.id]) {
+    QR.scheduleQuotaRetry(dir, id, { resetAtMs: T0 + 5 * MIN, nowMs: T0 });
+  }
+
+  // Before wakeAt (T0 + 6m): nothing fires and entries stay pending.
+  const before = fakeHc();
+  const early = await tick(dir, before.hc, T0 + 5 * MIN, { openQuestions: [{ id: "q1", thread: breakerGoal.id }] });
+  assert.equal(early.quotaRetries.length, 0);
+  assert.ok(QR.readQuotaRetries(dir).pending[task.id]);
+
+  // At wakeAt (T0 + 6m): fires due eligible retries once via handover and deletes all due entries.
+  const dueHc = fakeHc();
+  const due = await tick(dir, dueHc.hc, T0 + 6 * MIN, { openQuestions: [{ id: "q1", thread: breakerGoal.id }] });
+  assert.deepEqual(due.quotaRetries.map((r) => r.threadId).sort(), [runningGoal.id, task.id].sort());
+  assert.equal(due.woke.length, 0, "Goal woken by quota retry is not double-woken by considerGoal in the same tick");
+  assert.equal(dueHc.runs().length, 2);
+  for (const runCall of dueHc.runs()) {
+    assert.match(runCall.at(-1), /\[quota-retry\] Quota cooldown elapsed; continue from handover\./);
+  }
+  assert.deepEqual(QR.readQuotaRetries(dir).pending, {}, "fired and skipped entries are deleted immediately");
+
+  // Second tick 30s later must not refire.
+  const afterHc = fakeHc([{ address: "t-lead", name: TH.leadName(runningGoal.id), state: "working", labels: { "bot-herdr.thread": runningGoal.id, "bot-herdr.role": "sub" } }]);
+  const second = await tick(dir, afterHc.hc, T0 + 6 * MIN + 30_000, { openQuestions: [{ id: "q1", thread: breakerGoal.id }] });
+  assert.equal(second.quotaRetries.length, 0);
+  assert.equal(afterHc.runs().length, 0);
 });

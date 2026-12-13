@@ -11,6 +11,7 @@ import { fileKey } from "./agent.mjs";
 import { DATA, UsageError, appendJsonl, bodyText, exists, listDir, myAddress, need, now, readJson, readJsonl, readText, store } from "./core.mjs";
 import { convoFile, readTurns } from "./convo.mjs";
 import { buildHandover, cleanupThreadHandovers } from "./handover.mjs";
+import { cancelQuotaRetry } from "./quota-retry.mjs";
 import * as Q from "./ask.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
@@ -800,6 +801,7 @@ export function runThreadCli({ root, sub, args, flags, out }) {
   if (command === "wake") {
     const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--json]');
     const message = typeof flags.message === "string" ? flags.message : "";
+    cancelQuotaRetry(root, id);
     const woke = wakeThread(root, id, { message });
     return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
   }

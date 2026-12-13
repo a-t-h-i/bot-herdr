@@ -11,6 +11,7 @@ import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } f
 import { canonicalProjectDir } from "./ask.mjs";
 import * as convo from "./convo.mjs";
 import { cleanupThreadHandovers } from "./handover.mjs";
+import { cancelQuotaRetry } from "./quota-retry.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
@@ -476,6 +477,7 @@ export function archiveGoal(root, id, { hc = team.hc } = {}) {
     if (t.status === "active") T.setStatus(t, "paused");
   });
   cleanupThreadHandovers(root, id);
+  cancelQuotaRetry(root, id);
   return { archived: id, rollback: head ? rollbackRef(task.id) : null, head: head || null };
 }
 

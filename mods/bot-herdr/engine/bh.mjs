@@ -22,6 +22,7 @@ import * as MX from "./lib/metrics.mjs";
 import { listHarnesses, listTools } from "./lib/tools.mjs";
 import * as W from "./lib/workspace.mjs";
 import * as RZ from "./lib/resilience.mjs";
+import { cancelAllQuotaRetries, cancelQuotaRetry } from "./lib/quota-retry.mjs";
 import * as IM from "./lib/improve.mjs";
 import * as IE from "./lib/improve-eval.mjs";
 import * as G from "./lib/goal.mjs";
@@ -357,6 +358,7 @@ function freeBrief(flags, text) {
 
 /** `bh task wake` / `bh goal wake`: the same as `bh thread wake <id>`. */
 async function wakeCli(root, id, flags) {
+  cancelQuotaRetry(root, id);
   const { wakeThread } = await import("./lib/thread.mjs");
   const woke = wakeThread(root, id, { message: typeof flags.message === "string" ? flags.message : "" });
   return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
@@ -609,7 +611,7 @@ function goalPauseResume(root, id, action, flags) {
   const task = loadGoal(root, id);
   const reason = flagText(flags, "reason");
   if (task.goal?.status !== undefined) G.setGoalState(root, id, action, { reason });
-  return T.updateTask(root, id, (t) => {
+  const saved = T.updateTask(root, id, (t) => {
     t.goal = { ...WT.normalizeThread(t).goal, ...t.goal };
     if (action === "pause") Object.assign(t.goal, { state: "paused", reason: reason || "paused", breaker: false, nextWakeAt: null });
     else Object.assign(t.goal, { state: "running", reason: null, breaker: false, consecutiveFailures: 0 });
@@ -618,11 +620,14 @@ function goalPauseResume(root, id, action, flags) {
     if (action === "resume" && t.status !== "active") T.setStatus(t, "active");
     return t;
   });
+  if (action === "pause") cancelQuotaRetry(root, saved.id);
+  return saved;
 }
 
 /** `bh goal wake <id>`: the Goal's lead hears the message (and reason), or starts from a cycle handover. */
 function goalWake(root, id, flags) {
   const task = loadGoal(root, id);
+  cancelQuotaRetry(root, task.id);
   const woke = WT.wakeThread(root, task, { reason: flagText(flags, "reason") ?? "", message: typeof flags.message === "string" ? flags.message : "", handoverKind: "cycle" });
   if (WT.normalizeThread(task).goal.state === "sleeping") {
     T.updateTask(root, id, (t) => {
@@ -1596,6 +1601,7 @@ function recordResolution(root, task, r) {
   const resolution = writeResolution(root, task, r);
   T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
   cleanupThreadHandovers(root, task.id);
+  cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: WT.isGoalThread(task) ? "goal" : "task" });
   return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
 }
@@ -1610,6 +1616,7 @@ function recordMilestone(root, task, r, n) {
     t.stage = "shipping";
     return t;
   });
+  cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: "goal", milestone: n });
   const notified = SHIP.notifyMain(root, { ...updated, title: `${updated.title} — milestone ${n}` });
   return { resolved: true, milestone: n, resolution, queued, notified };
@@ -1776,6 +1783,9 @@ async function main(argv) {
           }
           return T.setStatus(t, status);
         }, ifUpdated(flags));
+        if (task.status === "paused" || task.status === "done" || task.status === "abandoned" || task.status === "resolved") {
+          cancelQuotaRetry(root, task.id);
+        }
         if (task.status === "done" || task.status === "abandoned") {
           cleanupThreadHandovers(root, task.id);
         }
@@ -1830,12 +1840,16 @@ async function main(argv) {
           t.archived = sub === "archive";
           return t;
         }, ifUpdated(flags));
-        if (task.archived) cleanupThreadHandovers(root, task.id);
+        if (task.archived) {
+          cleanupThreadHandovers(root, task.id);
+          cancelQuotaRetry(root, task.id);
+        }
         return out(flags, task, (t) => `${t.id} ${t.archived ? "archived" : "back in the list"}.`);
       }
       if (sub === "delete") {
         const gone = T.deleteTask(root, id, ifUpdated(flags));
         cleanupThreadHandovers(root, id);
+        cancelQuotaRetry(root, id);
         return out(flags, gone, (g) => `Deleted ${g.deleted}.${g.branch ? ` Its branch ${g.branch} is kept.` : ""}`);
       }
       throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|commit|wake|archive|delete");
@@ -2686,12 +2700,14 @@ async function main(argv) {
       }
       if (sub === "reset") {
         const { cleared, failovers } = RZ.clearCooldowns(args[0] ?? null);
+        cancelAllQuotaRetries(root);
         return out(flags, { ok: true, cleared }, (x) => (x.cleared ? `Cleared ${x.cleared} cooldown${x.cleared === 1 ? "" : "s"}${failovers ? ` and ${failovers} failover${failovers === 1 ? "" : "s"}` : ""}.` : "Nothing was cooling down for that key."));
       }
       if (sub === "pause") {
         const task = guardTask(root, flags);
         need(task, "bh resilience pause [--task <id>]");
         const saved = T.updateTask(root, task.id, (t) => T.setStatus(t, "paused"));
+        cancelQuotaRetry(root, saved.id);
         return out(flags, { ok: true, id: saved.id, status: saved.status }, (x) => `${x.id} is ${x.status}.`);
       }
       throw new UsageError("bh resilience [status|save|reset|pause]");
