@@ -29,6 +29,7 @@
 - Always check Goal-ness with workthread.isGoalThread(rec) (kind or mode), never kind alone or id prefix; bh gate enforces frozen contracts only when DATA/goals/<id>.json or goal.verify/contractDigest/criteria exist.
 - Plans live as planning Tasks (stage: planning, status: backlog); plan.task is set at bh plan new, so plan.status === task (not plan.task) means started. Milestone rollback refs are refs/bot-herdr/shipped/<id>-m<n>, plus <id> on last milestone or archive.
 - Goal cycles end only via bh goal checkpoint writing .bot-herdr/threads/<id>/stop-after-turn.json (consumed only by effectiveRole === sub); wake events use scheduler.writeEvent in DATA/events/<projectHash>/ (state.json is cursors); run maybeResetDailyBudget before checkGoalBreakers.
+- Classifier API keys live in DATA/config.json under .classifier (engine/classifier/index.mjs:53); herdr-app keys.json is keybindings, not secrets.
 
 ## Standards
 - team.hc never runs hc through a shell (a brief is one argument); tests stand in for hc with a script named by BH_HC

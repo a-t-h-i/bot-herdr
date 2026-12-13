@@ -11,6 +11,7 @@
 - Give every spawned child a short descriptive kebab-case --name (max 32 chars) describing what it works on (e.g. dev-update-user-interaction, never opaque codes like dev-p3s5) and require plain-English section summaries in reports and replies.
 - bh ship runs the installed engine (~/.config/herdr-app/mods/bot-herdr); after changing ship.mjs, run the repo copy (node mods/bot-herdr/engine/bh.mjs ship) or reinstall first. A thread built on another thread's branch fails to ship once that branch is shipped and deleted: set its task.json git.from to main.
 - bh task new (default branch mode) switches the shared project folder to the new task's branch even while another task is checked out there; with a thread already active, pass --worktree, and set task.json git.from to main if it branched from another task's branch.
+- Ships made from other checkouts leave no task records in this repo's .bot-herdr/tasks, so history metrics (reverts, repeat fixes) must be computed from git (2026-12-12).
 
 ## Standards
 - gpui-kit declares no rotate or transform and .loop() takes no delay: check mods/bot-herdr/gpui-kit.d.ts (npx tsc -p mods/bot-herdr/jsconfig.json) before using a style method.
