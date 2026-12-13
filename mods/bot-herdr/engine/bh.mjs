@@ -1405,8 +1405,8 @@ async function main(argv) {
       if (sub === "post") {
         refuseWrongThread(id, "bh board post");
         const [kind, ...words] = args.slice(1);
-        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null });
-        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}.`);
+        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null });
+        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}.`);
       }
       const kinds = flags.kinds ? String(flags.kinds).split(",") : null;
       return out(flags, T.board(root, id, { kinds, since: Number(flags.since ?? 0) }), (l) => l.map(T.boardLine).join("\n") || "The board is empty.");

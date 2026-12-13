@@ -176,3 +176,9 @@ test("the audit renders every thread page and the peek, each against the M1 page
   // One Library sub-tab shows at a time: each comes under its own predecessor, never their sum.
   for (const [page, from] of [["library-knowledge", "knowledge"], ["library-learning", "learning"], ["library-issues", "issues"]]) assert.deepEqual(REPLACES[page], [from]);
 });
+
+test("Summary view keeps flag entries", () => {
+  const entries = [{ word: "flag", text: "Deny refusal" }, { word: "reply", text: "chatter" }];
+  assert.deepEqual(TV.filterConversation(entries, "summary").map((e) => e.word), ["flag"]);
+  assert.equal(TV.conversationEntry({ kind: "board", boardKind: "flag", text: "x" }, 0).word, "flag");
+});

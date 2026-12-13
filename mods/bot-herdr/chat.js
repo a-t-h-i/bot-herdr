@@ -19,13 +19,14 @@ import { openComposer } from "./composers.js";
 import { focusTarget, mayFocus, setFocusTarget } from "./focus.js";
 import { isQuiet, quietStatus, findWait, clearWait, isWakeDaemon, filterWake } from "./live.js";
 import { OUTGOING, activePage, openTerminal, openThread } from "./pages.js";
+import { collectNewFlagToasts } from "./threadview.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
   taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName, mainItems, launchTitle,
 } from "./feed.js";
 import { openFile, openLink } from "./viewer.js";
-import { bh, projectDir } from "./bh.js";
+import { bh, bhJson, projectDir } from "./bh.js";
 import { roleWord, roleTone, mentionTone, alpha } from "./indicators.js";
 import { indicatorFor, roleOf, onTurn, TURN_MS } from "./working.js";
 import { findAgent } from "./roster.js";
@@ -55,6 +56,7 @@ function agentBadge(c, name, size = CONTROL) {
 }
 
 const POLL_MS = 2500;
+const FLAGS_MS = 15000; // how often active tasks' open flags are read for toasts
 let wakeBooted = false; // `bh wake start` runs once per app session, not per Chat view
 const OUTGOING_MS = 300; // how often messages sent from other pages are picked up while Chat is hidden
 const KID_BADGES = 4; // child badges on a folded row before "+n"
@@ -191,6 +193,8 @@ export class Chat {
     this.feedCache = null; // the last items(space) built: reused while the feed and who runs where hold
     this.handle = cx.focus_handle(); // holds the keyboard while the composer is folded
     this.focusAt = 0; // the focus target (focus.js) last acted on: a newer one may put the keyboard here
+    this.seenFlags = null; // `${task}:${n}` of flags already toasted; null until the first read seeds it
+    this.flagsAt = 0;
     this.mainN = load("mainN", 0); // the last turn of Main's conversation read for launch cards
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
     this.lastPage = null;
@@ -537,6 +541,7 @@ export class Chat {
         // never triggers a bogus "finished without writing a reply" note.
         await this.readQuestions(cx);
         await this.readMain(cx);
+        await this.readFlags(now, cx);
         for (const [address, wait] of Object.entries(this.waits)) {
           const agent = live.find((a) => a.address === address);
           const status = agent?.status ?? null;
@@ -693,6 +698,22 @@ export class Chat {
       const role = entry?.role ?? findAgent(team, name)?.role ?? (/(^|[-_ ])(dev|design|qa|scout|research|planner|panel)/i.exec(name)?.[2] ?? "agent");
       return { address: a.address, name, tile: a.tile, role, status: a.status };
     });
+  }
+
+  /**
+   * Every FLAGS_MS, active tasks' open flags: one warning toast with an Open thread link per flag
+   * raised since Chat started. The first read only seeds what was already open, so it stays quiet.
+   */
+  async readFlags(now, cx) {
+    if (now - this.flagsAt < FLAGS_MS) return;
+    this.flagsAt = now;
+    const rows = await bhJson(["task", "list", "--summary"]);
+    if (!Array.isArray(rows)) return;
+    const first = this.seenFlags === null;
+    this.seenFlags ??= new Set();
+    const toasts = collectNewFlagToasts(rows, this.seenFlags);
+    if (first) return;
+    for (const t of toasts) this.composer.say(t.text, cx, "warning", { label: "Open thread", run: () => openThread(t.taskId) });
   }
 
   /** Reads new question files; a file that went (answered) drops its card; the tabs keep the count. */

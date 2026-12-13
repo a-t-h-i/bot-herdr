@@ -387,14 +387,20 @@ export function formatWorked(ms) {
   return duration(n);
 }
 
+/** A failed check is danger; a passed one with integrity findings or warnings is amber. */
+function checkTone(ev) {
+  if (/fail/i.test(String(ev?.text ?? ""))) return "danger";
+  return /integrity|warning/i.test(`${ev?.detail ?? ""} ${ev?.text ?? ""}`) ? "warning" : "success";
+}
+
 /** Tone token name for a step timeline event (`check`, `board`, `report`, `merge`). */
 export function stepEventTone(ev) {
   const kind = String(ev?.kind ?? "").toLowerCase();
-  if (kind === "check") return /fail/i.test(String(ev?.text ?? "")) ? "danger" : "success";
+  if (kind === "check") return checkTone(ev);
   if (kind === "report") return "accent";
   if (kind === "board") {
     const d = String(ev?.detail ?? "").toLowerCase();
-    if (d === "blocker" || d === "question") return "warning";
+    if (d === "blocker" || d === "question" || d === "flag") return "warning";
     if (d === "done") return "success";
     if (d === "contract" || d === "decision") return "accent";
     return "muted";

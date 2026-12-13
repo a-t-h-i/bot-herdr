@@ -4,14 +4,14 @@
 //
 // .bot-herdr/tasks/<id>/task.json, board.jsonl, reports/
 
-import { existsSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { appendJsonl, listDir, newId, now, readJson, readJsonl, store, titleFrom, withLock, writeJson } from "./core.mjs";
 import { runGit } from "./workspace.mjs";
 
 export const STATUSES = ["backlog", "active", "paused", "resolved", "done", "abandoned"];
 export const STEP_STATUSES = ["todo", "active", "done", "blocked", "skipped"];
-export const BOARD_KINDS = ["contract", "decision", "blocker", "question", "done", "note", "rejected"];
+export const BOARD_KINDS = ["contract", "decision", "blocker", "question", "done", "note", "rejected", "flag"];
 
 const dir = (root, id) => store(root, "tasks", id);
 const file = (root, id) => join(dir(root, id), "task.json");
@@ -201,7 +201,14 @@ export function taskSummary(root, task) {
     spendUsd,
     workedMs,
     latestGate: gate && { verdict: gate.verdict, round: gate.round },
+    openFlags: summaryFlags(root, task),
   };
+}
+
+/** An active task's open flags, small, for the summary rows Chat polls to raise toasts. */
+function summaryFlags(root, task) {
+  if (task.status !== "active") return [];
+  return openFlags(root, task).map((f) => ({ n: f.n, code: f.code, text: f.text, from: f.from ?? null, step: f.step ?? null }));
 }
 
 /** The lightweight rows `bh task list --summary` gives, newest first (`all`: archived ones too). */
@@ -370,17 +377,46 @@ export function worked(root, task) {
   return records.length ? taskTime(records) : (task.steps ?? []).reduce((sum, s) => sum + (s.workedMs ?? 0), 0);
 }
 
-export function post(root, id, { kind, text, from = null, to = null, step = null, file = null }) {
+export function post(root, id, { kind, text, from = null, to = null, step = null, file = null, code = null }) {
   if (!BOARD_KINDS.includes(kind)) throw new Error(`A board post is one of: ${BOARD_KINDS.join(", ")}.`);
   const path = join(dir(root, id), "board.jsonl");
   return withLock(path, () => {
     const entry = { n: board(root, id).length + 1, at: now(), kind, from, to, text: String(text ?? "").trim() };
     // A report's entry names its step (null when it has none) and its file; other kinds keep their shape.
     if (file !== null || step !== null) Object.assign(entry, { step, file });
+    // Every flag has a stable code QA's PASS report names to clear it.
+    if (kind === "flag") entry.code = code || `F-${entry.n}`;
     appendJsonl(path, entry);
     return entry;
   });
 }
+
+/** A gate report's text, empty when it cannot be read. */
+function gateText(root, gate) {
+  try {
+    return gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The PASS gate after a flag that names its code (in its summary or report), else null. */
+export function flagClearedByGate(root, flagEntry, gates) {
+  const code = String(flagEntry.code ?? `F-${flagEntry.n}`).toLowerCase();
+  const names = (g) => `${g.summary ?? ""}\n${gateText(root, g)}`.toLowerCase().includes(code);
+  return (gates ?? []).find((g) => g.verdict === "PASS" && String(g.at ?? "") >= String(flagEntry.at ?? "") && names(g)) ?? null;
+}
+
+/** Every flag on the task's board, each marked cleared or not by a later QA PASS that names it. */
+export function flagStates(root, task, entries = board(root, task.id)) {
+  return entries.filter((e) => e.kind === "flag").map((e) => {
+    const g = flagClearedByGate(root, e, task.gates);
+    return { ...e, cleared: Boolean(g), clearedBy: g?.from ?? null, clearedAt: g?.at ?? null };
+  });
+}
+
+/** The task's flags no QA PASS has cleared yet. */
+export const openFlags = (root, task, entries = board(root, task.id)) => flagStates(root, task, entries).filter((f) => !f.cleared);
 
 /** A board entry as `bh board read` prints it. */
 export const boardLine = (e) => `${e.n}. [${e.kind}]${e.from ? ` ${e.from}` : ""}${e.to ? ` → ${e.to}` : ""}: ${e.text}`;
@@ -546,16 +582,23 @@ export function usageTotals(list) {
 /** `3/4 tests`, plus `, full suite` when the check ran the whole suite. */
 function checkDetail(r) {
   const c = r.counts ?? {};
-  return `${c.total ? `${c.pass ?? 0}/${c.total}` : String(r.ran?.tests ?? 0)} tests${r.fallback ? ", full suite" : ""}`;
+  const found = r.integrityFindings?.length ?? 0;
+  return `${c.total ? `${c.pass ?? 0}/${c.total}` : String(r.ran?.tests ?? 0)} tests${r.fallback ? ", full suite" : ""}${found ? `, ${found} integrity finding(s)` : ""}`;
 }
 
 /** A report's or a merge's own board entry: each already has its event, so the entry is not shown twice. */
 const echo = (e) => e.kind === "done" && (Boolean(e.file) || String(e.text ?? "").startsWith("Merged "));
 
+/** A board entry as a timeline event; a flag carries its code and whether QA cleared it. */
+function boardEvent(e, flagMap) {
+  const ev = { at: e.at, kind: "board", text: e.text, detail: e.kind, from: e.from ?? null };
+  return e.kind === "flag" ? { ...ev, code: e.code ?? null, cleared: Boolean(flagMap?.get(e.n)?.cleared) } : ev;
+}
+
 /** Everything that happened to one step, oldest first: board posts, its report, checks and merges. */
-function stepEvents(step, entries, receipts, children) {
+function stepEvents(step, entries, receipts, children, flagMap = null) {
   const events = [
-    ...entries.filter((e) => e.step === step.n && !echo(e)).map((e) => ({ at: e.at, kind: "board", text: e.text, detail: e.kind, from: e.from ?? null })),
+    ...entries.filter((e) => e.step === step.n && !echo(e)).map((e) => boardEvent(e, flagMap)),
     ...(step.report ? [{ at: step.report.at, kind: "report", text: step.report.summary, detail: step.report.file, from: step.report.from ?? null }] : []),
     ...receipts.filter((r) => r.step === step.n).map((r) => ({ at: r.at, kind: "check", text: r.exit === 0 ? "Checks passed" : "Checks failed", detail: checkDetail(r), from: r.from ?? null })),
     ...children.filter((c) => c.step === step.n && c.state === "merged").map((c) => ({ at: c.mergedAt ?? c.at, kind: "merge", text: `Merged ${c.name}`, detail: `+${c.stat?.added ?? 0} −${c.stat?.removed ?? 0}`, from: c.agent ?? null })),
@@ -570,10 +613,12 @@ function stepEvents(step, entries, receipts, children) {
 export function taskDetail(root, task, entries = []) {
   const receipts = checks(root, task.id);
   const usage = usageOf(root, task.id);
+  const flags = flagStates(root, task, entries);
+  const flagMap = new Map(flags.map((f) => [f.n, f]));
   const open = (step) => (task.children ?? []).find((c) => c.state === "open" && c.step === step)?.name ?? null;
   const steps = task.steps.map((s) => {
     const ms = usage.length ? stepTime(usage, s.n) : (s.workedMs ?? 0);
-    return { ...s, events: stepEvents(s, entries, receipts, task.children ?? []), agentName: s.agent ?? open(s.n), timeMs: ms, elapsedMs: ms, usage: usageTotals(usage.filter((r) => r.step === s.n)) };
+    return { ...s, events: stepEvents(s, entries, receipts, task.children ?? [], flagMap), agentName: s.agent ?? open(s.n), timeMs: ms, elapsedMs: ms, usage: usageTotals(usage.filter((r) => r.step === s.n)) };
   });
   const mode = task.mode === "goal" ? "goal" : "task";
   return {
@@ -589,6 +634,8 @@ export function taskDetail(root, task, entries = []) {
     timeMs: worked(root, task),
     checks: receipts,
     allowedActions: allowedActions(task),
+    flags,
+    openFlags: flags.filter((f) => !f.cleared),
   };
 }
 
