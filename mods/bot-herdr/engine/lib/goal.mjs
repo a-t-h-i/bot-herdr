@@ -129,7 +129,7 @@ function hashFile(absPath) {
   }
 }
 
-function insideRepo(cwd, absPath) {
+export function insideRepo(cwd, absPath) {
   const rel = relative(resolve(cwd), resolve(absPath));
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
   return rel.split(sep).join("/");
@@ -620,7 +620,7 @@ export function initGoal(root, task, { criteria, maxSpendUsd = DEFAULT_MAX_SPEND
 
 // ── Criterion Evaluation & Full-Matrix Verification ──────────────────────────────────────
 
-function defaultRunCommand(cwd, command, { timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
+export function defaultRunCommand(cwd, command, { timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
   const argv = parseArgv(command);
   let [bin, ...args] = argv;
   if (bin === "bh") {
@@ -636,7 +636,7 @@ function defaultRunCommand(cwd, command, { timeoutMs = COMMAND_TIMEOUT_MS } = {}
   return { exit: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim(), ms };
 }
 
-function matchExpect(result, expect) {
+export function matchExpect(result, expect) {
   const exp = String(expect ?? "exit 0").trim();
   const exitMatch = /^exit\s+(\d+)$/i.exec(exp);
   if (exitMatch) return result.exit === Number(exitMatch[1]);

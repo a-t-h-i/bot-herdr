@@ -384,6 +384,7 @@ function plannedGoal(work, maxSpendUsd) {
  * running in place, or becomes a Goal: git isolation, the plan's steps and skills. Returns { task, isolation }.
  */
 function startPlanned(root, plan, draft, { flags, asMode, criteria }) {
+  const acceptance = asMode === "task" ? frozenAcceptance(plan) : null;
   const thread = draft ?? WT.createThread(root, { kind: "task", stage: "planning", plan: plan.id, title: plan.title, request: plan.idea, by: myAddress() });
   if (!draft) P.savePlan(root, Object.assign(plan, { task: thread.id }));
   const work ={ ...thread, title: plan.title, base: git(root, ["rev-parse", "HEAD"]).out.trim() || thread.base || null };
@@ -402,9 +403,18 @@ function startPlanned(root, plan, draft, { flags, asMode, criteria }) {
     // The plan's picks come with it; an agent the plan did not cover starts from its pins.
     t.skills = plannedSkills(plan, team.team().agents);
     T.setSteps(t, T.stepsFromMarkdown(plan.markdown));
+    if (acceptance) t.acceptance = acceptance;
     return t;
   });
   return { task, isolation };
+}
+
+/** A plain task's acceptance criteria, frozen at start (a bad [command] refuses the start), else null. */
+function frozenAcceptance(plan) {
+  const criteria = P.criteriaFromMarkdown(plan.markdown, [], { prefer: "acceptance" });
+  if (!criteria.length) return null;
+  for (const c of criteria.filter((x) => x.kind === "command")) G.parseArgv(c.command);
+  return { frozenAt: now(), plan: plan.id, digest: P.acceptanceDigest(criteria), criteria };
 }
 
 // ── bh goal: WorkThread Goals ────────────────────────────────────────────────────────────
@@ -1116,7 +1126,7 @@ function integritySections(task, findings) {
 /** What a review needs before it reads code: the acceptance criteria, the reports, the receipts and the risk. */
 async function reviewContext(root, task, cwd) {
   const { qaRiskBrief, unreadRisk } = await import("./classifier/qa-risk.mjs");
-  const criteria = task.plan ? mdSection(readText(join(store(root, "plans", task.plan, "plan.md")), ""), "Acceptance criteria") : "";
+  const criteria = task.acceptance?.criteria?.length ? "" : task.plan ? mdSection(readText(join(store(root, "plans", task.plan, "plan.md")), ""), "Acceptance criteria") : "";
   const reports = [
     ...task.steps.filter((s) => s.report).map((s) => `- step ${s.n}: ${s.report.file} — ${s.report.summary}`),
     ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file && !task.steps.some((s) => s.report?.file === e.file)).map((e) => `- board #${e.n}: ${e.file} — ${e.text}`),
@@ -1130,6 +1140,7 @@ async function reviewContext(root, task, cwd) {
   return [
     "## What the engine checked and found",
     criteria ? `### Acceptance criteria\n${criteria}` : "",
+    ...acceptanceSections(task),
     reports.length ? `### Reports on the task\n${reports.join("\n")}` : "",
     claims.length ? `### Verification claims\nA line marked [unreceipted] has no passing check receipt on this tree: re-run it before you rely on it.\n${claims.map((l) => `- ${l}`).join("\n")}` : "",
     `### Check receipts\nThe tree this review reads hashes to ${hash}. A receipt whose diff hash equals it is proof the check ran on this code: cite it, do not re-run. Re-run anything else you rely on.\n${lastReceipts(T.checks(root, task.id)).join("\n") || "No bh check receipt yet: run bh check yourself."}`,
@@ -1137,6 +1148,18 @@ async function reviewContext(root, task, cwd) {
     risk,
     previous ? `### The previous round\nRound ${previous.round} ended ${previous.verdict}: ${previous.file}. Check each finding there first and say which are addressed.` : "",
   ].filter(Boolean).join("\n\n");
+}
+
+/** Frozen acceptance criteria: the ones QA must name by ID, and the ones the engine runs at resolve. */
+function acceptanceSections(task) {
+  const all = task.acceptance?.criteria ?? [];
+  const line = (c) => `- [${c.id}] ${c.kind === "qa" ? "" : `[${c.kind}] `}${c.text}${c.required === false ? " (optional)" : ""}`;
+  const qa = all.filter((c) => c.kind === "qa");
+  const run = all.filter((c) => c.kind !== "qa");
+  return [
+    qa.length ? `### Acceptance criteria (name each ID in your gate report)\n${qa.map(line).join("\n")}` : "",
+    run.length ? `### Acceptance criteria the engine verifies at bh task resolve\n${run.map(line).join("\n")}` : "",
+  ];
 }
 
 /** A report's latest check receipt (this child's step, else the step, else the task's) and the tree it reports on. */
@@ -1342,9 +1365,53 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   const findings = integrityFindingsOf(task, check, cwd);
   const saved = await qaLevel(task, cwd);
   // Integrity findings make a QA PASS mandatory whatever the task's risk.
-  const level = findings.length && (saved === "none" || saved === "low") ? "medium" : saved;
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  // So do frozen prose/[qa] acceptance criteria: only a QA report can name them.
+  const needsQa = findings.length || task.acceptance?.criteria?.some((c) => c.required !== false && c.kind === "qa");
+  const level = needsQa && (saved === "none" || saved === "low") ? "medium" : saved;
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate), ...acceptanceGate(root, task, cwd, check, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
+}
+
+/** The text of a gate's summary and report file, lowercased; "" when unreadable. */
+function gateText(root, gate) {
+  let report = "";
+  try {
+    report = gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
+  } catch {
+    report = "";
+  }
+  return `${gate.summary ?? ""}\n${report}`.toLowerCase();
+}
+
+/** One frozen acceptance criterion's failure, else "". */
+function acceptanceFailure(root, c, { cwd, check, gate }) {
+  const tag = `Acceptance: criterion ${c.id}`;
+  if (c.kind === "check") return check && Number(check.exit) === 0 && !check.timedOut && check.outcome !== "unknown" ? "" : `${tag} ([check]) failed: latest bh check is not passing.`;
+  if (c.kind === "file") {
+    const abs = resolve(cwd, c.path || "");
+    if (!G.insideRepo(cwd, abs)) return `${tag} ([file]) path escapes the repository: ${c.path}`;
+    return exists(abs) ? "" : `${tag} ([file]) missing: ${c.path}`;
+  }
+  if (c.kind === "command") return commandFailure(cwd, c, tag);
+  if (!gate || gate.verdict !== "PASS") return ""; // qaGate already reports the missing QA PASS
+  return new RegExp(`\\b${String(c.id).toLowerCase()}\\b`).test(gateText(root, gate)) ? "" : `Acceptance: QA PASS report must name criterion ${c.id}: ${c.text}`;
+}
+
+function commandFailure(cwd, c, tag) {
+  try {
+    const res = G.defaultRunCommand(cwd, c.command);
+    return G.matchExpect(res, c.expect) ? "" : `${tag} ([command] ${c.command}) failed: expected ${c.expect}, got exit ${res.exit}${res.out ? `: ${tail(res.out, 3)}` : ""}`;
+  } catch (e) {
+    return `${tag} ([command] ${c.command}) failed: ${e.message}`;
+  }
+}
+
+/** The frozen acceptance criteria of a plain task, verified from task.json (never the live plan.md). */
+function acceptanceGate(root, task, cwd, check, gate) {
+  const frozen = task.acceptance;
+  if (!frozen?.criteria?.length) return [];
+  if (frozen.digest && P.acceptanceDigest(frozen.criteria) !== frozen.digest) return ["Acceptance: frozen acceptance criteria digest mismatch."];
+  return frozen.criteria.filter((c) => c.required !== false).map((c) => acceptanceFailure(root, c, { cwd, check, gate })).filter(Boolean);
 }
 
 /** The resolution receipt `bh ship` reads; a Goal milestone's names its number. */

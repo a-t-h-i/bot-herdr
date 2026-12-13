@@ -4,6 +4,7 @@
 //
 // .bot-herdr/plans/<id>/plan.json, plan.md, comments.json
 
+import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { listDir, newId, now, readJson, readText, store, titleFrom, writeJson, writeText } from "./core.mjs";
@@ -115,10 +116,13 @@ const stripUntrusted = (md) => String(md ?? "").replace(UNTRUSTED_ISSUE_BLOCK, "
  * to `## Acceptance criteria`). Strips `<untrusted-github-issue>` blocks first so external issue
  * text can never inject criteria. Preserves stable `c<n>` IDs across edits.
  */
-export function criteriaFromMarkdown(md, existing = []) {
+export function criteriaFromMarkdown(md, existing = [], { prefer = "done" } = {}) {
   const text = stripUntrusted(md);
-  let at = text.search(/^#{2,3}\s+Done\s+criteria\s*$/im);
-  if (at < 0) at = text.search(/^#{2,3}\s+Acceptance\s+criteria\s*$/im);
+  const done = /^#{2,3}\s+Done\s+criteria\s*$/im;
+  const acceptance = /^#{2,3}\s+Acceptance\s+criteria\s*$/im;
+  const [first, second] = prefer === "acceptance" ? [acceptance, done] : [done, acceptance];
+  let at = text.search(first);
+  if (at < 0) at = text.search(second);
   if (at < 0) return [];
   const lines = text.slice(at).split("\n").slice(1);
   const parsed = [];
@@ -142,6 +146,13 @@ export function criteriaFromMarkdown(md, existing = []) {
     used.add(id);
     return { id, ...item };
   });
+}
+
+/** SHA-256 over the canonical JSON of frozen acceptance criteria (fixed key order per criterion). */
+export function acceptanceDigest(criteria) {
+  const keys = ["id", "kind", "text", "required", "command", "expect", "path"];
+  const canon = (criteria ?? []).map((c) => keys.filter((k) => c?.[k] !== undefined).map((k) => [k, c[k]]));
+  return createHash("sha256").update(JSON.stringify(canon)).digest("hex");
 }
 
 /** A new draft: the round moves on, and the title, status and DONE criteria follow the draft's sections. */

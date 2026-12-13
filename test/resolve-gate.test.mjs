@@ -399,3 +399,113 @@ test("the skipped/count ratchet compares a check only with the last pass of its 
   assert.equal(checkWith(dir, id, wt, { total: 5, skipped: 0 }, ["--full"]).code, 1, "full ratchets against full");
   assert.equal(checkWith(dir, id, wt, { total: 10, skipped: 0 }).code, 0);
 });
+
+// ── Plain-task frozen acceptance criteria ───────────────────────────────────────────────
+
+/** Starts a plan as a plain task in its own worktree, with step 1 done. */
+async function plannedTask(dir, markdown) {
+  const P = await lib("lib/plans.mjs");
+  const made = JSON.parse(run(["plan", "new", "Ship feature", "--json"], dir).out);
+  const plan = P.loadPlan(dir, made.id);
+  P.writeDraft(plan, markdown);
+  P.savePlan(dir, plan);
+  const started = run(["plan", "task", made.id, "--worktree", "--json"], dir);
+  assert.equal(started.code, 0, started.out + started.err);
+  const task = JSON.parse(started.out);
+  run(["task", "step", task.id, "1", "done"], dir);
+  return { planId: made.id, id: task.id, wt: task.git.path, lead: { BH_ROLE: "sub", BH_THREAD: task.id }, task };
+}
+
+test("bh plan task freezes acceptance criteria, runs [check]/[file]/[command] at resolve, and requires QA PASS to name prose IDs", async () => {
+  const P = await lib("lib/plans.mjs");
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  writeFileSync(join(dir, "src", "check.mjs"), 'import { existsSync } from "node:fs";\nprocess.exit(existsSync("src/ready.flag") ? 0 : 1);\n');
+  git(dir, "add", "src/check.mjs");
+  git(dir, "commit", "-q", "-m", "add check");
+  const md = [
+    "## Status", "READY", "", "## Plan", "", "### Steps", "1. Deliver the feature", "",
+    "### Acceptance criteria",
+    "- [check] tests and lint pass",
+    "- [file] `src/feature.mjs` exists",
+    "- [command] `node src/check.mjs` -> exit 0",
+    "- User-facing copy is clear and concise",
+  ].join("\n");
+  const { planId, id, wt, lead, task } = await plannedTask(dir, md);
+  assert.equal(task.acceptance.plan, planId);
+  assert.equal(task.acceptance.digest, P.acceptanceDigest(task.acceptance.criteria));
+  assert.deepEqual(task.acceptance.criteria.map((c) => [c.id, c.kind]), [["c1", "check"], ["c2", "file"], ["c3", "command"], ["c4", "qa"]]);
+
+  // Editing plan.md after bh plan task must NOT unfreeze or alter task.acceptance.
+  const plan = P.loadPlan(dir, planId);
+  P.writeDraft(plan, "## Status\nREADY\n\n### Acceptance criteria\n- Mutated after start\n");
+  P.savePlan(dir, plan);
+  assert.deepEqual(T.loadTask(dir, id).acceptance.criteria, task.acceptance.criteria);
+
+  // QA review brief surfaces frozen c<n> IDs, never the post-start edit to plan.md.
+  const before = hcCalls().length;
+  const spawned = run(["spawn", "qa", "--review", "--task", id, "--name", "qa-r", "Review."], wt);
+  assert.equal(spawned.code, 0, spawned.out + spawned.err);
+  const brief = JSON.stringify(hcCalls().slice(before));
+  assert.match(brief, /### Acceptance criteria \(name each ID in your gate report\)/);
+  assert.match(brief, /- \[c4\] User-facing copy is clear and concise/);
+  assert.doesNotMatch(brief, /Mutated after start/);
+
+  // Low-risk task still fails resolve: QA elevated for prose c4, [check]/[file]/[command] fail.
+  T.updateTask(dir, id, (t) => {
+    t.qa = { risk: "low" };
+  });
+  const f1 = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(f1.resolved, false);
+  assert.match(f1.failures.join("\n"), /QA: qa-risk is medium/);
+  assert.match(f1.failures.join("\n"), /Acceptance: criterion c1 \(\[check\]\) failed: latest bh check is not passing\./);
+  assert.match(f1.failures.join("\n"), /Acceptance: criterion c2 \(\[file\]\) missing: src\/feature\.mjs/);
+  assert.match(f1.failures.join("\n"), /Acceptance: criterion c3 \(\[command\] node src\/check\.mjs\) failed/);
+
+  // Satisfy [check], [file] and [command], then pass QA without naming c4.
+  writeFileSync(join(wt, "src", "feature.mjs"), "export const f = 1;\n");
+  writeFileSync(join(wt, "src", "ready.flag"), "ok\n");
+  const scope = ["src/feature.mjs", "src/ready.flag"].flatMap((f) => ["--allow-outside", f]);
+  assert.equal(run(["task", "commit", id, "-m", "deliver", ...scope], wt, lead).code, 0);
+  await greenCheck(dir, id, wt);
+  const qaEnv = { BH_ROLE: "review", BH_AGENT: "qa-1" };
+  writeFileSync(join(wt, "..", "qa-miss.md"), "# QA\nLooks fine overall.\n");
+  run(["gate", id, "--verdict", "PASS", "--file", join(wt, "..", "qa-miss.md"), "ok"], wt, qaEnv);
+  const f2 = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(f2.resolved, false);
+  assert.match(f2.failures.join("\n"), /Acceptance: QA PASS report must name criterion c4: User-facing copy is clear and concise/);
+  assert.doesNotMatch(f2.failures.join("\n"), /criterion c1|criterion c2|criterion c3/);
+
+  // QA PASS report naming c4 lets resolve succeed.
+  writeFileSync(join(wt, "..", "qa-ok.md"), "# QA\n- [C4] Copy verified clear and concise.\n");
+  run(["gate", id, "--verdict", "PASS", "--file", join(wt, "..", "qa-ok.md"), "ok"], wt, qaEnv);
+  const ok = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  assert.equal(JSON.parse(ok.out).resolved, true);
+});
+
+test("plain task acceptance refuses shell operators at start, path escape and digest tampering at resolve", async () => {
+  const P = await lib("lib/plans.mjs");
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  const bad = JSON.parse(run(["plan", "new", "Bad cmd", "--json"], dir).out);
+  const pBad = P.loadPlan(dir, bad.id);
+  P.writeDraft(pBad, "## Status\nREADY\n\n### Acceptance criteria\n- [command] `echo a && echo b`\n");
+  P.savePlan(dir, pBad);
+  const refused = run(["plan", "task", bad.id, "--no-git"], dir);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.err, /Shell operators are not allowed/);
+
+  const { id, wt, lead } = await plannedTask(dir, "## Status\nREADY\n\n### Steps\n1. Step\n\n### Acceptance criteria\n- [file] `../outside.txt` exists\n");
+  await greenCheck(dir, id, wt);
+  const esc = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(esc.resolved, false);
+  assert.match(esc.failures.join("\n"), /criterion c1 \(\[file\]\) path escapes the repository/);
+
+  T.updateTask(dir, id, (t) => {
+    t.acceptance.criteria = [{ id: "c1", kind: "check", text: "tampered", required: true }];
+  });
+  const tampered = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(tampered.resolved, false);
+  assert.match(tampered.failures.join("\n"), /Acceptance: frozen acceptance criteria digest mismatch\./);
+});
