@@ -23,6 +23,7 @@ import { listHarnesses, listTools } from "./lib/tools.mjs";
 import * as W from "./lib/workspace.mjs";
 import * as RZ from "./lib/resilience.mjs";
 import * as IM from "./lib/improve.mjs";
+import * as IE from "./lib/improve-eval.mjs";
 import * as G from "./lib/goal.mjs";
 import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
@@ -162,7 +163,8 @@ Self-improvement (eval-gated; \`bh improve resume\` is the user's)
   bh improve fold [agent] [--dry-run]        dedupe and trim knowledge under the caps (the old version is archived)
   bh improve prune [--days N] [--dry-run]    fold stale knowledge + archive stale/unused/broken project scripts
   bh improve check-diff [--base R] [--target R]   the safety invariants a change must pass
-  bh improve apply --branch bh/improve-X [--title T] [--no-install]   gate it, merge it, install it
+  bh improve eval [--branch R|--target R] [--current] [--set F] [--limit N]   replay fixed eval set in throwaway worktrees
+  bh improve apply --branch bh/improve-X [--title T] [--no-install] [--eval] [--set F]   gate it, merge it, install it
   bh improve verify [--id ID] [--no-rollback]      roll back when the next window's metrics regress
   bh improve rollback [ID] [--reason R]      bh improve history [--limit N]      bh improve resume
 
@@ -280,9 +282,14 @@ const foldLine = (f) => `${f.agent}: ${f.beforeChars} → ${f.afterChars} charac
 
 /** `bh improve apply`: an applied experiment, or the rejection/rollback and the pause it left. */
 function improveLine(r) {
-  if (r.ok) return `Applied ${r.experiment.id}: ${r.experiment.title} — merged ${r.experiment.appliedCommit}${r.experiment.evals.install?.detail ? `; ${r.experiment.evals.install.detail}` : ""}.`;
+  const evalDetail = r.experiment?.evals?.evalSet?.detail || "";
+  if (r.ok) {
+    const parts = [r.experiment.evals?.install?.detail, evalDetail].filter(Boolean);
+    return `Applied ${r.experiment.id}: ${r.experiment.title} — merged ${r.experiment.appliedCommit}${parts.length ? `; ${parts.join("; ")}` : ""}.`;
+  }
   const what = r.verdict === "rollback_failed" ? "Rollback FAILED" : r.verdict === "rolled_back" ? "Rolled back" : "Rejected";
-  return `${what} ${r.experiment.id}: ${r.experiment.reason}\nSelf-improvement is paused until the user runs bh improve resume.`;
+  const extra = evalDetail && !String(r.experiment.reason ?? "").includes(evalDetail) ? `\n${evalDetail}` : "";
+  return `${what} ${r.experiment.id}: ${r.experiment.reason}${extra}\nSelf-improvement is paused until the user runs bh improve resume.`;
 }
 
 /** `bh improve verify`: whether the window after the experiment got worse, and what was done about it. */
@@ -1675,9 +1682,9 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once"]
-      // `bh goal new --on git-push,…` takes a value; elsewhere `--on` stays a bare switch (bh plan seat).
-      .filter((name) => !(cmd === "goal" && name === "on"))
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
+      // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
+      .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
   );
   const args = rest.slice(1);
 
@@ -2694,8 +2701,34 @@ async function main(argv) {
         if (!verdict.ok) process.exitCode = 1;
         return;
       }
+      if (sub === "eval") {
+        const hasRef = typeof flags.branch === "string" || typeof flags.target === "string";
+        const ref = typeof flags.branch === "string" ? flags.branch : typeof flags.target === "string" ? flags.target : "HEAD";
+        const setFile = typeof flags.set === "string" ? flags.set : null;
+        const limit = Number(flags.limit ?? 0) || 0;
+        const replay = flags.replay === true;
+        if (hasRef && flags.current === true) {
+          const current = IE.runImproveEval({ root, candidateRef: "HEAD", setFile, limit, replay });
+          const candidate = IE.runImproveEval({ root, candidateRef: ref, setFile, limit, replay });
+          const held = candidate.score >= current.score;
+          const detail = IE.formatEvalComparison(candidate, current);
+          const result = { ok: held, held, candidate, current, detail };
+          out(flags, result, (r) => `${r.detail}\n${IE.formatEvalSummary(r.candidate)}\n${IE.formatEvalSummary(r.current)}`);
+          if (!held) process.exitCode = 1;
+          return;
+        }
+        const res = IE.runImproveEval({ root, candidateRef: ref, setFile, limit, replay });
+        return out(flags, res, IE.formatEvalSummary);
+      }
       if (sub === "apply") {
-        const result = IM.applyExperiment(root, { branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install]"), title: flags.title ?? "", install: flags["no-install"] !== true, window });
+        const result = IM.applyExperiment(root, {
+          branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install] [--eval] [--set <file>]"),
+          title: flags.title ?? "",
+          install: flags["no-install"] !== true,
+          window,
+          eval: flags.eval === true || typeof flags.set === "string",
+          evalSetFile: typeof flags.set === "string" ? flags.set : null,
+        });
         out(flags, result, improveLine);
         if (!result.ok) process.exitCode = 1;
         return;
@@ -2716,7 +2749,7 @@ async function main(argv) {
         const state = IM.setPaused(root, false, null, null);
         return out(flags, { ok: true, ...state }, "Self-improvement resumed: bh improve apply runs again.");
       }
-      throw new UsageError("bh improve [analyze|fold|check-diff|apply|verify|rollback|history|resume]");
+      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|resume]");
     }
 
     case "classify": {

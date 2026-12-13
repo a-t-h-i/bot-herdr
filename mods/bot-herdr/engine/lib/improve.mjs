@@ -17,6 +17,7 @@ import { computeRegretFreeRate, longGapTurnShare, regretFreeShipRate } from "./m
 import * as S from "./scripts.mjs";
 import * as T from "./tasks.mjs";
 import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
+import { formatEvalComparison, runImproveEval } from "./improve-eval.mjs";
 import { runGit } from "./workspace.mjs";
 
 const GATE_TIMEOUT = 900000;
@@ -646,7 +647,7 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
     rollbackRef: null,
     files,
     baselineMetrics,
-    evals: { safety: null, tests: null, check: null, tsc: null, install: null },
+    evals: { safety: null, tests: null, check: null, tsc: null, evalSet: null, install: null },
     verdict: "applied",
     reason: "",
     rollbackCommit: null,
@@ -654,9 +655,24 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
   };
 }
 
-/** The four gates, in order, inside the branch's isolated worktree. The first failure stops it. */
-function runGates(root, { worktree, branch, baseCommit, files, runTests, runCheck, runTsc }) {
-  const evals = { safety: null, tests: null, check: null, tsc: null, install: null };
+function runEvalGate(root, { branch, baseCommit, eval: useEval = false, evalSet = null, evalSetFile = null, runEval = null, evalRunTask = null }) {
+  if (!useEval && typeof runEval !== "function" && typeof evalRunTask !== "function") return null;
+  const invoke = (candidateRef) => (typeof runEval === "function"
+    ? runEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask })
+    : runImproveEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask }));
+  const current = invoke(baseCommit);
+  const candidate = invoke(branch);
+  const pick = (r) => ({ passed: Number(r?.passed ?? 0), total: Number(r?.total ?? 0), score: Number(r?.score ?? 0) });
+  const c = pick(candidate);
+  const b = pick(current);
+  const held = c.score >= b.score;
+  return { ok: held, held, candidate: c, current: b, detail: formatEvalComparison(c, b) };
+}
+
+/** The gates, in order, inside the branch's isolated worktree. The first failure stops it. */
+function runGates(root, options) {
+  const { worktree, branch, baseCommit, files, runTests, runCheck, runTsc } = options;
+  const evals = { safety: null, tests: null, check: null, tsc: null, evalSet: null, install: null };
   const safety = verifyBranchSafety(root, baseCommit, branch);
   evals.safety = { ok: safety.ok, detail: safety.violations.map((v) => `${v.rule}: ${v.file}${v.detail ? ` — ${v.detail}` : ""}`).join("\n") };
   if (!safety.ok) return { ok: false, reason: `safety invariants violated:\n${evals.safety.detail}`, evals };
@@ -672,6 +688,11 @@ function runGates(root, { worktree, branch, baseCommit, files, runTests, runChec
     : { ok: true, detail: "no mods/bot-herdr UI js changed: tsc not needed" };
   evals.tsc = tsc;
   if (!tsc.ok) return { ok: false, reason: `GPUI tsc failed: ${tsc.detail}`, evals };
+  const evalSetRes = runEvalGate(root, options);
+  if (evalSetRes) {
+    evals.evalSet = evalSetRes;
+    if (!evalSetRes.ok) return { ok: false, reason: `eval set regressed: ${evalSetRes.detail}`, evals };
+  }
   return { ok: true, evals };
 }
 
