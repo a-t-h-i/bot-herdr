@@ -12,7 +12,7 @@ import * as Q from "./ask.mjs";
 import * as GH from "./github.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
-import { liveTerminals } from "./thread.mjs";
+import { liveTerminals, parseHcAddress, probeTerminals } from "./thread.mjs";
 import { projectHash } from "./ship.mjs";
 import * as WT from "./workthread.mjs";
 
@@ -202,7 +202,8 @@ export function reapDeadLeads(root, { hc = team.hc, terminals = null } = {}) {
 /** The thread's lead terminal (labelled, or the one the record names), or null. */
 function leadOf(task, terminals) {
   const lead = task.lead ?? {};
-  const mine = (x) => (x.labels?.["bot-herdr.thread"] === task.id && x.labels?.["bot-herdr.role"] === "sub") || (lead.address && x.address === lead.address) || (lead.name && x.name === lead.name);
+  const leadAddr = parseHcAddress(lead.address);
+  const mine = (x) => (x.labels?.["bot-herdr.thread"] === task.id && x.labels?.["bot-herdr.role"] === "sub") || (leadAddr && x.address === leadAddr) || (lead.name && x.name === lead.name);
   const all = terminals.filter(mine);
   return all.find((x) => !GONE.includes(x.state)) ?? null;
 }
@@ -234,15 +235,38 @@ function cursorAfter(fresh) {
   return { ms: last.ms, ids: fresh.filter((e) => e.ms === last.ms).map((e) => e.id) };
 }
 
-/** Wakes one Goal (cycle n+1) and saves its new state. */
+/** Restores a Goal's pre-wake state if waking its lead failed. */
+function restoreGoalWake(root, id, prev) {
+  T.updateTask(root, id, (t) => {
+    t.goal = { ...WT.normalizeThread(t).goal, ...t.goal, state: prev.state, cycle: prev.cycle, nextWakeAt: prev.nextWakeAt, reason: prev.reason };
+    if (prev.eventCursor === undefined) delete t.goal.eventCursor;
+    else t.goal.eventCursor = prev.eventCursor;
+    t.stage = prev.stage;
+  });
+}
+
+/** Wakes one Goal (cycle n+1): saves the new state before waking, restoring it on failure. */
 function wakeGoal(root, rec, reason, fresh, hc) {
-  const cycle = Number(rec.goal.cycle ?? 0) + 1;
-  const woke = WT.wakeThread(root, rec, { handoverKind: "cycle", message: `[wake cycle ${cycle}] ${reason}`, hc });
+  const prev = {
+    state: rec.goal.state,
+    cycle: Number(rec.goal.cycle ?? 0),
+    nextWakeAt: rec.goal.nextWakeAt ?? null,
+    reason: rec.goal.reason ?? null,
+    eventCursor: rec.goal.eventCursor,
+    stage: rec.stage ?? rec.goal.state,
+  };
+  const cycle = prev.cycle + 1;
   T.updateTask(root, rec.id, (t) => {
     t.goal = { ...WT.normalizeThread(t).goal, ...t.goal, state: "running", cycle, nextWakeAt: null, reason: null, ...(fresh.length ? { eventCursor: cursorAfter(fresh) } : {}) };
     t.stage = "running";
   });
-  return { id: rec.id, cycle, reason, woke: woke.woke };
+  try {
+    const woke = WT.wakeThread(root, rec, { handoverKind: "cycle", message: `[wake cycle ${cycle}] ${reason}`, hc });
+    return { id: rec.id, cycle, reason, woke: woke.woke };
+  } catch (err) {
+    restoreGoalWake(root, rec.id, prev);
+    throw err;
+  }
 }
 
 /** One Goal through the tick's steps: midnight reset, skip, breakers, trigger, wake. */
@@ -297,7 +321,12 @@ async function tickProject(root, opts, report) {
  */
 export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true } = {}) {
   const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], events: [], errors: [] };
-  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, terminals: liveTerminals(hc), questions: openQuestions ?? Q.openQuestions() };
+  const probe = probeTerminals(hc);
+  if (!probe.ok) {
+    report.errors.push({ root: null, error: `hc ls failed (lead status unknown): ${probe.error}` });
+    return report;
+  }
+  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, terminals: probe.terminals, questions: openQuestions ?? Q.openQuestions() };
   for (const { root } of projects ?? WT.registeredProjects()) {
     if (!exists(store(root, "tasks"))) continue;
     try {

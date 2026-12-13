@@ -29,7 +29,7 @@ export const RESILIENCE_DEFAULTS = {
     maxStepTurns: 25,
     maxStepRetries: 3,
     maxQaRounds: 3,
-    maxConcurrentSpawns: 4,
+    maxConcurrentSpawns: 6,
     maxSpawnDepth: 3,
     requireGitIsolationInAutonomous: true,
     protectedPaths: [".git", "data/bot-herdr/config.json", "data/bot-herdr/agents.json"],

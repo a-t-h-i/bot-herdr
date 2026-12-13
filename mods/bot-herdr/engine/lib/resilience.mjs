@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { headless } from "../../roster.js";
-import { DATA, accessOf, readJson, withLock, writeJson } from "./core.mjs";
+import { DATA, accessOf, readJson, store, withLock, writeJson } from "./core.mjs";
 import { DEFAULT_QUOTA_COOLDOWN_MS } from "./failures.mjs";
 import * as T from "./tasks.mjs";
 
@@ -25,7 +25,7 @@ export const RESILIENCE_DEFAULTS = {
     maxStepTurns: 25,
     maxStepRetries: 3,
     maxQaRounds: 3,
-    maxConcurrentSpawns: 4,
+    maxConcurrentSpawns: 6,
     maxSpawnDepth: 3,
     requireGitIsolationInAutonomous: true,
     protectedPaths: [".git", "data/bot-herdr/config.json", "data/bot-herdr/agents.json"],
@@ -367,17 +367,34 @@ export function checkTaskBudget(root, taskId, config = null) {
   return { ok: true, tripped: null, reason: "", spendUsd, turns };
 }
 
+/** Child states that occupy a concurrent-spawn slot. */
+export const LIVE_CHILD_STATES = new Set(["starting", "open"]);
+
+/** Store file tracking taskless live spawns (such as `--panel` without `--task`). */
+export const activeSpawnsFile = (root) => store(root, "spawns.json");
+
+/** Whether a child record still occupies a spawn slot given an optional live terminal probe. */
+function isLiveChild(child, liveTerminalsList) {
+  if (!child || !LIVE_CHILD_STATES.has(child.state)) return false;
+  if (!Array.isArray(liveTerminalsList) || child.branch || child.state !== "open") return true;
+  const term = liveTerminalsList.find((t) => (child.address && t.address === child.address) || (child.name && t.name === child.name));
+  return Boolean(term && term.state !== "finished" && term.state !== "exited");
+}
+
 /**
  * How many children may be open at once (`maxConcurrentSpawns`) and how deep spawns may nest
  * (`maxSpawnDepth`, with BH_SPAWN_DEPTH carried into each child). Returns { ok, reason }.
  */
-export function checkSpawnLimits(root, task = null, config = null, { depth = 1 } = {}) {
+export function checkSpawnLimits(root, task = null, config = null, { depth = 1, liveTerminalsList = null } = {}) {
   const g = guardrailsOf(config);
   if (g.maxSpawnDepth > 0 && Number(depth) > g.maxSpawnDepth) {
     return { ok: false, reason: `a spawn at depth ${depth} is past the limit of ${g.maxSpawnDepth}: finish this level first` };
   }
   if (g.maxConcurrentSpawns > 0) {
-    const open = T.listTasks(root).flatMap((t) => t.children ?? []).filter((c) => c.state === "open").length;
+    const taskChildren = T.listTasks(root).flatMap((t) => t.children ?? []);
+    const standalone = readJson(activeSpawnsFile(root), []);
+    const all = [...taskChildren, ...(Array.isArray(standalone) ? standalone : [])];
+    const open = all.filter((c) => isLiveChild(c, liveTerminalsList)).length;
     if (open >= g.maxConcurrentSpawns) {
       return { ok: false, reason: `${open} child agents are already working (the limit is ${g.maxConcurrentSpawns}): merge or drop one first` };
     }

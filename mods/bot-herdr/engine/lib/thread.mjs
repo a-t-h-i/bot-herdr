@@ -77,17 +77,38 @@ export function terminalName(t) {
   return where.includes(" / ") && tab && !/^\d+$/.test(tab) ? tab : t.address;
 }
 
-/** Every live and finished herdr terminal (`hc ls --all --json`), [] when herdr is not running. */
-export function liveTerminals(hc = team.hc) {
+/** Extracts a clean terminal address from `hc run` output (bare address or JSON object), or null. */
+export function parseHcAddress(out) {
+  const lastLine = String(out ?? "").trim().split("\n").pop()?.trim() || "";
+  if (!lastLine) return null;
+  if (lastLine.startsWith("{")) {
+    try {
+      const addr = JSON.parse(lastLine)?.address;
+      return typeof addr === "string" && addr.trim() ? addr.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  return lastLine;
+}
+
+/** Probes live and finished herdr terminals (`hc ls --all --json`), distinguishing failure from empty. */
+export function probeTerminals(hc = team.hc) {
   const r = hc(["ls", "--all", "--json"], { timeout: 2000 });
-  if (r.code !== 0) return [];
+  if (r.code !== 0) return { ok: false, terminals: [], error: (r.err || r.out || "hc ls failed").trim() };
   try {
     const terminals = JSON.parse(r.out)?.terminals;
-    return Array.isArray(terminals) ? terminals.filter((t) => t && typeof t.address === "string") : [];
+    const list = Array.isArray(terminals) ? terminals.filter((t) => t && typeof t.address === "string") : [];
+    return { ok: true, terminals: list, error: "" };
   } catch (e) {
     logSkipped("live", null, e);
-    return [];
+    return { ok: false, terminals: [], error: e.message };
   }
+}
+
+/** Every live and finished herdr terminal (`hc ls --all --json`), [] when herdr is not running. */
+export function liveTerminals(hc = team.hc) {
+  return probeTerminals(hc).terminals;
 }
 
 /** Terminals by lowercase name and by address: how a thread's agent names find their terminal. */
@@ -678,7 +699,7 @@ export function startLead(root, task, prompt, { hc = team.hc } = {}) {
   dropFinished(name, hc);
   const r = hc(["run", "--bg", "--name", name, "--cwd", taskCwd(task, root), "--", ...argv, "--", prompt]);
   if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
-  const address = String(r.out ?? "").trim().split("\n").pop().trim() || null;
+  const address = parseHcAddress(r.out);
   hc(["label", name, `bot-herdr.thread=${task.id}`, "bot-herdr.role=sub"]);
   const lead = { name, address, startedAt: now() };
   T.updateTask(root, task.id, (t) => {
@@ -700,8 +721,9 @@ function dropFinished(name, hc) {
 /** The thread's live lead terminal: labelled with the thread and role `sub`, or the one the task recorded. */
 function liveLead(task, terminals) {
   const lead = task.lead ?? {};
+  const leadAddr = parseHcAddress(lead.address);
   const labelled = (t) => t.labels?.["bot-herdr.thread"] === task.id && t.labels?.["bot-herdr.role"] === "sub";
-  const recorded = (t) => (lead.address && t.address === lead.address) || (lead.name && t.name === lead.name);
+  const recorded = (t) => (leadAddr && t.address === leadAddr) || (lead.name && t.name === lead.name);
   return terminals.find((t) => t.state !== "finished" && t.state !== "exited" && (labelled(t) || recorded(t))) ?? null;
 }
 
@@ -711,7 +733,11 @@ function liveLead(task, terminals) {
  */
 export function wakeThread(root, id, { message = "", kind = null, hc = team.hc } = {}) {
   const task = T.loadTask(root, id);
-  const live = liveLead(task, liveTerminals(hc));
+  const probe = probeTerminals(hc);
+  if (!probe.ok && task.lead) {
+    throw new Error(`Cannot verify lead status (hc ls failed: ${probe.error}): refusing to start a second lead.`);
+  }
+  const live = liveLead(task, probe.terminals);
   if (live) {
     const r = message ? hc(["send", live.address, message]) : { code: 0 };
     if (r.code !== 0) throw new Error(`hc send failed: ${(r.err || r.out).trim()}`);

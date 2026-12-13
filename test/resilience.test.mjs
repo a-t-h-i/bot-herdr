@@ -380,7 +380,7 @@ test("the resilience config is validated, merged over the defaults and saved ato
   assert.deepEqual(saved.fallbacks, [{ harness: "codex", model: "gpt-5", effort: "" }]);
   assert.equal(saved.guardrails.maxStepTurns, 7);
   assert.equal(saved.guardrails.requireCheckBeforeDone, true); // not a boolean: the default holds
-  assert.equal(saved.guardrails.maxConcurrentSpawns, 4);
+  assert.equal(saved.guardrails.maxConcurrentSpawns, 6);
   assert.deepEqual(saved.guardrails.protectedPaths, RZ.RESILIENCE_DEFAULTS.guardrails.protectedPaths);
   assert.deepEqual(RZ.resilienceConfig(), saved);
   const again = RZ.saveResilienceConfig({ autonomy: "autonomous" });

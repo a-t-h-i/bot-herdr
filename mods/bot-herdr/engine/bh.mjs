@@ -31,6 +31,7 @@ import { buildHandover } from "./lib/handover.mjs";
 import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
 import { digestLog, saveCheckLog } from "./scripts/failure_digest.mjs";
 import * as SHIP from "./lib/ship.mjs";
+import { parseHcAddress, probeTerminals } from "./lib/thread.mjs";
 import * as WT from "./lib/workthread.mjs";
 import * as SCH from "./lib/scheduler.mjs";
 import * as DOC from "./lib/doctor.mjs";
@@ -85,7 +86,7 @@ Goals (long-horizon threads in their own worktree; ids g-YYYYMMDD-xxxx)
   bh goal milestone <id> add "<title> :: <done when>" | ready <n> --summary-file <file|-> | skip <n> --reason R
                                   ready runs the resolution gate on the milestone and queues it for bh ship
   bh goal wake <id> [--reason R] [--message M]
-  bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--summary-file <file|->]
+  bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--cycle <n>] [--summary-file <file|->]
                                   (the Goal's lead) ends the cycle: cycles.jsonl, a cycle handover, the
                                   failure count, sleep (or needsYou/paused); the lead exits after this turn
   bh wake run [--once]            the wake scheduler (one per machine; DATA/wake.lock)
@@ -213,6 +214,26 @@ function refuseFor(roles, what) {
 function refuseWrongThread(id, what) {
   const thread = process.env.BH_THREAD || "";
   if (thread && thread !== "main" && thread !== String(id)) throw new Error(`${what} ${id} is refused: you work on thread ${thread}, not ${id}.`);
+}
+
+/** Refused when a thread lead (`BH_ROLE=sub`) is no longer the thread's recorded lead. */
+function refuseStaleLead(root, id, what) {
+  if ((process.env.BH_ROLE || "") !== "sub") return;
+  const task = T.loadTask(root, id);
+  const recorded = task.lead ?? null;
+  const meAddr = myAddress();
+  const meName = process.env.BH_AGENT || "";
+  if (recorded) {
+    const recordedAddr = parseHcAddress(recorded.address);
+    if (recordedAddr && meAddr && recordedAddr !== meAddr) {
+      throw new Error(`${what} is refused: lead ${meAddr} is stale (recorded lead is ${recordedAddr}).`);
+    }
+    if (!recordedAddr && recorded.name && meName && recorded.name !== meName) {
+      throw new Error(`${what} is refused: lead ${meName} is stale (recorded lead is ${recorded.name}).`);
+    }
+    return;
+  }
+  if (meAddr) throw new Error(`${what} is refused: thread ${id} has no active recorded lead.`);
 }
 
 const out = (flags, value, text) => console.log(flags.json ? JSON.stringify(value, null, 2) : typeof text === "function" ? text(value) : text ?? value);
@@ -561,6 +582,7 @@ function milestoneSkip(root, id, n, reason) {
 async function milestoneReady(root, id, n, flags) {
   refuseFor(["child", "panel", "review"], "bh goal milestone ready");
   refuseWrongThread(id, "bh goal milestone ready");
+  refuseStaleLead(root, id, "bh goal milestone ready");
   const task = loadGoal(root, id);
   const m = milestoneAt(task, n);
   if (m.status !== "active" && m.status !== "pending") throw new Error(`Milestone ${n} is ${m.status}: only an active milestone ships.`);
@@ -604,7 +626,20 @@ function goalWake(root, id, flags) {
 }
 
 const CHECKPOINT_RESULTS = ["progress", "no-progress", "failed", "blocked"];
-const CHECKPOINT_USAGE = 'bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--summary-file <file|->]';
+const CHECKPOINT_USAGE = 'bh goal checkpoint <id> --result progress|no-progress|failed|blocked --next "<hypothesis>" [--cycle <n>] [--summary-file <file|->]';
+
+/** Parses optional `--cycle <n>` for `bh goal checkpoint`, requiring a non-negative integer. */
+function parseExpectedCycle(raw) {
+  if (raw === undefined) return null;
+  if (typeof raw === "boolean" || (typeof raw === "string" && !raw.trim())) {
+    throw new UsageError("--cycle must be a non-negative integer.");
+  }
+  const expected = Number(raw);
+  if (!Number.isInteger(expected) || expected < 0) {
+    throw new UsageError("--cycle must be a non-negative integer.");
+  }
+  return expected;
+}
 
 /**
  * `bh goal checkpoint <id>`: the Goal's lead ends a cycle safely. It never kills a terminal: it
@@ -613,13 +648,15 @@ const CHECKPOINT_USAGE = 'bh goal checkpoint <id> --result progress|no-progress|
 function goalCheckpoint(root, id, flags) {
   refuseFor(["child", "panel", "review"], "bh goal checkpoint");
   refuseWrongThread(id, "bh goal checkpoint");
+  refuseStaleLead(root, id, "bh goal checkpoint");
   const result = need(flagText(flags, "result"), CHECKPOINT_USAGE);
   if (!CHECKPOINT_RESULTS.includes(result)) throw new UsageError(CHECKPOINT_USAGE);
   const next = need(flagText(flags, "next"), CHECKPOINT_USAGE);
+  const expectedCycle = parseExpectedCycle(flags.cycle);
   const summary = readSummary(flags);
   if (summary.error) throw new Error(`--summary-file: ${summary.error}`);
   loadGoal(root, id);
-  return G.withGoalClaim(root, id, () => recordCheckpoint(root, id, { result, next, summary: summary.text.trim() }));
+  return G.withGoalClaim(root, id, () => recordCheckpoint(root, id, { result, next, summary: summary.text.trim(), expectedCycle }));
 }
 
 /** The Goal after a cycle that ended with `result`: failure count, state, why, and the next interval wake. */
@@ -633,9 +670,12 @@ function afterCycle(g, result, next, nowMs) {
   return { consecutiveFailures: failures, state, reason, breaker: tripped, nextWakeAt: every ? new Date(nowMs + every).toISOString() : null };
 }
 
-function recordCheckpoint(root, id, { result, next, summary }) {
+function recordCheckpoint(root, id, { result, next, summary, expectedCycle = null }) {
   const at = now();
   const cycle = Number(WT.normalizeThread(T.loadTask(root, id)).goal.cycle ?? 0);
+  if (expectedCycle !== null && expectedCycle !== cycle) {
+    throw new Error(`Stale cycle: checkpoint is for cycle ${expectedCycle}, but Goal ${id} is on cycle ${cycle}.`);
+  }
   const entry = { cycle, at, result, next, summary };
   appendJsonl(store(root, "tasks", id, "cycles.jsonl"), entry);
   const saved = T.updateTask(root, id, (t) => {
@@ -747,11 +787,19 @@ function goalHeld(root, task) {
   return GOAL_HELD.includes(g.state) ? `Goal ${task.id} is ${g.state}${g.reason ? `: ${g.reason}` : ""}.` : "";
 }
 
+/** Whether any open non-worktree child record has a terminal identity worth probing via `hc ls`. */
+function hasProbeableNonWorktreeChild(root) {
+  const taskChildren = T.listTasks(root).flatMap((t) => t.children ?? []);
+  const standalone = readJson(RZ.activeSpawnsFile(root), []);
+  const all = [...taskChildren, ...(Array.isArray(standalone) ? standalone : [])];
+  return all.some((c) => c && !c.branch && c.state === "open" && Boolean(c.address || c.mode));
+}
+
 /**
  * The engine's own limits on spawning: how many children may be open, how deep spawns may nest,
  * the task's budget, and git isolation in autonomous mode. Returns { ok, reason, depth }.
  */
-function guardSpawn(root, taskId, config = RZ.resilienceConfig(), { readOnly = false } = {}) {
+function guardSpawn(root, taskId, config = RZ.resilienceConfig(), { readOnly = false, liveTerminalsList = null } = {}) {
   // A non-numeric or negative depth is no depth: it must never turn into NaN and slip past the limit.
   const carried = Number(process.env.BH_SPAWN_DEPTH);
   const depth = (Number.isFinite(carried) && carried >= 0 ? Math.floor(carried) : 0) + 1;
@@ -760,7 +808,11 @@ function guardSpawn(root, taskId, config = RZ.resilienceConfig(), { readOnly = f
   if (task?.status === "paused") return { ok: false, reason: `${task.id} is paused: resume it with bh task status ${task.id} active before starting another agent.` };
   const held = goalHeld(root, task);
   if (held) return { ok: false, reason: held };
-  const limits = RZ.checkSpawnLimits(root, task, config, { depth });
+  let limits = RZ.checkSpawnLimits(root, task, config, { depth, liveTerminalsList });
+  if (!limits.ok && liveTerminalsList === null && hasProbeableNonWorktreeChild(root)) {
+    const probe = probeTerminals();
+    if (probe.ok) limits = RZ.checkSpawnLimits(root, task, config, { depth, liveTerminalsList: probe.terminals });
+  }
   if (!limits.ok) return { ok: false, reason: limits.reason };
   if (task) {
     const budget = RZ.checkTaskBudget(root, task.id, config);
@@ -774,6 +826,84 @@ function guardSpawn(root, taskId, config = RZ.resilienceConfig(), { readOnly = f
     if (!isolation.ok) return { ok: false, reason: isolation.reason };
   }
   return { ok: true, depth };
+}
+
+const sameReservation = (c, reserved) => c.name === reserved.name && c.at === reserved.at && c.state === "starting";
+
+/** Atomically checks spawn limits and writes a `starting` reservation under `spawn.lock`. */
+function reserveSpawn(root, { task, name, agentName, mode, step, writeScope, readOnly, editing }) {
+  return withLock(store(root, "spawn.lock"), () => {
+    const guard = guardSpawn(root, task, undefined, { readOnly });
+    if (!guard.ok) throw new Error(guard.reason);
+    if (editing && task) {
+      const open = (T.loadTask(root, task).children ?? []).find((c) => RZ.LIVE_CHILD_STATES.has(c.state) && c.agent === agentName);
+      if (open) throw new Error(`${agentName} already has an open worktree ${open.name}: merge or drop it first`);
+    }
+    const reserved = { name, agent: agentName, mode, step, state: "starting", at: now(), writeScope };
+    if (task) {
+      T.updateTask(root, task, (t) => {
+        t.children = [...(t.children ?? []), reserved];
+      });
+    } else {
+      const file = RZ.activeSpawnsFile(root);
+      const list = readJson(file, []);
+      writeJson(file, [...(Array.isArray(list) ? list : []), reserved]);
+    }
+    return { guard, reserved };
+  });
+}
+
+/** Promotes a `starting` reservation to `open` with its worktree/address metadata. */
+function promoteReservation(root, task, reserved, patch) {
+  if (task) {
+    T.updateTask(root, task, (t) => {
+      const hit = (t.children ?? []).findLast((c) => sameReservation(c, reserved));
+      if (hit) Object.assign(hit, patch);
+    });
+    return;
+  }
+  withLock(store(root, "spawn.lock"), () => {
+    const file = RZ.activeSpawnsFile(root);
+    const list = readJson(file, []);
+    if (!Array.isArray(list)) return;
+    const hit = list.findLast((c) => sameReservation(c, reserved));
+    if (hit) Object.assign(hit, patch);
+    writeJson(file, list);
+  });
+}
+
+/** Removes a `starting` reservation after a failed spawn so no slot leaks. */
+function removeReservation(root, task, reserved) {
+  if (task) {
+    T.updateTask(root, task, (t) => {
+      const list = t.children ?? [];
+      const idx = list.findLastIndex((c) => sameReservation(c, reserved));
+      if (idx >= 0) list.splice(idx, 1);
+      t.children = list;
+    });
+    return;
+  }
+  withLock(store(root, "spawn.lock"), () => {
+    const file = RZ.activeSpawnsFile(root);
+    const list = readJson(file, []);
+    if (!Array.isArray(list)) return;
+    const idx = list.findLastIndex((c) => sameReservation(c, reserved));
+    if (idx >= 0) list.splice(idx, 1);
+    writeJson(file, list);
+  });
+}
+
+/** Marks any open non-worktree child matching `from` (or `actor()`) on `task` as done. */
+function completeNonWorktreeChild(root, id, from) {
+  const targets = new Set([from, actor()].filter(Boolean));
+  if (!targets.size) return;
+  const match = (c) => !c.branch && c.state === "open" && (targets.has(c.name) || targets.has(c.address));
+  if (!(T.loadTask(root, id).children ?? []).some(match)) return;
+  T.updateTask(root, id, (t) => {
+    for (const c of t.children ?? []) {
+      if (match(c)) Object.assign(c, { state: "done", doneAt: now() });
+    }
+  });
 }
 
 /**
@@ -1628,6 +1758,7 @@ async function main(argv) {
       if (sub === "resolve" && flags["all-comments"]) {
         refuseFor(["child", "panel", "review"], "bh task resolve");
         refuseWrongThread(id, "bh task resolve");
+        refuseStaleLead(root, id, "bh task resolve");
         const task = T.updateTask(root, id, (t) => {
           t.comments = (t.comments ?? []).map((x) => ({ ...x, open: false }));
           return t;
@@ -1637,6 +1768,7 @@ async function main(argv) {
       if (sub === "resolve") {
         refuseFor(["child", "panel", "review"], "bh task resolve");
         refuseWrongThread(id, "bh task resolve");
+        refuseStaleLead(root, id, "bh task resolve");
         const task = T.loadTask(root, id);
         const gates = await resolveGates(root, task, flags);
         if (gates.failures.length) {
@@ -1648,6 +1780,7 @@ async function main(argv) {
       if (sub === "commit") {
         refuseFor(["child", "panel", "review"], "bh task commit");
         refuseWrongThread(id, "bh task commit");
+        refuseStaleLead(root, id, "bh task commit");
         return out(flags, commitThread(root, id, flags), (x) => (x.alreadyCommitted ? `Already committed ${short(x.sha)} on ${x.branch}: ${x.message}` : `Committed ${short(x.sha)} on ${x.branch}: ${x.files.length} file(s).`));
       }
       if (sub === "archive" || sub === "unarchive") {
@@ -1695,6 +1828,7 @@ async function main(argv) {
       const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
       const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
       const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null, milestone });
+      completeNonWorktreeChild(root, id, from);
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
       let escalated = null;
@@ -1716,6 +1850,7 @@ async function main(argv) {
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      completeNonWorktreeChild(root, id, from);
       const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
       return out(flags, entry, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}`);
@@ -2310,7 +2445,10 @@ async function main(argv) {
       const { known } = team.team();
       const name = slug(flags.name ?? `${slug(a.name)}-${Math.random().toString(36).slice(2, 5)}`);
       const task = flags.task ?? null;
-      if (task) refuseWrongThread(task, "bh spawn --task");
+      if (task) {
+        refuseWrongThread(task, "bh spawn --task");
+        refuseStaleLead(root, task, "bh spawn --task");
+      }
       const mode = flags.panel ? "panel" : flags.review ? "review" : "child";
       const plan = typeof flags.panel === "string" ? flags.panel : flags.plan ?? null;
       // An editing worker starts only from a valid Work Order: checked before any limit, worktree or hc.
@@ -2320,99 +2458,115 @@ async function main(argv) {
       const thread = typeof flags.thread === "string" ? flags.thread : task ?? (process.env.BH_THREAD || null);
       // What the classifier reads: the typed brief, and the order's objective and steps.
       const spec = order ? [text, order.objective, ...order.steps].filter(Boolean).join("\n") : text;
-      // The engine's own limits, checked before any work is started (and before a worktree is made).
-      // Read-only panel/review/scout spawns do not edit the main tree, so they do not require git isolation.
-      const readOnly = mode !== "child" || (!roleOf(a.role)?.edits && a.role !== "custom");
-      const guard = guardSpawn(root, task, undefined, { readOnly });
-      if (!guard.ok) throw new Error(guard.reason);
-      process.env.BH_SPAWN_DEPTH = String(guard.depth); // every child it starts sees one level deeper
-      if (order && task) WO.saveOrder(root, task, name, order);
-      const id = team.knowledgeName(a);
-      // `--skill` is for a skill the agent reported missing (a blocker): it joins the picks.
       const added = Array.isArray(flags.skill) ? flags.skill : typeof flags.skill === "string" ? [flags.skill] : [];
       if (added.length && !task && !plan) throw new Error("bh spawn --skill needs --task <id> or --panel <plan>, so the skill is recorded on it.");
-      if (added.length && task) T.updateTask(root, task, (t) => { t.skills = T.addSkills(t.skills, id, added); });
-      if (added.length && plan && !task) {
-        const p = P.loadPlan(root, plan);
-        p.skills = T.addSkills(p.skills, id, added);
-        P.savePlan(root, p);
-      }
-      let effort = a.effort;
-      let routed = null;
-      let pickedScripts = [];
-      const context = task ? T.loadTask(root, task).request : "";
-      if (mode === "child") {
-        const allScripts = S.scripts(root);
-        const result = await C.scoreEffortAndScripts(c, spec, { context, candidates: allScripts, wantEffort: flags.effort === "auto", wantScripts: true });
-        if (flags.effort === "auto") ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
-        pickedScripts = result.scripts ?? S.keywordPick(allScripts, spec, 3);
-      } else if (flags.effort === "auto") {
-        const result = await C.scoreEffortAndScripts(c, spec, { context, wantScripts: false });
-        ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
-      }
-      if (typeof flags.effort === "string" && flags.effort !== "auto") effort = flags.effort;
-      const current = task ? T.loadTask(root, task) : null;
-      const entry = current?.skills?.[id] ?? (!task && plan ? P.loadPlan(root, plan).skills?.[id] : null) ?? null;
-      const agent = team.withAllowlist({ ...a, ...(flags.model ? { model: flags.model } : {}) }, entry);
-      const parent = myAddress();
+      // The engine's own limits, checked atomically with a `starting` reservation under spawn.lock.
+      // Read-only panel/review/scout spawns do not edit the main tree, so they do not require git isolation.
+      const readOnly = mode !== "child" || (!roleOf(a.role)?.edits && a.role !== "custom");
       const editing = mode === "child" && (Boolean(roleOf(a.role)?.edits) || a.role === "custom") && !flags.shared;
-      const open = editing ? (current?.children ?? []).find((c) => c.state === "open" && c.agent === a.name) : null;
-      if (open) throw new Error(`${a.name} already has an open worktree ${open.name}: merge or drop it first`);
-      const made = editing ? W.createChildWorktree({ task: current, name, cwd: W.taskCwd(current, root), root }) : "";
-      const worktree = made && typeof made === "object" ? made : null;
-      if (worktree) T.updateTask(root, task, (t) => {
-        t.children = [...(t.children ?? []), { name, agent: a.name, step: flags.step ? Number(flags.step) : null, branch: worktree.branch, path: worktree.path, base: worktree.base, state: "open", at: now(), writeScope: order?.write_scope ?? null }];
-      });
-      // A task with a worktree: its agents run there; one of them, in its own.
-      const cwd = worktree ? worktree.path : flags.cwd ?? (current ? W.taskCwd(current, root) : root);
-      const isolation = worktree ? `${name} works in its own worktree ${worktree.path} (branch ${worktree.branch}); merge it with bh merge ${name} --task ${task}` : typeof made === "string" ? made : "";
-      const review = mode === "review" && current ? await reviewContext(root, current, cwd) : "";
-      // The brief (agent.mjs writes it) carries the report's path and commands; this only says who
-      // the child is, what it works on, and where the report's contract is.
-      const about = [
-        `You are ${name}.`,
-        task ? `Your task is ${task} (bh task show ${task}); post on its board with --from ${name}.` : "",
-        flags.panel ? `The plan is ${flags.panel} (bh plan show ${flags.panel}).` : "",
-        "When done or stuck, report as your brief's `## Reporting` says.",
-      ].filter(Boolean).join(" ");
-      // A shared script is run with `bh scripts run <name>`; its own usage line says the arguments.
-      const scriptLine = (s) => {
-        const usage = String(s.usage ?? "").replace(/\bnode\s+(\{script\}|[\w.-]+)/g, "bh scripts run $1").replaceAll("{script}", s.name);
-        return `- \`bh scripts run ${s.name}\` — ${s.purpose || "no purpose line"}${usage ? ` · usage: \`${usage}\`` : ""}`;
-      };
-      const suggested = pickedScripts.length
-        ? ["## Suggested scripts", ...pickedScripts.slice(0, 3).map(scriptLine)].join("\n")
-        : "";
-      const first = [text, order ? WO.renderOrder(order) : "", `(${about})`, review, suggested].filter(Boolean).join("\n\n");
-      let r;
-      if (team.runsHeadless(agent)) {
-        // The agent terminal: it runs the harness headless, writes its own brief, and reports
-        // its status, so hc wait sees each turn end.
-        const argv = team.agentArgv(agent, { mode, name, parent, task, step: flags.step ?? null, plan, effort, model: flags.model ?? null, depth: guard.depth, thread });
-        r = team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...argv, "--", first]);
-      } else {
-        // The template carries the generic brief (role, team, knowledge); this run's specifics go
-        // with the task, so one template per agent and mode serves every spawn.
-        const body = team.brief(agent, { mode, root, parent, task, plan, step: flags.step ?? null, name, worktree, stopIf: order?.stop_if ?? null });
-        const variant = [slug(a.name), mode !== "child" ? mode : "", flags.model ? slug(flags.model) : "", effort !== a.effort ? effort : ""].filter(Boolean).join("-");
-        // hc runs a template's `command:` through `sh -c`, which Windows doesn't have: there the
-        // command goes to hc run as argv instead.
-        const template = process.platform === "win32" ? null : team.writeTemplate(agent, known, { name: mode === "child" && variant === slug(a.name) ? variant : `bh-${variant}`, body, effort });
-        r = template
-          ? team.hc(["run", "--bg", "--name", name, "--cwd", cwd, template.name, first])
-          : team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...withPrompt(argvOf(agent, known, { effort }), first), `${body}\n\n${first}`]);
+      const stepNum = flags.step ? Number(flags.step) : null;
+      const { guard, reserved } = reserveSpawn(root, { task, name, agentName: a.name, mode, step: stepNum, writeScope: order?.write_scope ?? null, readOnly, editing });
+      let worktree = null;
+      let current = null;
+      try {
+        process.env.BH_SPAWN_DEPTH = String(guard.depth); // every child it starts sees one level deeper
+        if (order && task) WO.saveOrder(root, task, name, order);
+        const id = team.knowledgeName(a);
+        // `--skill` is for a skill the agent reported missing (a blocker): it joins the picks.
+        if (added.length && task) T.updateTask(root, task, (t) => { t.skills = T.addSkills(t.skills, id, added); });
+        if (added.length && plan && !task) {
+          const p = P.loadPlan(root, plan);
+          p.skills = T.addSkills(p.skills, id, added);
+          P.savePlan(root, p);
+        }
+        let effort = a.effort;
+        let routed = null;
+        let pickedScripts = [];
+        const context = task ? T.loadTask(root, task).request : "";
+        if (mode === "child") {
+          const allScripts = S.scripts(root);
+          const result = await C.scoreEffortAndScripts(c, spec, { context, candidates: allScripts, wantEffort: flags.effort === "auto", wantScripts: true });
+          if (flags.effort === "auto") ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
+          pickedScripts = result.scripts ?? S.keywordPick(allScripts, spec, 3);
+        } else if (flags.effort === "auto") {
+          const result = await C.scoreEffortAndScripts(c, spec, { context, wantScripts: false });
+          ({ effort, routed } = routedEffort(result.effort, a, c.config.thresholds));
+        }
+        if (typeof flags.effort === "string" && flags.effort !== "auto") effort = flags.effort;
+        current = task ? T.loadTask(root, task) : null;
+        const entry = current?.skills?.[id] ?? (!task && plan ? P.loadPlan(root, plan).skills?.[id] : null) ?? null;
+        const agent = team.withAllowlist({ ...a, ...(flags.model ? { model: flags.model } : {}) }, entry);
+        const parent = myAddress();
+        const made = editing ? W.createChildWorktree({ task: current, name, cwd: W.taskCwd(current, root), root }) : "";
+        worktree = made && typeof made === "object" ? made : null;
+        // A task with a worktree: its agents run there; one of them, in its own.
+        const cwd = worktree ? worktree.path : flags.cwd ?? (current ? W.taskCwd(current, root) : root);
+        const isolation = worktree ? `${name} works in its own worktree ${worktree.path} (branch ${worktree.branch}); merge it with bh merge ${name} --task ${task}` : typeof made === "string" ? made : "";
+        const review = mode === "review" && current ? await reviewContext(root, current, cwd) : "";
+        // The brief (agent.mjs writes it) carries the report's path and commands; this only says who
+        // the child is, what it works on, and where the report's contract is.
+        const about = [
+          `You are ${name}.`,
+          task ? `Your task is ${task} (bh task show ${task}); post on its board with --from ${name}.` : "",
+          flags.panel ? `The plan is ${flags.panel} (bh plan show ${flags.panel}).` : "",
+          "When done or stuck, report as your brief's `## Reporting` says.",
+        ].filter(Boolean).join(" ");
+        // A shared script is run with `bh scripts run <name>`; its own usage line says the arguments.
+        const scriptLine = (s) => {
+          const usage = String(s.usage ?? "").replace(/\bnode\s+(\{script\}|[\w.-]+)/g, "bh scripts run $1").replaceAll("{script}", s.name);
+          return `- \`bh scripts run ${s.name}\` — ${s.purpose || "no purpose line"}${usage ? ` · usage: \`${usage}\`` : ""}`;
+        };
+        const suggested = pickedScripts.length
+          ? ["## Suggested scripts", ...pickedScripts.slice(0, 3).map(scriptLine)].join("\n")
+          : "";
+        const first = [text, order ? WO.renderOrder(order) : "", `(${about})`, review, suggested].filter(Boolean).join("\n\n");
+        let r;
+        if (team.runsHeadless(agent)) {
+          // The agent terminal: it runs the harness headless, writes its own brief, and reports
+          // its status, so hc wait sees each turn end.
+          const argv = team.agentArgv(agent, { mode, name, parent, task, step: flags.step ?? null, plan, effort, model: flags.model ?? null, depth: guard.depth, thread });
+          r = team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...argv, "--", first]);
+        } else {
+          // The template carries the generic brief (role, team, knowledge); this run's specifics go
+          // with the task, so one template per agent and mode serves every spawn.
+          const body = team.brief(agent, { mode, root, parent, task, plan, step: flags.step ?? null, name, worktree, stopIf: order?.stop_if ?? null });
+          const variant = [slug(a.name), mode !== "child" ? mode : "", flags.model ? slug(flags.model) : "", effort !== a.effort ? effort : ""].filter(Boolean).join("-");
+          // hc runs a template's `command:` through `sh -c`, which Windows doesn't have: there the
+          // command goes to hc run as argv instead.
+          const template = process.platform === "win32" ? null : team.writeTemplate(agent, known, { name: mode === "child" && variant === slug(a.name) ? variant : `bh-${variant}`, body, effort });
+          r = template
+            ? team.hc(["run", "--bg", "--name", name, "--cwd", cwd, template.name, first])
+            : team.hc(["run", "--bg", "--name", name, "--cwd", cwd, "--", ...withPrompt(argvOf(agent, known, { effort }), first), `${body}\n\n${first}`]);
+        }
+        if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
+        const address = parseHcAddress(r.out);
+        promoteReservation(root, task, reserved, {
+          state: "open",
+          ...(worktree ? { branch: worktree.branch, path: worktree.path, base: worktree.base } : {}),
+          ...(address ? { address } : {}),
+        });
+        if (task && flags.step) T.updateTask(root, task, (t) => {
+          const step = T.moveStep(t, flags.step, "start", { agent: name });
+          step.skills = { pinned: [...(a.skills ?? [])], picked: entry?.picked ?? [], added: entry?.added ?? [], fallback: !Array.isArray(entry?.picked) };
+        });
+        return out(flags, { name, agent: a.name, effort, routed, isolation, hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
+      } catch (err) {
+        try {
+          removeReservation(root, task, reserved);
+        } catch {}
+        if (worktree) {
+          try {
+            W.removeChildWorktree({ child: worktree, cwd: W.taskCwd(current, root) });
+          } catch {}
+        }
+        throw err;
       }
-      if (task && flags.step) T.updateTask(root, task, (t) => {
-        const step = T.moveStep(t, flags.step, "start", { agent: name });
-        step.skills = { pinned: [...(a.skills ?? [])], picked: entry?.picked ?? [], added: entry?.added ?? [], fallback: !Array.isArray(entry?.picked) };
-      });
-      if (r.code !== 0) throw new Error(`hc run failed: ${(r.err || r.out).trim()}`);
-      return out(flags, { name, agent: a.name, effort, routed, isolation, hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
     }
 
     case "merge": {
       const name = need(sub, "bh merge <name> --task <id> [--drop] [--allow-outside <file>]…");
       const id = need(flags.task, "bh merge <name> --task <id> [--drop]");
+      refuseStaleLead(root, id, "bh merge");
       const task = T.loadTask(root, id);
       const child = (task.children ?? []).find((c) => c.name === name);
       if (!child) throw new Error(`Task ${id} has no child ${name}.`);
@@ -2797,4 +2951,4 @@ main(process.argv.slice(2)).catch((e) => {
   process.exit(e instanceof UsageError ? 2 : 1);
 });
 
-export { ensureDir, readJson, writeJson, store, spawnSync, refuseFor, refuseWrongThread };
+export { ensureDir, readJson, writeJson, store, spawnSync, refuseFor, refuseWrongThread, refuseStaleLead };
