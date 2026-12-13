@@ -6,7 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { BH, DATA, appendJsonl, newId, now, readJson, store, withLock, writeJson } from "./core.mjs";
@@ -15,7 +15,8 @@ import * as W from "./workspace.mjs";
 import * as S from "./scripts.mjs";
 import * as RZ from "./resilience.mjs";
 import * as IM from "./improve.mjs";
-import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
+import { TEST_SABOTAGE_RE, isTestFile } from "./test-integrity.mjs";
+import { testEnv } from "../scripts/lib/common.mjs";
 import { isGoalThread } from "./workthread.mjs";
 
 export const GOAL_STATUSES = ["running", "waiting", "paused", "reached", "stopped"];
@@ -702,6 +703,7 @@ export function verifyGoal(root, taskId, {
   git = W.runGit,
   noRevert = false,
   timeoutMs = COMMAND_TIMEOUT_MS,
+  runBaseTests = runBaseBranchTests,
 } = {}) {
   const task = T.loadTask(root, taskId);
   if (!isGoalThread(task) || !task.goal) throw new Error(`Task ${taskId} is not a Goal.`);
@@ -719,6 +721,7 @@ export function verifyGoal(root, taskId, {
   const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root });
   const results = [];
   const verifiedAt = now();
+  const baseTestFailures = integrity.ok ? (runBaseTests(cwd, contract.base ?? task.base, { git, timeoutMs }) ?? []) : [];
 
   if (!integrity.ok) {
     const tamperMsg = integrity.violations.map((v) => `${v.rule}: ${v.file} (${v.detail})`).join("; ");
@@ -922,6 +925,7 @@ export function verifyGoal(root, taskId, {
     t.goal.lastErrorSig = errorSig;
     t.goal.seenFailedHashes = nextSeenFailed;
     t.goal.awaitingQa = Boolean(allDetPassed && pendingQa.length > 0);
+    t.goal.baseTestFailures = baseTestFailures;
     if (retryCap) {
       // The same failure this many times in a row is a wall, not a next step: stop the loop and
       // let the board say so, instead of burning rounds on identical attempts.
@@ -955,6 +959,10 @@ export function verifyGoal(root, taskId, {
     const revertNote = reverted ? ` [reverted to ${checkpointRef}; archived at ${attemptRef}]` : "";
     T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration} FAIL (${passed.length}/${ordered.length}): ${failSummary}${revertNote}`, from: "goal-verifier" });
   }
+  if (baseTestFailures.length) {
+    const names = baseTestFailures.map((b) => `${b.file}: ${b.test}`).join("; ");
+    T.post(root, task.id, { kind: "flag", text: `Goal iter ${iteration}: base-branch tests fail against the Goal code: ${clip(names, 600)}`, code: `BT-${iteration}`, from: "goal-verifier" });
+  }
   if (retryCap) {
     T.post(root, task.id, { kind: "blocker", text: `Goal paused at the retry cap: ${sameErrorStreak}/${maxStepRetries} consecutive iterations failed the same way (${clip(errorSig, 240)}). Resume with \`bh goal resume ${task.id}\` once the blocker is cleared.`, from: "goal-verifier" });
   }
@@ -980,10 +988,60 @@ export function verifyGoal(root, taskId, {
     errorSig,
     retryPaused: retryCap,
     tamperViolations: integrity.violations,
+    baseTestFailures,
     head: finalTree.head,
     diff: finalTree.diff,
     goal: updatedTask.goal,
   };
+}
+
+/** Test files the Goal changed that already existed on `base`. */
+function modifiedBaseTests(cwd, base, git) {
+  const changed = String(git(cwd, ["diff", "--name-only", base])).split("\n").map((f) => f.trim()).filter(Boolean);
+  return changed.filter((f) => isTestFile(f) && gitOk(() => git(cwd, ["cat-file", "-e", `${base}:${f}`])));
+}
+
+const gitOk = (fn) => {
+  try {
+    fn();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** A throwaway copy of the Goal tree (no .git, .bot-herdr; node_modules linked) with the base versions of `files`. */
+function baseTestCopy(cwd, base, files, git) {
+  const dir = mkdtempSync(join(tmpdir(), "bh-basetests-"));
+  const skip = new Set([".git", ".bot-herdr", "node_modules"]);
+  cpSync(cwd, dir, { recursive: true, filter: (src) => !skip.has(relative(cwd, src).split(sep)[0]) });
+  if (existsSync(join(cwd, "node_modules"))) symlinkSync(join(cwd, "node_modules"), join(dir, "node_modules"), "junction");
+  for (const f of files) writeFileSync(join(dir, f), String(git(cwd, ["show", `${base}:${f}`])) + "\n");
+  return dir;
+}
+
+/** The failing tests in `node --test` output; the file alone when it failed without a named test. */
+export function parseTestFailures(out, files, exit) {
+  const names = [...String(out).matchAll(/^\s*(?:✖|not ok \d+ -)\s+(.+?)(?:\s+\(\d[\d.]*m?s\))?\s*$/gm)].map((m) => m[1].trim());
+  const unique = [...new Set(names)].filter((n) => !files.includes(n) && !/^failing tests:?$/i.test(n));
+  if (unique.length) return unique.map((test) => ({ file: files.find((f) => out.includes(f)) ?? files.join(", "), test, detail: "" }));
+  return exit === 0 ? [] : files.map((file) => ({ file, test: "(file)", detail: clip(firstLine(out) || `node --test exited ${exit}`, 200) }));
+}
+
+/** Runs the base-branch versions of the test files the Goal changed against the Goal's code, in a temp copy. */
+export function runBaseBranchTests(cwd, base, { git = W.runGit, timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
+  if (!base) return [];
+  const files = gitOk(() => git(cwd, ["rev-parse", "--verify", `${base}^{commit}`])) ? modifiedBaseTests(cwd, base, git) : [];
+  if (!files.length) return [];
+  const dir = baseTestCopy(cwd, base, files, git);
+  try {
+    const env = testEnv(process.env, { FORCE_COLOR: "0" });
+    const r = spawnSync(process.execPath, ["--test", ...files], { cwd: dir, encoding: "utf8", timeout: timeoutMs, env, windowsHide: true });
+    const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+    return parseTestFailures(out, files, r.error ? 1 : (r.status ?? 1));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function detectOscillation(rows) {

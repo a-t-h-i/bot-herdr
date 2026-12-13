@@ -248,3 +248,67 @@ test("a branch-mode task in a repo that does not ignore .bot-herdr/ passes Gates
   const x = JSON.parse(r.out);
   assert.equal(x.resolved, true, (x.failures ?? []).join("\n"));
 });
+
+// ── Test-integrity findings: flagged by bh check, named by QA before resolve ────────────
+
+/** A task whose worktree weakens its tests: .skip, .only, setTimeout, a dropped assertion and a deleted test. */
+function weakenedTask() {
+  const dir = mkdtempSync(join(tmp, "integrity-"));
+  git(dir, "init", "-q", "-b", "main");
+  mkdirSync(join(dir, "test"), { recursive: true });
+  writeFileSync(join(dir, ".gitignore"), "/.bot-herdr/\n");
+  writeFileSync(join(dir, "test", "a.test.mjs"), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("a", () => {\n  assert.equal(1, 1);\n  assert.equal(2, 2);\n});\n');
+  writeFileSync(join(dir, "test", "gone.test.mjs"), 'import { test } from "node:test";\ntest("gone", () => {});\n');
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "init");
+  const t = threadTask(dir);
+  writeFileSync(join(t.wt, "test", "a.test.mjs"), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("a", () => {\n  setTimeout(() => {}, 10);\n  assert.equal(1, 1);\n});\ntest.only("b", () => {});\n');
+  git(t.wt, "rm", "-q", "test/gone.test.mjs");
+  git(t.wt, "add", "-A");
+  git(t.wt, "commit", "-q", "-m", "weaken tests");
+  return { dir, ...t };
+}
+
+test("bh check flags test-integrity findings once, --no-task does not, and resolve needs a QA PASS naming each", async () => {
+  const { dir, id, wt, lead } = weakenedTask();
+  const T = await lib("lib/tasks.mjs");
+  const receipt = JSON.parse(run(["check", "--task", id, "--json"], wt, lead).out);
+  const findings = receipt.integrityFindings;
+  const rules = findings.map((f) => f.rule).join(" ");
+  for (const re of [/skip/i, /only/i, /delet/i, /assert/i, /timer|timeout|sleep/i]) assert.match(rules + JSON.stringify(findings), re);
+  const flags = () => T.board(dir, id, { kinds: ["flag"] });
+  assert.equal(flags().length, findings.length);
+  assert.deepEqual(flags().map((e) => e.code).sort(), findings.map((f) => f.id).sort());
+  run(["check", "--task", id, "--json"], wt, lead);
+  assert.equal(flags().length, findings.length, "a repeated bh check posts no duplicate flags");
+  const shipCheck = JSON.parse(run(["check", "--no-task", "--json"], wt).out);
+  assert.deepEqual(shipCheck.integrityFindings, []);
+
+  // A brief for QA's review lists each finding by ID.
+  const spawned = run(["spawn", "qa", "--review", "--task", id, "--name", "qa-r", "Review the change."], wt);
+  assert.equal(spawned.code, 0, spawned.out + spawned.err);
+  const sent = JSON.stringify(hcCalls());
+  assert.match(sent, /### Test integrity findings \(must address each by ID\)/);
+  for (const f of findings) assert.ok(sent.includes(`[${f.id}]`), f.id);
+
+  T.updateTask(dir, id, (t) => {
+    t.qa = { risk: "low" };
+  });
+  await greenCheck(dir, id, wt, { integrityFindings: findings });
+  const noGate = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(noGate.resolved, false);
+  assert.match(noGate.failures.join("\n"), /QA: qa-risk is medium/, "findings lift a low-risk task to a mandatory QA PASS");
+
+  const qaEnv = { BH_ROLE: "review", BH_AGENT: "qa-1" };
+  writeFileSync(join(wt, "..", "qa-partial.md"), `# QA\n${findings[0].id}: intended.\n`);
+  run(["gate", id, "--verdict", "PASS", "--file", join(wt, "..", "qa-partial.md"), "Looks right"], wt, qaEnv);
+  const partial = JSON.parse(run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY).out);
+  assert.equal(partial.resolved, false);
+  assert.match(partial.failures.join("\n"), /Integrity: QA PASS report must name each test-integrity finding/);
+
+  writeFileSync(join(wt, "..", "qa-full.md"), `# QA\n${findings.map((f) => `- ${f.id.toLowerCase()}: reviewed, intended`).join("\n")}\n`);
+  run(["gate", id, "--verdict", "PASS", "--file", join(wt, "..", "qa-full.md"), "Looks right"], wt, qaEnv);
+  const r = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(JSON.parse(r.out).resolved, true);
+});

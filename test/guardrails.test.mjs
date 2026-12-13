@@ -312,6 +312,28 @@ test("past the QA round limit, a gate verdict escalates to the user", async () =
   assert.match(note.text, /needs the user's decision/);
 });
 
+test("the engine numbers QA rounds: --round is ignored and only CHANGES_REQUIRED advances or escalates", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const dir = repo();
+  config({ guardrails: { maxQaRounds: 2 } });
+  const task = T.newTask(dir, { request: "Engine rounds", steps: ["One"] });
+  const file = join(tmp, "gate-rounds.md");
+  writeFileSync(file, "# gate\n");
+  const gate = (verdict, extra = []) => JSON.parse(run(["gate", task.id, "--verdict", verdict, ...extra, "--file", file, "--json", "review"], dir).out);
+  const pass = gate("PASS", ["--round", "99"]);
+  assert.equal(pass.round, 1, "--round 99 is ignored");
+  assert.equal(gate("CHANGES_REQUIRED").round, 1, "a PASS never advances the failure count");
+  assert.equal(gate("CHANGES_REQUIRED", ["--round", "99"]).round, 2);
+  const third = gate("CHANGES_REQUIRED");
+  assert.equal(third.round, 3);
+  assert.match(third.escalated, /past the 2 rounds/);
+  const notes = T.board(dir, task.id, { kinds: ["note"] }).length;
+  const late = gate("PASS");
+  assert.equal(late.round, 4);
+  assert.equal(late.escalated, null, "a PASS past the limit does not escalate");
+  assert.equal(T.board(dir, task.id, { kinds: ["note"] }).length, notes);
+});
+
 // ── A merge is always recoverable ───────────────────────────────────────────────────────
 
 test("bh merge keeps the child's tip as a rollback ref before removing its branch", async () => {

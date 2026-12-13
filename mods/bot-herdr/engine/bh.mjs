@@ -8,7 +8,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
@@ -28,6 +28,7 @@ import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
 import { buildHandover } from "./lib/handover.mjs";
+import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
 import * as SHIP from "./lib/ship.mjs";
 import * as WT from "./lib/workthread.mjs";
 import * as SCH from "./lib/scheduler.mjs";
@@ -1019,6 +1020,34 @@ function lessonExport(flags, kind, root, args) {
   return out(flags, result, (x) => `Wrote ${x.path}${flags.open ? " and opened it" : ""}.`);
 }
 
+/** One test-integrity finding as one line: `[TI-1] rule in file:line: detail`. */
+const findingLine = (f) => `[${f.id}] ${f.rule} in ${f.file}${f.line ? `:${f.line}` : ""}: ${f.detail}`;
+
+/** One amber flag per finding, skipping any the board already carries with the same code and text. */
+function postIntegrityFlags(root, task, findings, receipt) {
+  const posted = T.board(root, task.id, { kinds: ["flag"] });
+  for (const f of findings) {
+    const text = findingLine(f);
+    if (posted.some((e) => e.code === f.id && e.text === text)) continue;
+    T.post(root, task.id, { kind: "flag", text, code: f.id, step: receipt.step, from: receipt.from });
+  }
+}
+
+/** The findings a review must clear: the newest receipt's, else a fresh scan of the task's tree. */
+function integrityFindingsOf(task, check, cwd) {
+  if (Array.isArray(check?.integrityFindings)) return check.integrityFindings;
+  return task.git && cwd ? scanRepoIntegrity(cwd, task.base || "HEAD").findings : [];
+}
+
+/** The review sections for test-integrity findings and base-branch test failures. */
+function integritySections(task, findings) {
+  const base = task.goal?.baseTestFailures ?? [];
+  return [
+    findings.length ? `### Test integrity findings (must address each by ID)\n${findings.map((f) => `- ${findingLine(f)}`).join("\n")}` : "",
+    base.length ? `### Base-branch test failures (must address each by name)\n${base.map((b) => `- ${b.file}: ${b.test}${b.detail ? ` — ${b.detail}` : ""}`).join("\n")}` : "",
+  ];
+}
+
 /** What a review needs before it reads code: the acceptance criteria, the reports, the receipts and the risk. */
 async function reviewContext(root, task, cwd) {
   const { qaRiskBrief, unreadRisk } = await import("./classifier/qa-risk.mjs");
@@ -1035,6 +1064,7 @@ async function reviewContext(root, task, cwd) {
     criteria ? `### Acceptance criteria\n${criteria}` : "",
     reports.length ? `### Reports on the task\n${reports.join("\n")}` : "",
     `### Check receipts\nThe tree this review reads hashes to ${hash}. A receipt whose diff hash equals it is proof the check ran on this code: cite it, do not re-run. Re-run anything else you rely on.\n${lastReceipts(T.checks(root, task.id)).join("\n") || "No bh check receipt yet: run bh check yourself."}`,
+    ...integritySections(task, integrityFindingsOf(task, T.checks(root, task.id).at(-1), cwd)),
     risk,
     previous ? `### The previous round\nRound ${previous.round} ended ${previous.verdict}: ${previous.file}. Check each finding there first and say which are addressed.` : "",
   ].filter(Boolean).join("\n\n");
@@ -1142,6 +1172,21 @@ function qaGate(level, head, gate) {
   return !head || gate.head === head ? "" : `QA: the PASS gate is on ${short(gate.head)}, not HEAD ${short(head)}; QA reviews HEAD again.`;
 }
 
+/** A QA PASS must name every test-integrity finding (its ID, or its file and rule). */
+function integrityGate(root, findings, gate) {
+  if (!findings.length || !gate || gate.verdict !== "PASS") return "";
+  let report = "";
+  try {
+    report = gate.file ? readFileSync(resolve(root, gate.file), "utf8") : "";
+  } catch {
+    report = "";
+  }
+  const text = `${gate.summary ?? ""}\n${report}`.toLowerCase();
+  const named = (f) => text.includes(String(f.id).toLowerCase()) || (text.includes(String(f.file).toLowerCase()) && text.includes(String(f.rule).toLowerCase()));
+  const missing = findings.filter((f) => !named(f));
+  return missing.length ? "Integrity: QA PASS report must name each test-integrity finding with its reason: " + missing.map((f) => `${f.id} (${f.rule} in ${f.file})`).join(", ") : "";
+}
+
 function summaryGate({ text, error }) {
   if (error) return `Summary: ${error}.`;
   if (!text.trim()) return "Summary: none given; pass --summary-file <file> (or - for stdin) with ## What changed and ## How it was checked.";
@@ -1167,8 +1212,11 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   const summary = readSummary(flags);
   const check = T.checks(root, task.id).at(-1) ?? null;
   const gate = (task.gates ?? []).at(-1) ?? null;
-  const level = await qaLevel(task, cwd);
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check), qaGate(level, head, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const findings = integrityFindingsOf(task, check, cwd);
+  const saved = await qaLevel(task, cwd);
+  // Integrity findings make a QA PASS mandatory whatever the task's risk.
+  const level = findings.length && (saved === "none" || saved === "low") ? "medium" : saved;
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check), qaGate(level, head, gate), integrityGate(root, findings, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
 }
 
@@ -1429,11 +1477,11 @@ async function main(argv) {
       const agentRun = Boolean(process.env.BH_AGENT || process.env.BH_ROLE);
       const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
       const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
-      const gate = T.recordGate(root, id, { verdict, round: flags.round ? Number(flags.round) : null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
+      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null });
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;
       let escalated = null;
-      if (maxQaRounds > 0 && gate.round > maxQaRounds) {
+      if (verdict === "CHANGES_REQUIRED" && maxQaRounds > 0 && gate.round > maxQaRounds) {
         escalated = `QA round ${gate.round} is past the ${maxQaRounds} rounds the guardrails allow: this needs the user's decision.`;
         T.post(root, id, { kind: "note", text: escalated, from, to: null });
       }
@@ -1921,7 +1969,10 @@ async function main(argv) {
       const base = flags.base ?? child?.base ?? task?.base ?? null;
       const { lint, targeted, full, command, tier, ran, counts, anything, exit } = runChecks(cwd, base, { full: flags.full === true });
       const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit };
+      const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
+      receipt.integrityFindings = integrity.findings;
       if (task) T.recordCheck(root, task.id, receipt);
+      if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
       if (exit !== 0 && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
       if (flags.json) {
         console.log(JSON.stringify(receipt, null, 2));
@@ -1938,6 +1989,7 @@ async function main(argv) {
       }
       console.log(`\n${ranLine(ran, full)}`);
       console.log(verdictLine(exit, ran, counts, lint));
+      if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
       process.exit(exit);
     }
 
