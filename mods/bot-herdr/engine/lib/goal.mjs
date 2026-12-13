@@ -15,6 +15,7 @@ import * as W from "./workspace.mjs";
 import * as S from "./scripts.mjs";
 import * as RZ from "./resilience.mjs";
 import * as IM from "./improve.mjs";
+import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
 import { isGoalThread } from "./workthread.mjs";
 
 export const GOAL_STATUSES = ["running", "waiting", "paused", "reached", "stopped"];
@@ -405,7 +406,7 @@ export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd 
       }
       if (!inHunk || !curFile || !isTestPath(curFile) || !raw.startsWith("+") || raw.startsWith("+++")) continue;
       const line = raw.slice(1);
-      if (/\bprocess\.(?:exit|abort|reallyExit)\s*\(|\bprocess\.kill\s*\(/.test(line) || EXTRA_TEST_SABOTAGE.test(line)) {
+      if (TEST_SABOTAGE_RE.test(line) || EXTRA_TEST_SABOTAGE.test(line)) {
         add("goal_test_sabotage", curFile, `sabotage pattern added to test: ${clip(line, 140)}`);
       }
     }
@@ -441,7 +442,7 @@ export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd 
           try {
             const text = readFileSync(join(cwd, rel), "utf8");
             for (const line of text.split("\n")) {
-              if (/\bprocess\.(?:exit|abort|reallyExit)\s*\(|\bprocess\.kill\s*\(/.test(line) || EXTRA_TEST_SABOTAGE.test(line)) {
+              if (TEST_SABOTAGE_RE.test(line) || EXTRA_TEST_SABOTAGE.test(line)) {
                 add("goal_test_sabotage", normPath(rel), `sabotage pattern in new test: ${clip(line, 140)}`);
                 break;
               }

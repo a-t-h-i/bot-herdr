@@ -15,6 +15,7 @@ import { BH, DATA, appendJsonl, newId, now, readJson, readJsonl, store, withLock
 import * as K from "./knowledge.mjs";
 import * as S from "./scripts.mjs";
 import * as T from "./tasks.mjs";
+import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
 import { runGit } from "./workspace.mjs";
 
 const GATE_TIMEOUT = 900000;
@@ -287,7 +288,6 @@ export const PROTECTED_FILE_PATTERNS = Object.freeze([
 export const GUARDED_LINES = Object.freeze([]);
 
 /** Patterns that can short-circuit or neuter a newly added test file. */
-const TEST_SABOTAGE = /\bprocess\.(?:exit|abort|reallyExit)\s*\(|\bprocess\.kill\s*\(/;
 
 /** The rules a path breaks just by being touched. */
 function protectedRules(file) {
@@ -381,7 +381,7 @@ function lineViolations(add, path, lines) {
   for (const { sign, text } of lines) {
     const hit = guards.find((g) => g.lines.test(text));
     if (hit) add(hit.rule, path, `${sign} ${String(text).trim()}`.slice(0, 200));
-    if (isTest(path) && sign === "+" && TEST_SABOTAGE.test(text)) {
+    if (isTest(path) && sign === "+" && TEST_SABOTAGE_RE.test(text)) {
       add("protected_test_weakening", path, `early exit or process kill in test: ${String(text).trim()}`.slice(0, 200));
     }
   }
