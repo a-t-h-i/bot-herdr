@@ -4,7 +4,7 @@
 // call) but needs no key beyond the harness's own sign-in.
 
 import { argvOf } from "../../roster.js";
-import { launch, stop } from "../lib/runner.mjs";
+import { buildClaudeLaunchArgs, launch, stop } from "../lib/runner.mjs";
 
 /** Harnesses that can answer one prompt and exit, and how: prompt over stdin, answer on stdout. */
 export const CLASSIFIER_HARNESSES = {
@@ -139,14 +139,19 @@ export function runOnce(argv, prompt, { timeoutMs = 60000, cwd = process.cwd() }
 }
 
 /** The command that asks a harness one question set. */
-export function classifierArgv(harness, model, known) {
+export function classifierArgv(harness, model, known, opts = {}) {
   const h = CLASSIFIER_HARNESSES[harness];
   if (!h) throw new Error(`${harness} can't run the classifier`);
-  return [...argvOf({ harness, model: "", effort: "", args: "" }, known), ...h.args(model)];
+  const argv = [...argvOf({ harness, model: "", effort: "", args: "" }, known), ...h.args(model)];
+  if (harness === "claude") {
+    return buildClaudeLaunchArgs({ argv, agent: { harness: "claude", role: "classifier", mcp: [] }, role: "classifier", ...opts });
+  }
+  return argv;
 }
 
 export async function askHarness({ harness, model, known }, request, options = {}) {
-  const text = await runOnce(classifierArgv(harness, model, known), promptFor(request), options);
+  const argvOpts = options.cwd ? { cwd: options.cwd, root: options.cwd } : {};
+  const text = await runOnce(classifierArgv(harness, model, known, argvOpts), promptFor(request), options);
   const got = readAnswers(text, request);
   if (!got) throw new Error("the model didn't answer in JSON");
   return got;

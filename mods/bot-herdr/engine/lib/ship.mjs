@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
 import { canonicalProjectDir } from "./ask.mjs";
@@ -13,6 +13,7 @@ import * as convo from "./convo.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { wakeThread } from "./thread.mjs";
+import { linkModules, unlinkModules } from "./workspace.mjs";
 import { parseDurationMs, stopLead } from "./workthread.mjs";
 import { writeEvent } from "./scheduler.mjs";
 import { testEnv } from "../scripts/lib/common.mjs";
@@ -347,20 +348,6 @@ function land(root, task, main, merged, ref = rollbackRef(task.id)) {
   return "";
 }
 
-/** The project's node_modules linked into the integration worktree, so its check finds the same tools (typescript). */
-function linkModules(root, path) {
-  const from = join(root, "node_modules");
-  const to = join(path, "node_modules");
-  if (!exists(from) || exists(to)) return;
-  try { symlinkSync(from, to, "junction"); } catch { /* the check then reports the missing tool */ }
-}
-
-/** The node_modules link goes first, so removing the worktree never reaches the project's own modules. */
-function unlinkModules(path) {
-  const link = join(path, "node_modules");
-  try { if (lstatSync(link).isSymbolicLink()) unlinkSync(link); } catch { /* no link */ }
-}
-
 function dropWorktree(root, path) {
   unlinkModules(path);
   if (exists(path)) git(root, ["worktree", "remove", "--force", path]);
@@ -375,7 +362,7 @@ function dropThread(root, task) {
 }
 
 function pushMain(root, remote, main) {
-  const r = git(root, ["push", remote, main], { env: noPrompt(), timeout: 30000 });
+  const r = git(root, ["push", remote, main], { env: { ...noPrompt(), BH_SHIP_PUSH: "1" }, timeout: 30000 });
   return r.code === 0 ? "" : `git push ${remote} ${main} failed (the merge is kept locally): ${firstLine(r)}`;
 }
 

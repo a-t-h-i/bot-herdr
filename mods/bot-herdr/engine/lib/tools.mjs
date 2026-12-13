@@ -99,6 +99,20 @@ const samePath = (a, b) => {
   return process.platform === "win32" ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
 };
 
+const plainObj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+
+/** Claude Code's raw MCP server configs from ~/.claude.json (user + matching project) and <root>/.mcp.json. */
+export function claudeMcpConfigs(home = homedir(), root = process.cwd()) {
+  const user = readJson(join(home, ".claude.json"), {}) ?? {};
+  const project = root ? Object.entries(user.projects ?? {}).find(([p]) => samePath(p, root))?.[1] : null;
+  const dotMcp = root ? (readJson(join(root, ".mcp.json"), {}) ?? {}) : {};
+  return {
+    ...plainObj(user.mcpServers),
+    ...plainObj(project?.mcpServers),
+    ...plainObj(dotMcp.mcpServers),
+  };
+}
+
 /** Claude Code's servers: ~/.claude.json (top level = user, its project entry = project) and .mcp.json. */
 function claudeMcp(home, root) {
   const user = readJson(join(home, ".claude.json"), {}) ?? {};

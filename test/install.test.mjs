@@ -298,11 +298,12 @@ test("runInstall runs real headless smoke check against temp app home and passes
   const res = await runInstall(["--skip-tools", "--allow-older"], {
     appHome: tmpApp,
     checkMod: () => ({ status: 0 }),
+    installPrePushHook: () => ({ ok: true, skipped: true }),
   });
   assert.equal(res.ok, true, res.error);
   assert.equal(res.smoke.ok, true, res.smoke.error);
-  assert.equal(res.smoke.checks[0].name, "headless-check-and-report");
-  assert.equal(res.smoke.checks[0].ok, true, res.smoke.checks[0].detail);
+  assert.deepEqual(res.smoke.checks.map((c) => c.name), ["headless-check-and-report", "claude-launch-hardening", "landing-gate-reprompt"]);
+  for (const c of res.smoke.checks) assert.equal(c.ok, true, `${c.name}: ${c.detail}`);
   assert.equal(existsSync(join(tmpApp, "mods", "bot-herdr", STAMP)), true);
 });
 
@@ -367,6 +368,7 @@ test("runInstall honors BH_APP_HOME when HERDR_APP_HOME is unset and never touch
     process.env.BH_APP_HOME = bhApp;
     const res = await runInstall(["--skip-tools", "--allow-older", "--no-smoke"], {
       checkMod: () => ({ status: 0 }),
+      installPrePushHook: () => ({ ok: true, skipped: true }),
     });
     assert.equal(res.ok, true, res.error);
     assert.equal(res.mod, join(bhApp, "mods", "bot-herdr"));

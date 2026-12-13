@@ -1549,7 +1549,7 @@ export class Settings {
         this.settingRow(
           c,
           "Max concurrent spawns",
-          this.choice(c, "bh-res-spawns", SPAWN_OPTIONS, String(g.maxConcurrentSpawns), (v, cx) => this.updateGuardrails({ maxConcurrentSpawns: parseBudgetNumber(v, 4, { min: 1, max: 32 }) }, cx)),
+          this.choice(c, "bh-res-spawns", SPAWN_OPTIONS, String(g.maxConcurrentSpawns), (v, cx) => this.updateGuardrails({ maxConcurrentSpawns: parseBudgetNumber(v, 6, { min: 1, max: 32 }) }, cx)),
           presetHint(SPAWN_OPTIONS, g.maxConcurrentSpawns),
         ),
         this.settingRow(

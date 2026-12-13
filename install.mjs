@@ -16,6 +16,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { ensureTools } from "./mods/bot-herdr/engine/lib/install-tools.mjs";
+import { installPrePushHook } from "./mods/bot-herdr/engine/lib/git-guard.mjs";
 import { INSTALL_ROLLBACK_REF, restoreFromRollbackRef, runInstallSmoke } from "./mods/bot-herdr/engine/lib/install-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -352,6 +353,7 @@ export async function runInstall(argv = process.argv.slice(2), deps = {}) {
   const runSmoke = deps.runSmoke ?? runInstallSmoke;
   const checkMod = deps.checkMod ?? null;
   const ensureToolsFn = deps.ensureTools ?? ensureTools;
+  const installPrePush = deps.installPrePushHook ?? installPrePushHook;
   if (!existsSync(appHome)) {
     const error = `No Herdr app home at ${appHome}. Open Herdr once, or set HERDR_APP_HOME.`;
     console.error(error);
@@ -376,6 +378,7 @@ export async function runInstall(argv = process.argv.slice(2), deps = {}) {
       const totalMs = smoke.checks.reduce((sum, c) => sum + (c.durationMs || 0), 0);
       console.log(`smoke    passed (${smoke.checks.length} check(s), ${totalMs} ms)`);
     }
+    try { installPrePush(repoDir); } catch { /* best-effort outside git */ }
     switchLayout(checked.herdrApp, flags);
     return { ok: true, mod, smoke };
   } finally {

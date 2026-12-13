@@ -176,7 +176,7 @@ const QWEN_RATE = /\b429\b|rate.?limit|too many requests|RESOURCE_EXHAUSTED/i;
 
 const GENERIC_QUOTA = /insufficient_quota|quota exceeded|quota has been (?:exhausted|exceeded)|exceeded your current quota|usage limit (?:reached|exceeded)|you've hit your .*limit/i;
 const GENERIC_RATE = /\b429\b|too many requests|rate.?limit|RESOURCE_EXHAUSTED/i;
-const CRASH = /couldn't start|exited with\b|the agent stopped|process exited|ECONNRESET|EPIPE/i;
+const CRASH = /couldn't start|exited with\b|the agent stopped|process exited|ECONNRESET|EPIPE|socket hang up|fetch failed|ECONNABORTED|ETIMEDOUT|network error|connection (?:reset|closed|dropped|refused)/i;
 
 /** The whole reply, only when it is Claude's own short one-line limit message; otherwise "". */
 function syntheticOf(harness, text) {
