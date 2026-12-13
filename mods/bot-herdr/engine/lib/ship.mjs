@@ -362,7 +362,7 @@ function dropThread(root, task) {
 }
 
 function pushMain(root, remote, main) {
-  const r = git(root, ["push", remote, main], { env: noPrompt(), timeout: 30000 });
+  const r = git(root, ["push", remote, main], { env: { ...noPrompt(), BH_SHIP_PUSH: "1" }, timeout: 30000 });
   return r.code === 0 ? "" : `git push ${remote} ${main} failed (the merge is kept locally): ${firstLine(r)}`;
 }
 

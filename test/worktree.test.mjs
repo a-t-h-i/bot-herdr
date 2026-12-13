@@ -87,7 +87,10 @@ test("a writing child gets its own worktree; a scout and a review stay in the ta
   const s = run(["spawn", "scout", "--task", task.id, "--name", "scout-1", "read it"], dir);
   assert.equal(s.code, 0, s.err);
   assert.ok(sameDir(cwdOf(s), dir), cwdOf(s));
-  assert.equal(T.loadTask(dir, task.id).children.length, 1);
+  const afterScout = T.loadTask(dir, task.id).children;
+  assert.equal(afterScout.filter((c) => c.branch).length, 1);
+  const scout = afterScout.find((c) => c.name === "scout-1");
+  assert.ok(scout && !scout.branch && !scout.path);
   const r = run(["spawn", "qa", "--review", "--task", task.id, "--name", "qa-gate", "review it"], dir);
   assert.equal(r.code, 0, r.err);
   assert.ok(sameDir(cwdOf(r), dir), cwdOf(r));

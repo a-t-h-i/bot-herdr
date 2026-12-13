@@ -33,7 +33,18 @@ test("the model's JSON reads back as System One answers; junk is skipped", () =>
 
 test("each harness runs once, non-interactive, with the chosen model", () => {
   const known = [{ key: "claude", run: ["claude"], installed: true }, { key: "codex", run: ["codex", "--no-daemon"], installed: true }];
-  assert.deepEqual(classifierArgv("claude", "claude-haiku-5-5", known), ["claude", "--model", "claude-haiku-5-5", "-p", "--output-format", "text", "--max-turns", "1"]);
+  const claude = classifierArgv("claude", "claude-haiku-5-5", known);
+  assert.deepEqual(claude.slice(0, 8), ["claude", "--model", "claude-haiku-5-5", "-p", "--output-format", "text", "--max-turns", "1"]);
+  assert.ok(claude.includes("--strict-mcp-config"));
+  assert.equal(claude[claude.indexOf("--mcp-config") + 1], '{"mcpServers":{}}');
+  const settingsFlags = claude.filter((a) => a === "--settings" || a.startsWith("--settings="));
+  assert.equal(settingsFlags.length, 1);
+  const settings = JSON.parse(claude[claude.indexOf("--settings") + 1]);
+  assert.equal(settings.disableClaudeAiConnectors, true);
+  assert.ok(settings.permissions?.deny?.includes("Read(.env)"));
+  assert.ok(settings.permissions?.deny?.includes("Read(**/data/bot-herdr/config.json)"));
+  assert.ok(settings.permissions?.deny?.includes("Bash(git push*)"));
+  assert.ok(settings.permissions?.deny?.includes("Bash(git reset --hard*)"));
   assert.deepEqual(classifierArgv("codex", "", known), ["codex", "--no-daemon", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]);
   assert.equal(canClassify("antigravity"), false);
 });

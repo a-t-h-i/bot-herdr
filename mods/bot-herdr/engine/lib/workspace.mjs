@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpat
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { store } from "./core.mjs";
+import { installPrePushHook } from "./git-guard.mjs";
 import { checkWriteScope } from "./workorder.mjs";
 
 export const ISOLATIONS = ["off", "branch", "worktree"];
@@ -311,6 +312,7 @@ export function createWorkspace({ cwd, root = cwd, name, mode, git = runGit }) {
     } catch (e) {
       return `could not create branch ${branch}: ${e.message}`;
     }
+    try { installPrePushHook(top, { git }); } catch {}
     return { mode: "branch", ...base };
   }
   if (!head) return "a worktree needs at least one commit to start from; commit first, or use a branch";
@@ -323,6 +325,7 @@ export function createWorkspace({ cwd, root = cwd, name, mode, git = runGit }) {
   }
   excludeWorktrees(git, top, root);
   linkModules(root, path);
+  try { installPrePushHook(path, { git }); } catch {}
   return { mode: "worktree", ...base, path };
 }
 
@@ -362,6 +365,7 @@ export function createChildWorktree({ task, name, cwd, root = cwd, git = runGit 
   }
   excludeWorktrees(git, top, root);
   linkModules(root, path);
+  try { installPrePushHook(path, { git }); } catch {}
   return { path, branch, base };
 }
 

@@ -549,7 +549,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     if (agent.harness === "claude") {
       say(`${DIM}Compacting this conversation: ${marker.reason}.${OFF}`);
       const { access, allow } = accessOf();
-      const done = await compactSession({ agent, known, state, cwd, access, allow });
+      const done = await compactSession({ agent, known, state, cwd, root, role: effectiveRole, access, allow });
       if (done.ok) {
         state.session = done.session ?? state.session;
         save();
@@ -709,7 +709,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       }
     };
     try {
-      running = turn({ agent, known, state: session ? { ...state, session } : state, key, brief, briefFile, prompt: promptText, cwd, on, access, allow, acp });
+      running = turn({ agent, known, state: session ? { ...state, session } : state, key, brief, briefFile, prompt: promptText, cwd, root, role: effectiveRole, on, access, allow, acp });
     } catch (e) {
       return { r: { text: "", error: e.message, exitCode: null, meta: null }, usage, started, shown, tools: attemptTools };
     }
@@ -961,7 +961,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
 
   async function cli() {
     ({ agent, known } = current());
-    const argv = interactive(agent, known, state, key);
+    const argv = interactive(agent, known, state, key, { role: effectiveRole, cwd, root });
     say(`${DIM}Opening ${argv.join(" ")}. Quit it to come back here.${OFF}`);
     keysOff();
     const child = launch(argv, { cwd, stdio: "inherit" });

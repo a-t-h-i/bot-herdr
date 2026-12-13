@@ -21,11 +21,13 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { HEADLESS, argvOf, effortsOf, headless, limitArgs } from "../../roster.js";
+import { HEADLESS, allowedFor, argvOf, effortsOf, headless, limitArgs } from "../../roster.js";
 import { BH, DATA, ensureDir, projectRoot } from "./core.mjs";
 import { maybeHoldPermission, projectAllow } from "./approvals.mjs";
+import { claudeMcpConfigs } from "./tools.mjs";
 
 export { HEADLESS, headless };
 export const ACCESS = ["standard", "full"];
@@ -286,18 +288,116 @@ export function claudeEnv(access, { root = asRoot() } = {}) {
   return access === "full" && root ? { ...env, IS_SANDBOX: "1" } : env;
 }
 
+/** Commands children and thread leads are denied from running via Claude Code's Bash tool. */
+export const CHILD_LEAD_DENIES = Object.freeze([
+  "Bash(git push*)",
+  "Bash(git -C * push*)",
+  "Bash(git reset --hard*)",
+  "Bash(git -C * reset --hard*)",
+]);
+
+const isPlainObject = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const ruleSet = (tools, paths) => tools.flatMap((t) => paths.map((p) => `${t}(${p})`));
+
+/** Mandatory Claude Code deny rules for secrets, credentials, bot-herdr config, and task evidence. */
+export function claudeBaseDenies({ dataDir = DATA } = {}) {
+  const normData = String(dataDir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const secretPaths = [".env", ".env.*", "**/.env", "**/.env.*", "~/.ssh/**", "~/.aws/**", "~/.config/gcloud/**", "~/.azure/**"];
+  const configPaths = ["**/data/bot-herdr/config.json", ...(normData ? [`${normData}/config.json`] : [])];
+  const statePaths = ["**/.bot-herdr/tasks/*/checks.jsonl", "**/.bot-herdr/tasks/*/resolution.json", "**/.bot-herdr/tasks/*/gates/**"];
+  return [...new Set([
+    ...ruleSet(["Read", "Edit", "Write"], secretPaths),
+    ...ruleSet(["Read", "Edit", "Write"], configPaths),
+    ...ruleSet(["Edit", "Write"], statePaths),
+    "Read(**/.bot-herdr/tasks/*/resolution.json)",
+  ])];
+}
+
+function deepMergeObjects(base, next) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(next)) {
+    out[k] = isPlainObject(out[k]) && isPlainObject(v) ? deepMergeObjects(out[k], v) : v;
+  }
+  return out;
+}
+
+function parseSettingsArg(raw, cwd, home) {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (isPlainObject(parsed)) return parsed;
+  } catch {}
+  const expanded = text.startsWith("~/") ? join(home, text.slice(2)) : text;
+  const candidate = existsSync(expanded) ? expanded : resolve(cwd, expanded);
+  if (!existsSync(candidate)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function stripClaudeFlags(argv, { cwd, home, stripMcp }) {
+  const cleaned = [];
+  const settingsList = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    if (arg === "--settings" || arg.startsWith("--settings=")) {
+      const raw = arg === "--settings" ? argv[++i] : arg.slice("--settings=".length);
+      const parsed = parseSettingsArg(raw, cwd, home);
+      if (parsed) settingsList.push(parsed);
+    } else if (stripMcp && arg === "--strict-mcp-config") {
+      continue;
+    } else if (stripMcp && (arg === "--mcp-config" || arg.startsWith("--mcp-config="))) {
+      if (arg === "--mcp-config") i++;
+    } else {
+      cleaned.push(argv[i]);
+    }
+  }
+  return { cleaned, settingsList };
+}
+
+function pinnedMcpServers(agent, { home, root }) {
+  const allowed = allowedFor(agent ?? {}, agent?.allowed ?? null);
+  const allowedNames = allowed.mcp === null ? (Array.isArray(agent?.mcp) ? agent.mcp : []) : allowed.mcp;
+  const all = claudeMcpConfigs(home, root);
+  const pinned = {};
+  for (const name of allowedNames) if (Object.hasOwn(all, name)) pinned[name] = all[name];
+  return pinned;
+}
+
+/**
+ * Normalizes a Claude Code argv so it always emits exactly one merged `--settings` object with
+ * bot-herdr's mandatory denies, and isolates children/leads/classifier from unpinned MCP servers,
+ * claude.ai connectors, and git push/reset --hard.
+ */
+export function buildClaudeLaunchArgs({ argv = [], agent = {}, role = null, cwd = process.cwd(), root = cwd, home = homedir(), dataDir = DATA } = {}) {
+  const restricted = role ? role !== "main" : (agent?.role !== "orchestrator" && !agent?.lead);
+  const { cleaned, settingsList } = stripClaudeFlags(argv, { cwd, home, stripMcp: restricted });
+  const merged = settingsList.reduce((acc, obj) => deepMergeObjects(acc, obj), {});
+  const collectedDenies = settingsList.flatMap((s) => (Array.isArray(s?.permissions?.deny) ? s.permissions.deny.filter((x) => typeof x === "string") : []));
+  const deny = [...new Set([...collectedDenies, ...claudeBaseDenies({ dataDir }), ...(restricted ? CHILD_LEAD_DENIES : [])])];
+  merged.permissions = { ...(isPlainObject(merged.permissions) ? merged.permissions : {}), deny };
+  if (restricted) merged.disableClaudeAiConnectors = true;
+  const mcpArgs = restricted ? ["--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: pinnedMcpServers(agent, { home, root }) })] : [];
+  return [...cleaned, ...mcpArgs, "--settings", JSON.stringify(merged)];
+}
+
 /** Claude Code: `claude -p --output-format stream-json`, the brief as an appended system prompt. */
-function claudeTurn({ agent, known, state, briefFile, prompt, cwd, on, access, allow, idleMs }) {
+function claudeTurn({ agent, known, state, briefFile, prompt, cwd, root = cwd, role = null, on, access, allow, idleMs }) {
   const emit = safeOn(on);
   const first = !state.session;
   const id = state.session ?? randomUUID();
-  const root = asRoot(cwd);
-  const argv = [
+  const runningAsRoot = asRoot(cwd);
+  const rawArgv = [
     ...argvOf(agent, known),
     "-p", "--output-format", "stream-json", "--verbose",
     ...claudeAccess(access, allow),
     ...(first ? ["--session-id", id, "--append-system-prompt-file", briefFile] : ["--resume", id]),
   ];
+  const argv = buildClaudeLaunchArgs({ argv: rawArgv, agent, role, cwd, root });
   return oneShot(argv, prompt, cwd, (event, turn) => {
     if (event.type === "assistant") {
       for (const b of event.message?.content ?? []) {
@@ -332,7 +432,7 @@ function claudeTurn({ agent, known, state, briefFile, prompt, cwd, on, access, a
       if (Array.isArray(event.permission_denials) && event.permission_denials.length) emit({ kind: "denied", denials: event.permission_denials });
       emit({ kind: "usage", ...numbers({ input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: u.cache_creation_input_tokens, costUsd: event.total_cost_usd, ms: event.duration_ms }) });
     }
-  }, { session: id, idleMs, env: claudeEnv(access, { root }) });
+  }, { session: id, idleMs, env: claudeEnv(access, { root: runningAsRoot }) });
 }
 
 /**
@@ -340,22 +440,23 @@ function claudeTurn({ agent, known, state, briefFile, prompt, cwd, on, access, a
  * `bh agent` runs it between tasks (agent.mjs). Returns { ok, session, error }; another harness,
  * or no saved session, has no way to compact and gets `ok: false`.
  */
-export async function compactSession({ agent, known = [], state, cwd, access = "standard", allow = [], idleMs } = {}) {
+export async function compactSession({ agent, known = [], state, cwd, root = cwd, role = null, access = "standard", allow = [], idleMs } = {}) {
   if (agent.harness !== "claude" || !state?.session) return { ok: false, session: state?.session ?? null, error: "no saved claude session" };
-  const root = asRoot(cwd);
-  const argv = [
+  const runningAsRoot = asRoot(cwd);
+  const rawArgv = [
     ...argvOf(agent, known),
     "-p", "--output-format", "stream-json", "--verbose",
     ...claudeAccess(access, allow),
     "--resume", state.session,
   ];
+  const argv = buildClaudeLaunchArgs({ argv: rawArgv, agent, role, cwd, root });
   let compacted = false;
   let error = "";
   const r = oneShot(argv, "/compact", cwd, (event, turn) => {
     if (event.type === "system" && event.subtype === "compact_boundary") compacted = true;
     if (event.type === "result" && (event.is_error || (event.subtype && event.subtype !== "success"))) error = String(event.result ?? event.subtype);
     if (event.session_id) turn.session = event.session_id;
-  }, { session: state.session, idleMs, env: claudeEnv(access, { root }) });
+  }, { session: state.session, idleMs, env: claudeEnv(access, { root: runningAsRoot }) });
   const done = await r.done;
   return { ok: compacted && !done.error && !error, session: done.session ?? state.session, error: error || done.error || (compacted ? "" : "no compaction") };
 }
@@ -791,9 +892,12 @@ export function turn(opts) {
 }
 
 /** The interactive CLI on the same conversation, for `/cli`. */
-export function interactive(agent, known, state, key) {
+export function interactive(agent, known, state, key, { role = null, cwd = process.cwd(), root = cwd } = {}) {
   const argv = argvOf(agent, known);
-  if (agent.harness === "claude" && state.session) return [...argv, "--resume", state.session];
+  if (agent.harness === "claude") {
+    const base = state.session ? [...argv, "--resume", state.session] : argv;
+    return buildClaudeLaunchArgs({ argv: base, agent, role, cwd, root });
+  }
   if (agent.harness === "codex" && state.session) {
     const run = known.find((k) => k.key === "codex")?.run ?? ["codex"];
     return [...run, "resume", state.session];
