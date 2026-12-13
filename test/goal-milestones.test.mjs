@@ -28,7 +28,7 @@ const STAND = join(tmp, "fake-hc.mjs");
 writeFileSync(STAND, 'if (process.argv[2] === "ls") process.stdout.write(JSON.stringify({ terminals: [] }));\n');
 const CLEAN = { BH_TASK: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_ROLE: "", BH_THREAD: "", BH_SPAWN_DEPTH: "", HC_TERMINAL_ID: "" };
 const run = (args, cwd, extra = {}, input = undefined) => {
-  const r = spawnSync(process.execPath, [BH, ...args], { cwd, input, encoding: "utf8", timeout: 60000, env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, ...extra } });
+  const r = spawnSync(process.execPath, [BH, ...args], { cwd, input, encoding: "utf8", timeout: 120000, env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, ...extra } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 const json = (args, cwd, extra) => {

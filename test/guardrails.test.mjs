@@ -32,7 +32,7 @@ const hcCalls = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").f
 
 const ENV = (extra = {}) => ({ ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_HC: STAND, BH_HC_LOG: LOG, ...extra });
 const run = (args, cwd, extra = {}) => {
-  const r = spawnSync(process.execPath, [BH, ...args], { cwd, encoding: "utf8", timeout: 30000, env: ENV(extra) });
+  const r = spawnSync(process.execPath, [BH, ...args], { cwd, encoding: "utf8", timeout: 120000, env: ENV(extra) });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 

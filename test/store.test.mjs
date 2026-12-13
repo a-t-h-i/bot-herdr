@@ -150,20 +150,23 @@ test("a holder taken over as stale does not delete the new holder's lock", async
   const flag = join(tmp, "held.flag");
   const script = join(tmp, "hold.mjs");
   writeFileSync(script, `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
     const { withLock } = await import(${JSON.stringify(CORE)});
-    const [path, flag] = process.argv.slice(2);
+    const [path, flag, go] = process.argv.slice(2);
     withLock(path, () => {
       appendFileSync(flag, "held");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+      // Hold until the parent has taken the lock over, however slow the machine is.
+      while (!existsSync(go)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     });
   `);
-  const holder = spawn(process.execPath, [script, target, flag], { stdio: "inherit" });
+  const go = join(tmp, "release.flag");
+  const holder = spawn(process.execPath, [script, target, flag, go], { stdio: "inherit" });
   const closed = new Promise((resolve) => holder.on("close", resolve));
   while (!existsSync(flag)) await new Promise((resolve) => setTimeout(resolve, 20));
   // The takeover a waiter would make after 10 s of silence: the lock is renamed away and a new holder takes it.
   renameSync(lock, `${lock}.taken`);
   writeFileSync(lock, "another-holder");
+  writeFileSync(go, "");
   assert.equal(await closed, 0);
   assert.equal(readFileSync(lock, "utf8"), "another-holder");
   unlinkSync(lock);

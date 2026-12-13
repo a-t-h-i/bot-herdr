@@ -34,7 +34,7 @@ import * as SCH from "./lib/scheduler.mjs";
 import * as DOC from "./lib/doctor.mjs";
 import * as C from "./classifier/index.mjs";
 import { fileKind } from "./classifier/qa-risk.mjs";
-import { tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
+import { detect, tail, testCommand, testCounts, testEnv, listProjectFiles } from "./scripts/lib/common.mjs";
 import { fileKey, logReply, replyText } from "./lib/agent.mjs";
 
 const HELP = `bh: bot-herdr's tools. Run from the project folder. Add --json for machine-readable output.
@@ -787,11 +787,16 @@ function scriptSummary(run) {
   }
 }
 
+// Measured 2026-12-13 on an 8-core ARM host: test:fast 155 s, test:slow 534 s, npm test ~700 s.
+// Fast gets >= 3x its run, the full suite >= 2x, so a loaded machine never cuts a passing run short.
+export const FAST_SUITE_TIMEOUT_MS = 480_000;
+export const FULL_SUITE_TIMEOUT_MS = 1_500_000;
+
 /** The project's own test command, run whole: `npm test` is not one binary, so it gets a shell. */
-function runSuite(cwd, command) {
+function runSuite(cwd, command, { timeoutMs = /test:fast/.test(command) ? FAST_SUITE_TIMEOUT_MS : FULL_SUITE_TIMEOUT_MS } = {}) {
   // The project's tests are their own run: not part of a caller's node --test, nor of its herdr session.
   const env = testEnv(process.env, { FORCE_COLOR: "0" });
-  const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: 600000, env });
+  const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: timeoutMs, env });
   return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
 
@@ -815,22 +820,31 @@ function changes(root, base) {
   return { files: [...files], diff, untracked };
 }
 
-/** The check scripts' outcome: lint and typecheck what changed, then either targeted tests or, when a changed file has none, the full suite. */
-function runChecks(cwd, base) {
+/** The suite command a check falls back to: the whole suite with `--full`, else the fast tier when a changed file has no test. */
+function suiteCommand(cwd, plan, full) {
+  if (full) return testCommand(cwd, detect(cwd), { tier: "full" });
+  const uncovered = (plan.untested ?? []).filter((file) => !file.startsWith(".bot-herdr/") && fileKind(file) === "code");
+  return uncovered.length ? testCommand(cwd, detect(cwd), { tier: "fast" }) : "";
+}
+
+/** Which tests a check ran: the whole suite, its fast tier, or only targeted tests. */
+const tierOf = (full, command) => (full ? "full" : command ? (/test:fast/.test(command) ? "fast" : "full") : "targeted");
+
+/** The check scripts' outcome: lint and typecheck what changed, then targeted tests, the fast tier when a changed file has none, or the whole suite with `full`. */
+function runChecks(cwd, base, { full: wantFull = false } = {}) {
   const extra = [...(base ? ["--base", base] : []), "--json"];
   const lint = scriptSummary(S.run(cwd, "check_changed", extra, { capture: true }));
   const plan = scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--dry-run"], { capture: true }));
-  const uncovered = (plan.untested ?? []).filter((file) => !file.startsWith(".bot-herdr/") && fileKind(file) === "code");
-  const command = uncovered.length ? testCommand(cwd) : "";
+  const command = suiteCommand(cwd, plan, wantFull);
   // Falling back runs the whole suite: the targeted command must not read as if it ran too.
   const planned = { ...plan, report: (plan.report ?? "").split("\n").filter((line) => !line.startsWith("$ ")).join("\n") };
   const targeted = command ? planned : scriptSummary(S.run(cwd, "run_changed_tests", extra, { capture: true }));
-  const full = command ? runSuite(cwd, command) : null;
+  const full = command ? runSuite(cwd, command, { timeoutMs: wantFull ? FULL_SUITE_TIMEOUT_MS : undefined }) : null;
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
   const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0) };
   const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran);
   const codes = [lint.code, full?.code, command ? undefined : targeted.code].filter((code) => code !== undefined);
-  return { cwd, lint, targeted, full, command, ran, counts, anything, exit: !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0 };
+  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit: !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0 };
 }
 
 /** What ran, in one line before the verdict. */
@@ -1905,8 +1919,8 @@ async function main(argv) {
       const child = task ? W.childWorktree(task, process.cwd()) : null;
       const cwd = child ? child.path : W.taskCwd(task, root);
       const base = flags.base ?? child?.base ?? task?.base ?? null;
-      const { lint, targeted, full, command, ran, counts, anything, exit } = runChecks(cwd, base);
-      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, fallback: command || null, exit };
+      const { lint, targeted, full, command, tier, ran, counts, anything, exit } = runChecks(cwd, base, { full: flags.full === true });
+      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit };
       if (task) T.recordCheck(root, task.id, receipt);
       if (exit !== 0 && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
       if (flags.json) {
@@ -1917,7 +1931,7 @@ async function main(argv) {
       console.log(lint.report ?? "");
       console.log("\n## Tests for what changed (run_changed_tests)");
       console.log(targeted.report ?? "");
-      if (full) console.log(`\nNo targeted test covered the change: ran the full suite (${command})\n${tail(full.out, 40)}`);
+      if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})\n${tail(full.out, 40)}`);
       if (!anything) {
         console.log("\nNO CHECKS: nothing could verify these files");
         process.exit(0);

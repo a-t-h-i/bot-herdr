@@ -208,7 +208,7 @@ const calls = (harness) => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\
 
 function agent(terminal, input, ...args) {
   const r = spawnSync(process.execPath, [BH, "agent", "dev", ...args], {
-    cwd: PROJECT, input, encoding: "utf8", timeout: 20000,
+    cwd: PROJECT, input, encoding: "utf8", timeout: 120000,
     env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: terminal, PATH: "" },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };

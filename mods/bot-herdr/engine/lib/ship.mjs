@@ -269,7 +269,7 @@ function conflictOf(root, path, merge) {
 function defaultCheck(cwd, main) {
   // BH_APP_HOME stays only because `bh check` reads its settings from it; the test runs below it strip it.
   const env = testEnv(process.env, { FORCE_COLOR: "0", ...(process.env.BH_APP_HOME ? { BH_APP_HOME: process.env.BH_APP_HOME } : {}) });
-  const r = spawnSync(process.execPath, [BH, "check", "--base", main, "--no-task"], { cwd, encoding: "utf8", timeout: 900000, env, windowsHide: true });
+  const r = spawnSync(process.execPath, [BH, "check", "--base", main, "--no-task", "--full"], { cwd, encoding: "utf8", timeout: 1_800_000, env, windowsHide: true });
   return { exit: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
 
