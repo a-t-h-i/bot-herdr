@@ -239,7 +239,12 @@ test("a branch-mode task in a repo that does not ignore .bot-herdr/ passes Gates
     t.qa = { risk: "none" };
   });
   writeFileSync(join(dir, "src", "b.mjs"), "export const b = 2;\n");
-  const made = run(["task", "commit", task.id, "-m", "Add b", "--allow-outside", "src/b.mjs"], dir, lead);
+  // A test covers b, so the check runs one: an empty check on a code diff is refused.
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "p", type: "module", scripts: { test: "node --test" } }));
+  mkdirSync(join(dir, "test"), { recursive: true });
+  writeFileSync(join(dir, "test", "b.test.mjs"), 'import { test } from "node:test";\nimport { b } from "../src/b.mjs";\ntest("b", () => { if (b !== 2) throw new Error("b"); });\n');
+  const scope = ["src/b.mjs", "package.json", "test/b.test.mjs"].flatMap((f) => ["--allow-outside", f]);
+  const made = run(["task", "commit", task.id, "-m", "Add b", ...scope], dir, lead);
   assert.equal(made.code, 0, made.err);
   assert.ok(gitOut(dir, "ls-files", "--others", "--exclude-standard").includes(".bot-herdr/"), "the store stays untracked");
   const check = run(["check", "--task", task.id], dir);
@@ -311,4 +316,73 @@ test("bh check flags test-integrity findings once, --no-task does not, and resol
   const r = run(["task", "resolve", id, "--summary-file", "-", "--json"], wt, lead, SUMMARY);
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal(JSON.parse(r.out).resolved, true);
+});
+
+/** The failures `bh task resolve` reports for a thread whose last commit adds `file`, under an empty receipt. */
+async function emptyReceiptFailures(file) {
+  const dir = repo();
+  const { id, wt, lead } = threadTask(dir);
+  writeFileSync(join(wt, file), "x\n");
+  run(["task", "commit", id, "-m", "add", "--allow-outside", file], wt, lead);
+  await greenCheck(dir, id, wt, { ran: { lint: 0, typecheck: 0, tests: 0 } });
+  return JSON.parse(run(["task", "resolve", id, "--json"], wt, lead).out).failures.join("\n");
+}
+
+test("an empty check receipt fails resolve on a code diff but not on a doc-only diff", async () => {
+  assert.match(await emptyReceiptFailures("src/b.mjs"), /ran 0 tests and 0 typecheck on a diff that touches code/);
+  assert.doesNotMatch(await emptyReceiptFailures("README.md"), /ran 0 tests/);
+});
+
+/** A project whose fast and full tiers print the test counts in counts.json, or sleep when it says so. */
+function tieredRepo() {
+  const dir = repo();
+  const suite = 'import { readFileSync } from "node:fs"; const c = JSON.parse(readFileSync("counts.json", "utf8")); if (c.sleep) await new Promise((r) => setTimeout(r, c.sleep)); console.log(`ℹ tests ${c.total}\\nℹ pass ${c.total - c.skipped}\\nℹ skipped ${c.skipped}`);\n';
+  writeFileSync(join(dir, "suite.mjs"), suite);
+  writeFileSync(join(dir, "counts.json"), JSON.stringify({ total: 10, skipped: 0 }));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "p", type: "module", scripts: { "test:fast": "node suite.mjs", test: "node suite.mjs" } }));
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "suite");
+  return dir;
+}
+
+/** `bh check --json` on the thread with these counts: the receipt. */
+function checkWith(dir, id, wt, counts, args = [], extra = {}) {
+  writeFileSync(join(wt, "counts.json"), JSON.stringify(counts));
+  const r = run(["check", "--task", id, "--json", ...args], wt, extra);
+  return { code: r.code, receipt: JSON.parse(r.out) };
+}
+
+test("a timed-out bh check is unknown: durations kept, resolve refused, step done not blocked", async () => {
+  const dir = tieredRepo();
+  const { id, wt, lead } = threadTask(dir);
+  writeFileSync(join(wt, "src", "b.mjs"), "export const b = 2;\n");
+  const { code, receipt } = checkWith(dir, id, wt, { total: 1, skipped: 0, sleep: 5000 }, [], { BH_CHECK_TIMEOUT_MS: "1000" });
+  assert.equal(code, 124);
+  assert.equal(receipt.outcome, "unknown");
+  assert.equal(receipt.timedOut, true);
+  assert.equal(receipt.timeoutSec, 1);
+  for (const k of ["lintMs", "targetedMs", "fullMs", "integrityMs", "totalMs"]) assert.equal(typeof receipt.durations[k], "number", k);
+  assert.match(JSON.parse(run(["task", "resolve", id, "--json"], wt, lead).out).failures.join("\n"), /timed out/);
+  run(["task", "steps", id, "Add b", "More"], dir);
+  assert.equal(run(["task", "step", id, "2", "done"], dir).code, 0);
+});
+
+test("the skipped/count ratchet compares a check only with the last pass of its own tier", async () => {
+  const dir = tieredRepo();
+  const { id, wt } = threadTask(dir);
+  writeFileSync(join(wt, "src", "b.mjs"), "export const b = 2;\n");
+  const first = checkWith(dir, id, wt, { total: 10, skipped: 0 });
+  assert.equal(first.receipt.tier, "fast");
+  assert.equal(first.code, 0);
+  const full = checkWith(dir, id, wt, { total: 7, skipped: 0 }, ["--full"]);
+  assert.equal(full.receipt.tier, "full");
+  assert.equal(full.code, 0, "a full check is not compared with fast");
+  const skipped = checkWith(dir, id, wt, { total: 10, skipped: 1 });
+  assert.equal(skipped.code, 1);
+  assert.match(skipped.receipt.ratchetFailure, /fast tier went from 10 tests \(0 skipped\) to 10 tests \(1 skipped\)/);
+  const fewer = checkWith(dir, id, wt, { total: 9, skipped: 0 });
+  assert.equal(fewer.code, 1);
+  assert.equal(fewer.receipt.outcome, "fail");
+  assert.equal(checkWith(dir, id, wt, { total: 5, skipped: 0 }, ["--full"]).code, 1, "full ratchets against full");
+  assert.equal(checkWith(dir, id, wt, { total: 10, skipped: 0 }).code, 0);
 });

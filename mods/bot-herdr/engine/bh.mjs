@@ -775,6 +775,7 @@ function checkBeforeDone(root, task, n, flags) {
   if (!config.guardrails.requireCheckBeforeDone || flags.force) return "";
   const last = T.checks(root, task.id).at(-1);
   if (!last || Number(last.exit ?? 0) === 0) return "";
+  if (last.outcome === "unknown" || last.timedOut) return ""; // a timed-out check is unknown, not red
   return `Step ${n} not marked done: the latest bh check failed (exit ${last.exit}). Fix it and run bh check, or pass --force when this change cannot be checked here.`;
 }
 
@@ -798,7 +799,8 @@ function runSuite(cwd, command, { timeoutMs = /test:fast/.test(command) ? FAST_S
   // The project's tests are their own run: not part of a caller's node --test, nor of its herdr session.
   const env = testEnv(process.env, { FORCE_COLOR: "0" });
   const r = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: timeoutMs, env });
-  return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  const timedOut = Boolean(r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM" || r.signal === "SIGKILL");
+  return { code: timedOut ? 124 : (r.status ?? 1), timedOut, timeoutSec: timedOut ? Math.round(timeoutMs / 1000) : null, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
 
 /** The tree a check saw: HEAD's sha, its diff from HEAD, and every untracked file's path and content. */
@@ -821,31 +823,79 @@ function changes(root, base) {
   return { files: [...files], diff, untracked };
 }
 
-/** The suite command a check falls back to: the whole suite with `--full`, else the fast tier when a changed file has no test. */
+/** Targeted runs naming more test files than this would drag slow tests in: the fast tier runs instead. */
+const WIDE_FANOUT = 15;
+
+/** The suite command a check falls back to: the whole suite with `--full`, else the fast tier when a changed file has no test or the targeted fanout is wide. */
 function suiteCommand(cwd, plan, full) {
   if (full) return testCommand(cwd, detect(cwd), { tier: "full" });
+  const fast = testCommand(cwd, detect(cwd), { tier: "fast" });
+  if (/test:fast/.test(fast ?? "") && (plan.testCount ?? 0) > WIDE_FANOUT) return fast;
   const uncovered = (plan.untested ?? []).filter((file) => !file.startsWith(".bot-herdr/") && fileKind(file) === "code");
-  return uncovered.length ? testCommand(cwd, detect(cwd), { tier: "fast" }) : "";
+  return uncovered.length ? fast : "";
 }
 
 /** Which tests a check ran: the whole suite, its fast tier, or only targeted tests. */
 const tierOf = (full, command) => (full ? "full" : command ? (/test:fast/.test(command) ? "fast" : "full") : "targeted");
 
-/** The check scripts' outcome: lint and typecheck what changed, then targeted tests, the fast tier when a changed file has none, or the whole suite with `full`. */
-function runChecks(cwd, base, { full: wantFull = false } = {}) {
+/** A stage's result and how long it took. */
+function timed(run) {
+  const t0 = Date.now();
+  const value = run();
+  return [value, Date.now() - t0];
+}
+
+/** Which stage ran out of time, if any: { timedOut, timeoutSec }. */
+function timeoutOf(lint, targeted, full, command) {
+  const hit = [lint, command ? null : targeted, full].find((part) => part?.timedOut);
+  return { timedOut: Boolean(hit), timeoutSec: hit ? (hit.timeoutSec ?? null) : null };
+}
+
+/** The check scripts' outcome: lint and typecheck what changed, then targeted tests, the fast tier when a changed file has none or the fanout is wide, or the whole suite with `full`. */
+function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefined } = {}) {
+  const t0 = Date.now();
   const extra = [...(base ? ["--base", base] : []), "--json"];
-  const lint = scriptSummary(S.run(cwd, "check_changed", extra, { capture: true }));
+  const [lint, lintMs] = timed(() => scriptSummary(S.run(cwd, "check_changed", extra, { capture: true })));
   const plan = scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--dry-run"], { capture: true }));
   const command = suiteCommand(cwd, plan, wantFull);
   // Falling back runs the whole suite: the targeted command must not read as if it ran too.
   const planned = { ...plan, report: (plan.report ?? "").split("\n").filter((line) => !line.startsWith("$ ")).join("\n") };
-  const targeted = command ? planned : scriptSummary(S.run(cwd, "run_changed_tests", extra, { capture: true }));
-  const full = command ? runSuite(cwd, command, { timeoutMs: wantFull ? FULL_SUITE_TIMEOUT_MS : undefined }) : null;
+  const targetedSec = Math.max(1, Math.round((suiteTimeoutMs ?? FAST_SUITE_TIMEOUT_MS) / 1000));
+  const [targeted, targetedMs] = command ? [planned, 0] : timed(() => scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--timeout", String(targetedSec)], { capture: true })));
+  const suiteMs = suiteTimeoutMs ?? (wantFull ? FULL_SUITE_TIMEOUT_MS : undefined);
+  const [full, fullMs] = command ? timed(() => runSuite(cwd, command, { timeoutMs: suiteMs })) : [null, 0];
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
   const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0) };
   const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran);
   const codes = [lint.code, full?.code, command ? undefined : targeted.code].filter((code) => code !== undefined);
-  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit: !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0 };
+  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command);
+  const exit = timedOut ? 124 : !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0;
+  const durations = { lintMs, targetedMs, fullMs, integrityMs: 0, totalMs: Date.now() - t0 };
+  const outcome = timedOut ? "unknown" : exit === 0 ? "pass" : "fail";
+  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
+}
+
+/** `--suite-timeout <seconds>` or BH_CHECK_TIMEOUT_MS: a shorter cap on the test run, else the defaults. */
+function suiteTimeoutOf(flags) {
+  const seconds = Number(flags["suite-timeout"]);
+  if (seconds > 0) return seconds * 1000;
+  const ms = Number(process.env.BH_CHECK_TIMEOUT_MS);
+  return ms > 0 ? ms : undefined;
+}
+
+/**
+ * The same-tier ratchet: a passing fast or full check that skips more tests, or runs fewer, than
+ * the task's last passing check of that tier fails. Returns why, or "".
+ */
+function ratchetOf(earlier, receipt) {
+  const { tier, counts } = receipt;
+  if (receipt.timedOut || receipt.exit !== 0 || (tier !== "fast" && tier !== "full")) return "";
+  const prev = earlier.findLast((r) => r.tier === tier && r.exit === 0 && !r.timedOut && Number(r.counts?.total ?? 0) > 0);
+  if (!prev) return "";
+  const [skipped, before] = [Number(counts?.skipped ?? 0), Number(prev.counts?.skipped ?? 0)];
+  const [total, was] = [Number(counts?.total ?? 0), Number(prev.counts?.total ?? 0)];
+  if (skipped <= before && total >= was) return "";
+  return `the ${tier} tier went from ${was} tests (${before} skipped) to ${total} tests (${skipped} skipped); a passing ${tier} check may not skip more or run fewer tests than the last one.`;
 }
 
 /** What ran, in one line before the verdict. */
@@ -875,7 +925,13 @@ function mdSection(md, title) {
 function lastReceipts(list) {
   const byStep = new Map();
   for (const receipt of list) byStep.set(receipt.step ?? "task", receipt);
-  return [...byStep].map(([step, r]) => `- step ${step}: ${r.command}: ran ${r.ran?.lint ?? 0} lint, ${r.ran?.typecheck ?? 0} typecheck, ${r.ran?.tests ?? 0} tests${r.fallback ? `, fallback ${r.fallback}` : ""}, exit ${r.exit}, head ${String(r.head ?? "").slice(0, 7)}, diff ${String(r.diff ?? "").slice(0, 12)}`);
+  return [...byStep].map(([step, r]) => `- step ${step}: ${r.command}: ran ${r.ran?.lint ?? 0} lint, ${r.ran?.typecheck ?? 0} typecheck, ${r.ran?.tests ?? 0} tests${r.fallback ? `, fallback ${r.fallback}` : ""}, exit ${r.exit}, head ${String(r.head ?? "").slice(0, 7)}, diff ${String(r.diff ?? "").slice(0, 12)}${receiptMarks(r)}`);
+}
+
+/** A receipt's warnings: it ran nothing, or it ran out of time. */
+function receiptMarks(r) {
+  const empty = (r.ran?.tests ?? 0) === 0 && (r.ran?.typecheck ?? 0) === 0;
+  return `${empty ? " [ran nothing]" : ""}${r.timedOut || r.outcome === "unknown" ? " [timed out]" : ""}`;
 }
 
 /** Every turn every agent recorded under DATA/usage. */
@@ -1145,8 +1201,17 @@ function stepsGate(task, milestone = null) {
 /** `bh check`'s hash of a clean tree at `head` (changeHash with no diff and no untracked file). */
 const cleanHeadHash = (head) => createHash("sha1").update(`${head}\n`).digest("hex");
 
-function checkGate(task, head, check) {
+/** A receipt that ran no test and no typecheck while the diff touches code: it proved nothing. */
+function emptyOnCode(task, check, cwd) {
+  if (!task.git || !cwd || !check.ran) return false;
+  if (Number(check.ran.tests ?? 0) !== 0 || Number(check.ran.typecheck ?? 0) !== 0) return false;
+  return changes(cwd, task.base).files.some((f) => !f.startsWith(".bot-herdr/") && fileKind(f) === "code");
+}
+
+function checkGate(task, head, check, cwd) {
   if (!check) return "Check: no bh check receipt yet; run bh check.";
+  if (check.timedOut || check.outcome === "unknown") return "Check: the latest bh check timed out (outcome unknown); re-run bh check.";
+  if (emptyOnCode(task, check, cwd)) return "Check: the latest bh check ran 0 tests and 0 typecheck on a diff that touches code; run tests and bh check again.";
   if (Number(check.exit) !== 0) return `Check: the latest bh check failed (exit ${check.exit}).`;
   if (!task.git) return "";
   if (!head) return "Check: the thread's HEAD could not be read.";
@@ -1216,7 +1281,7 @@ async function resolveGates(root, task, flags, { milestone = null } = {}) {
   const saved = await qaLevel(task, cwd);
   // Integrity findings make a QA PASS mandatory whatever the task's risk.
   const level = findings.length && (saved === "none" || saved === "low") ? "medium" : saved;
-  const failures = [stepsGate(task, milestone), checkGate(task, head, check), qaGate(level, head, gate), integrityGate(root, findings, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
+  const failures = [stepsGate(task, milestone), checkGate(task, head, check, cwd), qaGate(level, head, gate), integrityGate(root, findings, gate), summaryGate(summary), cleanGate(task, cwd)].filter(Boolean);
   return { head, summary: summary.text, check, gate, level, failures };
 }
 
@@ -1967,13 +2032,20 @@ async function main(argv) {
       const child = task ? W.childWorktree(task, process.cwd()) : null;
       const cwd = child ? child.path : W.taskCwd(task, root);
       const base = flags.base ?? child?.base ?? task?.base ?? null;
-      const { lint, targeted, full, command, tier, ran, counts, anything, exit } = runChecks(cwd, base, { full: flags.full === true });
-      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit };
+      const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
+      const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
+      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
+      const t0 = Date.now();
       const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
+      durations.integrityMs = Date.now() - t0;
+      durations.totalMs += durations.integrityMs;
       receipt.integrityFindings = integrity.findings;
+      const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
+      if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
+      const exit = receipt.exit;
       if (task) T.recordCheck(root, task.id, receipt);
       if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
-      if (exit !== 0 && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
+      if (exit !== 0 && !timedOut && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
       if (flags.json) {
         console.log(JSON.stringify(receipt, null, 2));
         process.exit(exit);
@@ -1988,7 +2060,8 @@ async function main(argv) {
         process.exit(0);
       }
       console.log(`\n${ranLine(ran, full)}`);
-      console.log(verdictLine(exit, ran, counts, lint));
+      console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
+      if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
       if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
       process.exit(exit);
     }

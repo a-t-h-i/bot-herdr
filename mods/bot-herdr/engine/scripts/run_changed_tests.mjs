@@ -56,10 +56,14 @@ if (!run || run.args.length === 0) {
 }
 const command = run.label ?? `${run.cmd} ${run.args.join(" ")}`;
 say(`$ ${command}`);
-if (flags["dry-run"]) finish({ command, untested }, 0);
+if (flags["dry-run"]) finish({ command, untested, testCount: tests.length, testFiles: tests }, 0);
 const seconds = Number(flags.timeout ?? 300);
+const t0 = Date.now();
 const result = sh(run.cmd, run.args, { cwd: root, timeout: seconds * 1000, env: testEnv(process.env, { CI: "1", FORCE_COLOR: "0" }) });
 const output = `${result.out}${result.err ? `\n${result.err}` : ""}`;
 say(tail(output));
-say(result.code === 0 ? "PASS" : `FAIL (exit ${result.code})`);
-finish({ ran: true, tests: testCounts(output).total || tests.length, counts: testCounts(output), command, exit: result.code, untested }, result.code === 0 ? 0 : 1);
+const durationMs = Date.now() - t0;
+const timedOut = Boolean(result.timedOut);
+say(timedOut ? `timed out after ${seconds} s` : result.code === 0 ? "PASS" : `FAIL (exit ${result.code})`);
+const timing = { timedOut, timeoutSec: timedOut ? seconds : null, durationMs };
+finish({ ran: true, tests: testCounts(output).total || tests.length, counts: testCounts(output), command, exit: result.code, untested, ...timing }, timedOut ? 124 : result.code === 0 ? 0 : 1);

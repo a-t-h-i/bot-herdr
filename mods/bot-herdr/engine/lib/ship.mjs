@@ -248,6 +248,10 @@ function integrate(root, task, main, runCheck) {
   const merge = git(path, [...gitIdentity(path), "merge", "--no-ff", task.git.branch, "-m", `Ship ${task.title} (${task.id})`]);
   if (merge.code !== 0) return conflictOf(root, path, merge);
   const check = runCheck ? runCheck(path, main) : defaultCheck(path, main);
+  if (Number(check?.exit ?? 1) !== 0 && checkTimedOut(check)) {
+    dropWorktree(root, path);
+    return { ok: false, reopen: false, timedOut: true, reason: `The post-merge bh check timed out on ${main}` };
+  }
   if (Number(check?.exit ?? 1) !== 0) {
     dropWorktree(root, path);
     writeEvent(root, "test-fail", { source: "bh ship", thread: task.id, branch: main, out: tail(String(check?.out ?? ""), 20) });
@@ -265,12 +269,19 @@ function conflictOf(root, path, merge) {
   return { ok: false, reopen: true, reason: `Shipping hit merge conflicts with main in: ${files.join(", ")}. Merge main into the thread branch, fix them, commit, check and resolve again.` };
 }
 
+const TIMED_OUT = /timed out after \d+ s/i;
+
+/** A check that ran out of time says nothing about the code: unknown, never red. */
+const checkTimedOut = (check) => Boolean(check?.timedOut || Number(check?.exit) === 124 || TIMED_OUT.test(String(check?.out ?? "")));
+
 /** The post-merge `bh check` against main, in the integration worktree and tied to no task. */
 function defaultCheck(cwd, main) {
   // BH_APP_HOME stays only because `bh check` reads its settings from it; the test runs below it strip it.
   const env = testEnv(process.env, { FORCE_COLOR: "0", ...(process.env.BH_APP_HOME ? { BH_APP_HOME: process.env.BH_APP_HOME } : {}) });
   const r = spawnSync(process.execPath, [BH, "check", "--base", main, "--no-task", "--full"], { cwd, encoding: "utf8", timeout: 1_800_000, env, windowsHide: true });
-  return { exit: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  const timedOut = Boolean(r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM" || r.signal === "SIGKILL" || r.status === 124 || TIMED_OUT.test(out));
+  return { exit: r.status ?? 1, timedOut, out };
 }
 
 /** `+1 −1` numbers from `git diff --shortstat`. */

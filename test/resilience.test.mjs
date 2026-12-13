@@ -453,3 +453,19 @@ test("bh team save keeps an agent's fallback chain through roster.clean", () => 
   const dev = team.agents.find((a) => a.role === "dev");
   assert.deepEqual(dev.fallbacks, [{ harness: "codex", model: "gpt-5", effort: "high" }]);
 });
+
+test("timed-out check receipts are unknown, not failures: they never trip the thrash breaker", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const RZ = await lib("lib/resilience.mjs");
+  const dir = mkdtempSync(join(tmp, "thrash-"));
+  const task = T.newTask(dir, { request: "Slow suite", title: "Slow suite" });
+  T.saveTask(dir, task);
+  const timedOut = { at: "x", diff: "same", exit: 124, outcome: "unknown", timedOut: true, timeoutSec: 1 };
+  for (let i = 0; i < 4; i++) T.recordCheck(dir, task.id, timedOut);
+  assert.equal(RZ.checkTaskBudget(dir, task.id).tripped, null);
+  for (let i = 0; i < 2; i++) T.recordCheck(dir, task.id, { at: "x", diff: "same", exit: 1 });
+  T.recordCheck(dir, task.id, timedOut);
+  assert.equal(RZ.checkTaskBudget(dir, task.id).tripped, null, "two real failures, the timeout between them skipped");
+  T.recordCheck(dir, task.id, { at: "x", diff: "same", exit: 1 });
+  assert.equal(RZ.checkTaskBudget(dir, task.id).tripped, "thrash");
+});

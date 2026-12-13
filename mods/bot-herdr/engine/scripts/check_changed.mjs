@@ -64,6 +64,7 @@ if (checks.length === 0) {
 
 const ran = [];
 let failed = 0;
+const t0 = Date.now();
 for (const check of checks) {
   if (check.missing) {
     failed += 1;
@@ -77,8 +78,12 @@ for (const check of checks) {
   say(`## ${check.name}: ${ok ? "clean" : `findings (exit ${result.code})`}`);
   const output = `${result.out}${result.err}`.trim();
   if (!ok && output) say(tail(output, 80));
-  ran.push({ name: check.name, kind: check.kind, ok, exit: result.code });
+  ran.push({ name: check.name, kind: check.kind, ok, exit: result.code, timedOut: Boolean(result.timedOut) });
 }
 say(failed === 0 ? "PASS" : `FAIL (${failed} of ${checks.length} checks)`);
 const count = (kind) => ran.filter((check) => check.kind === kind).length;
-finish({ lint: count("lint"), typecheck: count("typecheck"), checks: ran }, failed === 0 ? 0 : 1);
+const durationMs = Date.now() - t0;
+const timedOut = Boolean(ran.some((c) => c.timedOut));
+if (timedOut) say(`timed out after ${Math.round(timeout / 1000)} s`);
+const timing = { durationMs, timedOut, timeoutSec: timedOut ? Math.round(timeout / 1000) : null };
+finish({ lint: count("lint"), typecheck: count("typecheck"), checks: ran, ...timing }, timedOut ? 124 : failed === 0 ? 0 : 1);

@@ -363,9 +363,10 @@ export const myAddress = () => process.env.HC_TERMINAL_ID || null;
 
 export function sh(cmd, args, opts = {}) {
   try {
-    return { code: 0, out: execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts }) };
+    return { code: 0, out: execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts }), timedOut: false, signal: null };
   } catch (e) {
-    return { code: e.status ?? 1, out: String(e.stdout ?? ""), err: String(e.stderr ?? e.message ?? "") };
+    const timedOut = Boolean(e.code === "ETIMEDOUT" || e.signal === "SIGTERM" || e.signal === "SIGKILL");
+    return { code: e.status ?? 1, out: String(e.stdout ?? ""), err: String(e.stderr ?? e.message ?? ""), timedOut, signal: e.signal ?? null };
   }
 }
 
