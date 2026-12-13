@@ -7,7 +7,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
@@ -2326,40 +2326,51 @@ async function main(argv) {
       const child = task ? W.childWorktree(task, process.cwd()) : null;
       const cwd = child ? child.path : W.taskCwd(task, root);
       const base = flags.base ?? child?.base ?? task?.base ?? null;
-      const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
-      const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
-      const receipt = { at: now(), from: flags.from ?? actor(), step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
-      const t0 = Date.now();
-      const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
-      durations.integrityMs = Date.now() - t0;
-      durations.totalMs += durations.integrityMs;
-      receipt.integrityFindings = integrity.findings;
-      const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
-      if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
-      const exit = receipt.exit;
-      const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
-      receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
-      if (task) T.recordCheck(root, task.id, receipt);
-      if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
-      if (exit !== 0 && !timedOut && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
-      if (flags.json) {
-        console.log(JSON.stringify(receipt, null, 2));
-        process.exit(exit);
+      const agent = flags.from ?? actor();
+      const marker = task && !flags["no-task"] ? store(root, "tasks", task.id, `check-in-progress-${slug(agent)}.json`) : null;
+      if (marker) writeJson(marker, { pid: process.pid, agent, cwd, startedAt: now() });
+      let exitCode = 0;
+      try {
+        const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
+        const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
+        const receipt = { at: now(), from: agent, step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
+        const t0 = Date.now();
+        const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
+        durations.integrityMs = Date.now() - t0;
+        durations.totalMs += durations.integrityMs;
+        receipt.integrityFindings = integrity.findings;
+        const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
+        if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
+        const exit = receipt.exit;
+        const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
+        receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
+        if (task) T.recordCheck(root, task.id, receipt);
+        if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
+        if (exit !== 0 && !timedOut && !task && !child && !inWorktree(cwd)) SCH.writeEvent(root, "test-fail", { source: "bh check", head: receipt.head, counts, from: receipt.from });
+        if (flags.json) {
+          console.log(JSON.stringify(receipt, null, 2));
+          exitCode = exit;
+        } else {
+          const red = exit !== 0 && !timedOut;
+          if (!red) printCheckReports(lint, targeted);
+          if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
+          if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+          if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
+          if (!anything) {
+            console.log("\nNO CHECKS: nothing could verify these files");
+            exitCode = 0;
+          } else {
+            console.log(`\n${ranLine(ran, full)}`);
+            console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
+            if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
+            if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
+            exitCode = exit;
+          }
+        }
+      } finally {
+        if (marker) rmSync(marker, { force: true });
       }
-      const red = exit !== 0 && !timedOut;
-      if (!red) printCheckReports(lint, targeted);
-      if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
-      if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
-      if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
-      if (!anything) {
-        console.log("\nNO CHECKS: nothing could verify these files");
-        process.exit(0);
-      }
-      console.log(`\n${ranLine(ran, full)}`);
-      console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
-      if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
-      if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
-      process.exit(exit);
+      process.exit(exitCode);
     }
 
     case "ask": {

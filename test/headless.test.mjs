@@ -292,7 +292,7 @@ test("bh agent: a failed child turn reports an unknown outcome to the board and 
   writeFileSync(stand, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(hcLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
   const r = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-fail", "--parent", "t9", "--task", task.id, "--step", "1", "--", "please fail"], {
     cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
-    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "f1", PATH: "", BH_HC: stand },
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "f1", PATH: "", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
   });
   const note = T.board(PROJECT, task.id).find((e) => e.kind === "note" && /Turn failed \(unknown outcome\)/.test(e.text));
   assert.ok(note, `no failure note on the board: ${r.err}`);
@@ -432,4 +432,278 @@ test("bh usage: tokens where the harness reports them, minutes only elsewhere", 
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^Dev \(claude-sonnet-5-5\): 1 turns, 120 input, 30 output, 5 cache, \$0\.012, [\d.]+ min$/);
   assert.match(lines[1], /^Dev: 1 turns, [\d.]+ min$/);
+});
+
+// ── Step 11: landing gate, 3x transient retry, session preservation, crash worktree cleanup ──
+
+function setCustomClaude(scriptFile) {
+  mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+  writeFileSync(join(APP, "data", "bot-herdr", "agents.json"), JSON.stringify({
+    agents: [{ role: "dev", harness: "claude", model: "claude-sonnet-5-5", effort: "" }],
+    known: [{ key: "claude", name: "claude", run: [process.execPath, scriptFile], installed: true }],
+  }));
+}
+
+function makeFakeStand(logFile) {
+  const stand = join(tmp, `hc-stand-${Math.random().toString(36).slice(2, 7)}.mjs`);
+  writeFileSync(stand, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+  return stand;
+}
+
+test("Step 11: landing gate re-prompts a headless child once when bh report is missing", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const task = T.newTask(PROJECT, { request: "Landing gate once", steps: ["Build"] });
+  const reportFile = join(PROJECT, ".bot-herdr", "tasks", task.id, "reports", "dev-lg.md");
+  mkdirSync(join(PROJECT, ".bot-herdr", "tasks", task.id, "reports"), { recursive: true });
+  writeFileSync(reportFile, "## Summary\nDone.\n");
+  const countFile = join(tmp, "lg1-count.txt");
+  const callLog = join(tmp, "lg1-calls.jsonl");
+  const script = join(tmp, "claude-lg1.mjs");
+  writeFileSync(script, [
+    'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
+    'import { spawnSync } from "node:child_process";',
+    `const countFile = ${JSON.stringify(countFile)};`,
+    `const callLog = ${JSON.stringify(callLog)};`,
+    'const n = existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) + 1 : 1;',
+    'writeFileSync(countFile, String(n));',
+    'const prompt = readFileSync(0, "utf8");',
+    'appendFileSync(callLog, JSON.stringify({ n, argv: process.argv.slice(2), prompt }) + "\\n");',
+    'console.log(JSON.stringify({ type: "system", subtype: "init" }));',
+    'if (n === 2) {',
+    `  spawnSync(process.execPath, [${JSON.stringify(BH)}, "check", "--task", ${JSON.stringify(task.id)}], { cwd: ${JSON.stringify(PROJECT)}, env: process.env, encoding: "utf8" });`,
+    `  spawnSync(process.execPath, [${JSON.stringify(BH)}, "report", ${JSON.stringify(task.id)}, "--step", "1", "--file", ${JSON.stringify(reportFile)}, "Completed on reprompt"], { cwd: ${JSON.stringify(PROJECT)}, env: process.env, encoding: "utf8" });`,
+    '}',
+    'console.log(JSON.stringify({ type: "result", subtype: "success", result: "turn " + n }));',
+  ].join("\n"));
+  setCustomClaude(script);
+  const stand = makeFakeStand(join(tmp, "hc-lg1.log"));
+  const r = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-lg", "--parent", "t0", "--task", task.id, "--step", "1", "--", "build it"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "lg1", PATH: "", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const seen = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(seen.length, 2, "re-prompted exactly once");
+  assert.equal(seen[1].argv[seen[1].argv.indexOf("--resume") + 1], seen[0].argv[seen[0].argv.indexOf("--session-id") + 1], "re-prompt resumes the same session");
+  const board = T.board(PROJECT, task.id);
+  assert.ok(board.some((e) => e.kind === "note" && /Landing gate: re-prompting dev-lg once/.test(e.text)), JSON.stringify(board));
+  assert.ok(board.some((e) => e.kind === "done" && e.from === "dev-lg"), JSON.stringify(board));
+  assert.equal(board.some((e) => e.kind === "flag"), false, "no flag when child reports on the re-prompt");
+});
+
+test("Step 11: landing gate posts a flag on second miss and checks in-progress marker without re-prompting twice", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { store } = await lib("lib/core.mjs");
+  const task = T.newTask(PROJECT, { request: "Landing gate miss", steps: ["Build"] });
+  const marker = store(PROJECT, "tasks", task.id, "check-in-progress-dev-lg2.json");
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, agent: "dev-lg2", cwd: PROJECT, startedAt: new Date().toISOString() }));
+  const callLog = join(tmp, "lg2-calls.jsonl");
+  const script = join(tmp, "claude-lg2.mjs");
+  writeFileSync(script, [
+    'import { appendFileSync, readFileSync } from "node:fs";',
+    `const callLog = ${JSON.stringify(callLog)};`,
+    'const prompt = readFileSync(0, "utf8");',
+    'appendFileSync(callLog, JSON.stringify({ argv: process.argv.slice(2), prompt }) + "\\n");',
+    'console.log(JSON.stringify({ type: "system", subtype: "init" }));',
+    'console.log(JSON.stringify({ type: "result", subtype: "success", result: "still no report" }));',
+  ].join("\n"));
+  setCustomClaude(script);
+  const stand = makeFakeStand(join(tmp, "hc-lg2.log"));
+  try {
+    const r = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-lg2", "--parent", "t0", "--task", task.id, "--step", "1", "--", "build it"], {
+      cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+      env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "lg2", PATH: "", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+    });
+    assert.equal(r.status, 0, r.stderr);
+  } finally {
+    rmSync(marker, { force: true });
+  }
+  const seen = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(seen.length, 2, "never re-prompted a second time");
+  assert.match(seen[1].prompt, /bh check.*still running/);
+  const board = T.board(PROJECT, task.id);
+  const note = board.find((e) => e.kind === "note" && /Landing gate: re-prompting dev-lg2 once/.test(e.text));
+  assert.ok(note, JSON.stringify(board));
+  assert.match(note.text, /bh check is still running/);
+  const flag = board.find((e) => e.kind === "flag" && e.from === "dev-lg2");
+  assert.ok(flag, JSON.stringify(board));
+  assert.match(flag.text, /dev-lg2 ended a second time without reporting/);
+
+  // bh check cleans up its own check-in-progress marker when finished
+  const chk = spawnSync(process.execPath, [BH, "check", "--task", task.id, "--from", "dev-chk"], {
+    cwd: PROJECT, encoding: "utf8", timeout: 60000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "", BH_AGENT: "dev-chk" },
+  });
+  assert.equal(chk.status, 0, chk.stderr);
+  assert.equal(existsSync(store(PROJECT, "tasks", task.id, "check-in-progress-dev-chk.json")), false, "check-in-progress marker removed after bh check");
+});
+
+test("Step 11: transient failures retry up to 3x with prior actions and report unknown when exhausted", async () => {
+  const { classifyFailure } = await lib("lib/failures.mjs");
+  const { isTransientFailure, retryBackoffSchedule, TRANSIENT_RETRY_MAX, DEFAULT_RETRY_BACKOFF_MS } = await lib("lib/agent.mjs");
+  assert.equal(TRANSIENT_RETRY_MAX, 3);
+  assert.deepEqual(DEFAULT_RETRY_BACKOFF_MS, [2000, 5000, 10000]);
+  assert.deepEqual(retryBackoffSchedule({ BH_RETRY_BACKOFF_MS: "0,10,20" }), [0, 10, 20]);
+  for (const msg of ["socket hang up", "fetch failed", "ECONNABORTED", "ETIMEDOUT", "network error", "connection reset"]) {
+    const f = classifyFailure({ harness: "claude", error: msg });
+    assert.equal(f.kind, "crash", msg);
+    assert.equal(isTransientFailure(f), true, msg);
+  }
+  assert.equal(isTransientFailure({ kind: "rate_limit", retryAfterMs: 5000 }), true);
+  assert.equal(isTransientFailure({ kind: "rate_limit", retryAfterMs: 300_000 }), false);
+  assert.equal(isTransientFailure({ kind: "quota", retryAfterMs: null }), false);
+
+  const T = await lib("lib/tasks.mjs");
+  const task = T.newTask(PROJECT, { request: "Transient retry", steps: ["Build"] });
+  const reportFile = join(PROJECT, ".bot-herdr", "tasks", task.id, "reports", "dev-rt.md");
+  mkdirSync(join(PROJECT, ".bot-herdr", "tasks", task.id, "reports"), { recursive: true });
+  writeFileSync(reportFile, "## Summary\nRecovered.\n");
+  const countFile = join(tmp, "rt1-count.txt");
+  const callLog = join(tmp, "rt1-calls.jsonl");
+  const script = join(tmp, "claude-rt1.mjs");
+  writeFileSync(script, [
+    'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
+    'import { spawnSync } from "node:child_process";',
+    `const countFile = ${JSON.stringify(countFile)};`,
+    `const callLog = ${JSON.stringify(callLog)};`,
+    'const n = existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) + 1 : 1;',
+    'writeFileSync(countFile, String(n));',
+    'const prompt = readFileSync(0, "utf8");',
+    'appendFileSync(callLog, JSON.stringify({ n, argv: process.argv.slice(2), prompt }) + "\\n");',
+    'console.log(JSON.stringify({ type: "system", subtype: "init" }));',
+    'if (n <= 2) {',
+    '  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "src/retry-" + n + ".js" } }] } }));',
+    '  process.stderr.write("socket hang up\\n");',
+    '  process.exitCode = 2;',
+    '} else {',
+    `  spawnSync(process.execPath, [${JSON.stringify(BH)}, "report", ${JSON.stringify(task.id)}, "--step", "1", "--file", ${JSON.stringify(reportFile)}, "Done after retries"], { cwd: ${JSON.stringify(PROJECT)}, env: process.env, encoding: "utf8" });`,
+    '  console.log(JSON.stringify({ type: "result", subtype: "success", result: "recovered on attempt 3" }));',
+    '}',
+  ].join("\n"));
+  setCustomClaude(script);
+  const stand = makeFakeStand(join(tmp, "hc-rt1.log"));
+  const r = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-rt", "--parent", "t0", "--task", task.id, "--step", "1", "--", "do work"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "rt1", PATH: "", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const attempts = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(attempts.length, 3, "2 crashes then success on attempt 3");
+  assert.match(attempts[1].prompt, /Read src\/retry-1\.js/);
+  assert.match(attempts[1].prompt, /bh report/);
+  assert.match(attempts[2].prompt, /Read src\/retry-2\.js/);
+
+  // Exhaust all 3 retries (4 total attempts) -> board note + parent [child-outcome] status=unknown
+  const task2 = T.newTask(PROJECT, { request: "Exhaust retries", steps: ["Build"] });
+  const failLog = join(tmp, "rt2-calls.jsonl");
+  const failScript = join(tmp, "claude-rt2.mjs");
+  writeFileSync(failScript, [
+    'import { appendFileSync, readFileSync } from "node:fs";',
+    `const failLog = ${JSON.stringify(failLog)};`,
+    'appendFileSync(failLog, JSON.stringify({ argv: process.argv.slice(2), prompt: readFileSync(0, "utf8") }) + "\\n");',
+    'process.stderr.write("ECONNRESET\\n");',
+    'process.exitCode = 2;',
+  ].join("\n"));
+  setCustomClaude(failScript);
+  const hcLog2 = join(tmp, "hc-rt2.log");
+  const stand2 = makeFakeStand(hcLog2);
+  const r2 = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-rt2", "--parent", "t8", "--task", task2.id, "--step", "1", "--", "do work"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "rt2", PATH: "", BH_HC: stand2, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  const failAttempts = readFileSync(failLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(failAttempts.length, 4, "1 initial + 3 retries = 4 total attempts");
+  const note2 = T.board(PROJECT, task2.id).find((e) => e.kind === "note" && /Turn failed \(unknown outcome\)/.test(e.text));
+  assert.ok(note2, "board note recorded when retries exhausted");
+  const sends2 = readFileSync(hcLog2, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === "send" && a[1] === "t8");
+  assert.ok(sends2.some((a) => /^\[child-outcome\] dev-rt2 status=unknown:/.test(a[2])), JSON.stringify(sends2));
+});
+
+test("Step 11: first-turn session is preserved when tools ran and omitted when zero tools ran", () => {
+  const withTool = join(tmp, "claude-sess-tool.mjs");
+  writeFileSync(withTool, [
+    'import { readFileSync } from "node:fs";',
+    'readFileSync(0, "utf8");',
+    'console.log(JSON.stringify({ type: "system", subtype: "init" }));',
+    'console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "src/keep.js" } }] } }));',
+    'process.stderr.write("fatal crash after tool\\n");',
+    'process.exitCode = 2;',
+  ].join("\n"));
+  setCustomClaude(withTool);
+  const r1 = spawnSync(process.execPath, [BH, "agent", "dev", "--", "run"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "s-keep", PATH: "", BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r1.status, 0, r1.stderr);
+  const kept = JSON.parse(readFileSync(join(APP, "data", "bot-herdr", "sessions", "dev-s-keep.json"), "utf8"));
+  assert.ok(kept.session, "session preserved when tools ran before crash");
+  assert.equal(kept.sessions?.claude, kept.session);
+
+  const noTool = join(tmp, "claude-sess-notool.mjs");
+  writeFileSync(noTool, [
+    'import { readFileSync } from "node:fs";',
+    'readFileSync(0, "utf8");',
+    'process.stderr.write("fatal crash before any tool\\n");',
+    'process.exitCode = 2;',
+  ].join("\n"));
+  setCustomClaude(noTool);
+  const r2 = spawnSync(process.execPath, [BH, "agent", "dev", "--", "run"], {
+    cwd: PROJECT, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "s-drop", PATH: "", BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  const dropped = JSON.parse(readFileSync(join(APP, "data", "bot-herdr", "sessions", "dev-s-drop.json"), "utf8"));
+  assert.equal(dropped.session, null, "session not saved when zero tools ran before crash");
+});
+
+test("Step 11: unchanged child worktree is dropped on crash while dirty child worktree is kept", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const W = await lib("lib/workspace.mjs");
+  const repo = mkdtempSync(join(tmp, "crash-wt-"));
+  const git = (cwd, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+  assert.equal(git(repo, "init", "-q", "-b", "main").status, 0);
+  writeFileSync(join(repo, "a.js"), "export const a = 1;\n");
+  git(repo, "add", "-A");
+  assert.equal(git(repo, "commit", "-q", "-m", "init").status, 0);
+
+  const task = T.newTask(repo, { request: "Drop unchanged crash worktree", steps: ["Build"] });
+  const wtClean = W.createChildWorktree({ task, name: "dev-clean-crash", cwd: repo, root: repo });
+  const wtDirty = W.createChildWorktree({ task, name: "dev-dirty-crash", cwd: repo, root: repo });
+  assert.equal(typeof wtClean, "object");
+  assert.equal(typeof wtDirty, "object");
+  T.updateTask(repo, task.id, (t) => {
+    t.children = [
+      { name: "dev-clean-crash", agent: "Dev", step: 1, state: "open", path: wtClean.path, branch: wtClean.branch, base: wtClean.base },
+      { name: "dev-dirty-crash", agent: "Dev", step: 1, state: "open", path: wtDirty.path, branch: wtDirty.branch, base: wtDirty.base },
+    ];
+  });
+  writeFileSync(join(wtDirty.path, "a.js"), "export const a = 2;\n");
+
+  const crashScript = join(tmp, "claude-crash-wt.mjs");
+  writeFileSync(crashScript, 'import { readFileSync } from "node:fs";\nreadFileSync(0, "utf8");\nprocess.stderr.write("ECONNRESET\\n");\nprocess.exitCode = 2;\n');
+  setCustomClaude(crashScript);
+  const stand = makeFakeStand(join(tmp, "hc-wt-crash.log"));
+
+  // Clean worktree crashes -> dropped
+  const r1 = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-clean-crash", "--parent", "t9", "--task", task.id, "--step", "1", "--", "work"], {
+    cwd: wtClean.path, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "wtc1", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(existsSync(wtClean.path), false, "unchanged worktree removed on crash");
+  const recClean = T.loadTask(repo, task.id).children.find((c) => c.name === "dev-clean-crash");
+  assert.equal(recClean.state, "dropped");
+  assert.equal(recClean.dropReason, "failed before changing anything");
+  assert.ok(recClean.droppedAt);
+
+  // Dirty worktree crashes -> kept
+  const r2 = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-dirty-crash", "--parent", "t9", "--task", task.id, "--step", "1", "--", "work"], {
+    cwd: wtDirty.path, input: "", encoding: "utf8", timeout: 120000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "wtc2", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(existsSync(wtDirty.path), true, "dirty worktree kept on crash");
+  const recDirty = T.loadTask(repo, task.id).children.find((c) => c.name === "dev-dirty-crash");
+  assert.equal(recDirty.state, "open");
 });

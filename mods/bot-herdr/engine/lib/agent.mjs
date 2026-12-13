@@ -27,6 +27,7 @@ import { HEADLESS, agentUser, asRoot, compactSession, headless, interactive, lau
 import { classifyFailure } from "./failures.mjs";
 import { cooldownKey, dirtyTreeHandoff, fallbackPlan, isCooledDown, pickFallback, readCooldowns, recordCooldown, recordFailover, resilienceConfig } from "./resilience.mjs";
 import * as Q from "./ask.mjs";
+import * as W from "./workspace.mjs";
 import { contextWindowFor, isGoalThread } from "./workthread.mjs";
 
 export { accessOf };
@@ -271,6 +272,105 @@ export function roleFor(mode, agent) {
 /** The share of the model's context window one turn's input may fill before a thread lead rotates. */
 export const ROTATE_AT = 0.65;
 const CONTEXT_FULL = "Context is 65% full: finish this step, then run bh goal checkpoint.";
+
+/** Transient error retry cap and default growing backoff schedule (ms). */
+export const TRANSIENT_RETRY_MAX = 3;
+export const DEFAULT_RETRY_BACKOFF_MS = [2000, 5000, 10000];
+
+/** Backoff schedule in ms: optional comma-separated override via BH_RETRY_BACKOFF_MS. */
+export function retryBackoffSchedule(env = process.env) {
+  const raw = String(env?.BH_RETRY_BACKOFF_MS ?? "").trim();
+  if (!raw) return DEFAULT_RETRY_BACKOFF_MS;
+  const parsed = raw.split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+  return parsed.length ? parsed : DEFAULT_RETRY_BACKOFF_MS;
+}
+
+/** Whether a classified failure is transient and worth retrying on the same harness. */
+export function isTransientFailure(failure) {
+  if (!failure) return false;
+  if (failure.kind === "crash") return true;
+  return failure.kind === "rate_limit" && (failure.retryAfterMs ?? 0) < 300_000;
+}
+
+const sleep = (ms) => (ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
+
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** True when a live `bh check` marker exists for this agent; cleans up dead-pid markers. */
+function checkInProgress(root, taskId, who) {
+  const file = store(root, "tasks", taskId, `check-in-progress-${slug(who)}.json`);
+  if (!exists(file)) return false;
+  const marker = readJson(file, null);
+  if (marker && pidAlive(marker.pid)) return true;
+  rmSync(file, { force: true });
+  return false;
+}
+
+/** True when `who` posted a `done` or `blocker` entry on `taskId` during this turn. */
+function childReported(root, taskId, who, { sinceAt, sinceN }) {
+  try {
+    return T.board(root, taskId).some((e) => {
+      if ((e.kind !== "done" && e.kind !== "blocker") || e.from !== who) return false;
+      return Number.isFinite(Number(e.n)) ? Number(e.n) > sinceN : Boolean(e.at && String(e.at) >= sinceAt);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function shortGitStatus(cwd) {
+  try {
+    return W.runGit(cwd, ["status", "--short"]).split("\n").filter(Boolean).slice(0, 20).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+/** Retry prompt summarizing prior tool actions so the harness resumes cleanly. */
+function transientRetryPrompt({ attempt, max, reason, actions, basePrompt, cwd }) {
+  const lines = [
+    `## Retry (${attempt}/${max}) after transient error`,
+    "",
+    `The previous attempt failed transiently (${reason}). Continue from the current workspace state without repeating work that already succeeded; \`bh report\` and \`bh task commit\` are safe to repeat if needed.`,
+  ];
+  const recent = actions.map((a) => String(a ?? "").trim()).filter(Boolean).slice(-20);
+  if (recent.length) lines.push("", "### Actions already taken", ...recent.map((a) => `- ${a}`));
+  const gitStatus = shortGitStatus(cwd);
+  if (gitStatus) lines.push("", "### Uncommitted changes", "", "```", gitStatus, "```");
+  lines.push("", "### Original request", "", basePrompt);
+  return lines.join("\n");
+}
+
+function landingGatePrompt({ runningCheck, hasReport }) {
+  const reasons = [
+    runningCheck ? "`bh check` is still running" : "",
+    !hasReport ? "`bh report` has not been recorded yet" : "",
+  ].filter(Boolean);
+  return [
+    `Landing gate: your turn ended before finishing (${reasons.join(" and ")}).`,
+    "Wait for or complete `bh check`, then run `bh report` (or post a `blocker` on the board if stuck) before stopping.",
+  ].join("\n\n");
+}
+
+function isWorktreeUnchanged(child) {
+  if (!child?.path || !exists(child.path)) return false;
+  try {
+    if (W.runGit(child.path, ["status", "--porcelain"])) return false;
+    if (child.base && W.runGit(child.path, ["diff", "--name-only", `${child.base}..HEAD`])) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // Input that is not the user's own words: a child's report, a brief update, Main's notices, answers (logged by bh answer).
 const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake |The user answered your questions)/;
@@ -560,7 +660,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       syncHarness({ announce: false });
       return prompt;
     }
-    const handoff = dirtyTreeHandoff({ cwd, root, task, step, from: `${from.harness}:${from.model}`, to: `${target.harness}:${target.model || "default"}`, reason, lastReply, input: prompt });
+    const handoff = dirtyTreeHandoff({ cwd, root, task, step, from: `${from.harness}:${from.model}`, to: `${target.harness}:${target.model || "default"}`, reason, lastReply, input: prompt, actions: turnTools });
     notes.push(`_Failover: ${from.harness} → ${target.harness} (${reason}). ${target.harness} continues from the same worktree._`);
     say(`${DIM}Failover: ${from.harness} → ${target.harness} (${reason}); continuing from this worktree.${OFF}`);
     for (const s of plan.skipped ?? []) say(`${DIM}  · passed over ${s.harness}${s.model ? ` ${s.model}` : ""}: ${s.reason}${OFF}`);
@@ -585,10 +685,13 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     status("working", promptText.split("\n")[0]);
     let shown = "";
     let usage = {};
+    const attemptTools = [];
     const started = Date.now();
     const on = (e) => {
       if (e.kind === "tool") {
-        turnTools = [...turnTools, String(e.line ?? "")].slice(-convo.TOOLS_LIMIT);
+        const line = String(e.line ?? "");
+        attemptTools.push(line);
+        turnTools = [...turnTools, line].slice(-convo.TOOLS_LIMIT);
         say(`${DIM}  · ${stripUnsafeEscapes(e.line)}${OFF}`);
         status("working", e.line);
         activity(e.line);
@@ -608,15 +711,70 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     try {
       running = turn({ agent, known, state: session ? { ...state, session } : state, key, brief, briefFile, prompt: promptText, cwd, on, access, allow, acp });
     } catch (e) {
-      return { r: { text: "", error: e.message, exitCode: null, meta: null }, usage, started, shown };
+      return { r: { text: "", error: e.message, exitCode: null, meta: null }, usage, started, shown, tools: attemptTools };
     }
     const r = await running.done;
     running = null;
-    return { r, usage, started, shown };
+    return { r, usage, started, shown, tools: attemptTools };
+  }
+
+  /** Drops an open child worktree when a child crashed before changing any file. */
+  function dropUnchangedChildWorktree() {
+    if (mode !== "child" || effectiveRole !== "child" || !task) return;
+    const loadedTask = load(T.loadTask, task);
+    const child = (loadedTask?.children ?? []).find((c) => c.name === who && c.state === "open" && c.path && c.branch);
+    if (!child || !isWorktreeUnchanged(child)) return;
+    const taskDir = W.taskCwd(loadedTask, root);
+    try {
+      process.chdir(taskDir);
+    } catch {}
+    const err = W.removeChildWorktree({ child, cwd: taskDir });
+    if (err && exists(child.path)) return;
+    T.updateTask(root, task, (t) => {
+      const c = (t.children ?? []).find((x) => x.name === who && x.state === "open");
+      if (c) Object.assign(c, { state: "dropped", droppedAt: now(), dropReason: "failed before changing anything" });
+    });
+  }
+
+  /** Persists session/seen state, logs usage, and prints any unshown reply text for one attempt. */
+  function settleAttempt({ r, usage, started, shown }, exhausted) {
+    // Keep the session on success or when tools already ran (so a retry or resume doesn't lose work).
+    if (r.session && !exhausted && (!r.error || turnTools.length > 0)) {
+      state.sessions = { ...(state.sessions ?? {}), [agent.harness]: r.session };
+      state.session = r.session;
+    }
+    if (!r.error && !r.cancelled && !exhausted) state.seen = seenNow();
+    save();
+    recordUsage(usage, Date.now() - started);
+    if (r.text && r.text !== shown) say(`\n${stripUnsafeEscapes(r.text.trim())}\n`);
+  }
+
+  /** Re-prompts a headless child ONCE if a check is still running or no report was recorded. */
+  async function runLandingGate(r, { turnStartedAt, boardCountAtStart }) {
+    const runningCheck = checkInProgress(root, task, who);
+    const recordedChild = (load(T.loadTask, task)?.children ?? []).some((c) => c.name === who);
+    if (!runningCheck && !parent && !recordedChild) return r;
+    const hasReport = childReported(root, task, who, { sinceAt: turnStartedAt, sinceN: boardCountAtStart });
+    if (!runningCheck && hasReport) return r;
+    const why = [runningCheck ? "bh check is still running" : "", !hasReport ? "bh report not recorded" : ""].filter(Boolean).join(" and ");
+    try {
+      T.post(root, task, { kind: "note", text: `Landing gate: re-prompting ${who} once (${why})`, from: "agent", step: step ? Number(step) : null });
+    } catch {}
+    const follow = await attempt(landingGatePrompt({ runningCheck, hasReport }));
+    settleAttempt(follow, false);
+    if (!childReported(root, task, who, { sinceAt: turnStartedAt, sinceN: boardCountAtStart })) {
+      try {
+        T.post(root, task, { kind: "flag", text: `${who} ended a second time without reporting`, from: who, step: step ? Number(step) : null });
+      } catch {}
+    }
+    return follow.r;
   }
 
   async function runTurn(text) {
     turnTools = [];
+    const turnStartedAt = now();
+    const boardCountAtStart = task ? (T.board(root, task).at(-1)?.n ?? 0) : 0;
+    const isHeadlessChild = mode === "child" && effectiveRole === "child" && Boolean(task);
     ({ agent, known } = current());
     agent = team.withAllowlist(agent, skillEntry());
     if (!headless(agent.harness)) {
@@ -631,11 +789,15 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     const rotated = pendingHandover;
     pendingHandover = "";
     let prompt = [carried, rotated, update, text].filter(Boolean).join("\n\n");
+    let basePrompt = prompt;
     const notes = [];
     const config = resilienceConfig();
     const visited = new Set();
     const maxHops = (Array.isArray(agent.fallbacks) ? agent.fallbacks.length : 0) + (config.fallbacks?.length ?? 0);
     let hops = 0;
+    let transientRetries = 0;
+    const priorActions = [];
+    const schedule = retryBackoffSchedule();
     // A failed turn's session, kept only for a retry on the same CLI inside this turn: a session
     // that never answered is never saved as the conversation's.
     let retrySession = null;
@@ -649,30 +811,38 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
         hops++;
         const already = plan.target.harness === state.harness || Boolean(state.sessions?.[plan.target.harness]);
         prompt = applyFallback(plan, { prompt, lastReply: "", reason: "its harness is cooling down", notes, visited, silent: already });
+        basePrompt = prompt;
       }
     }
     syncHarness({ announce: true }); // a harness changed in Settings applies to this turn (a no-op after a failover)
 
     for (;;) {
-      const { r, usage, started, shown } = await attempt(prompt, retrySession);
+      const att = await attempt(prompt, retrySession);
+      const { r, usage, tools } = att;
+      if (tools.length) priorActions.push(...tools);
       const failure = r.cancelled || r.asked ? null : classifyFailure({ harness: agent.harness, error: r.error, text: r.text, exitCode: r.exitCode, meta: r.meta });
       const exhausted = failure && (failure.kind === "quota" || (failure.kind === "rate_limit" && (failure.retryAfterMs ?? 0) >= 300_000));
-      // A held or failed turn leaves the saved conversation alone: it started nothing that can be resumed.
-      if (r.session && !exhausted && !r.error) {
-        state.sessions = { ...(state.sessions ?? {}), [agent.harness]: r.session };
-        state.session = r.session;
+      settleAttempt(att, exhausted);
+
+      if (!exhausted && r.error && !r.cancelled && isTransientFailure(failure) && transientRetries < TRANSIENT_RETRY_MAX) {
+        const rateWait = failure.kind === "rate_limit" && Number.isFinite(failure.retryAfterMs) ? failure.retryAfterMs : 0;
+        const backoffMs = Math.max(schedule[transientRetries] ?? schedule.at(-1) ?? 0, rateWait);
+        transientRetries++;
+        say(`${DIM}Transient error (${stripUnsafeEscapes(failure.reason)}): retrying (${transientRetries}/${TRANSIENT_RETRY_MAX})${backoffMs > 0 ? ` after ${backoffMs}ms` : ""}…${OFF}`);
+        await sleep(backoffMs);
+        prompt = transientRetryPrompt({ attempt: transientRetries, max: TRANSIENT_RETRY_MAX, reason: failure.reason, actions: priorActions, basePrompt, cwd });
+        retrySession = null;
+        continue;
       }
-      // Only a turn that ended well moves the brief's cursor: a failed turn (or a hold) loses
-      // nothing unread, so the next turn carries the same update again.
-      if (!r.error && !r.cancelled && !exhausted) state.seen = seenNow();
-      save();
-      recordUsage(usage, Date.now() - started);
-      if (r.text && r.text !== shown) say(`\n${stripUnsafeEscapes(r.text.trim())}\n`);
+
       if (!exhausted) {
-        finish(r, text, notes);
-        if (!r.error && !r.cancelled) rotateIfFull(usage);
+        let finalR = r;
+        if (isHeadlessChild && !r.error && !r.cancelled && !r.asked) finalR = await runLandingGate(r, { turnStartedAt, boardCountAtStart });
+        if (finalR.error && !finalR.cancelled) dropUnchangedChildWorktree();
+        finish(finalR, text, notes);
+        if (!finalR.error && !finalR.cancelled) rotateIfFull(usage);
         stopIfAsked();
-        return { asked: Boolean(r.asked), cancelled: Boolean(r.cancelled), error: r.error ?? null, held: false, resetAt: null };
+        return { asked: Boolean(finalR.asked), cancelled: Boolean(finalR.cancelled), error: finalR.error ?? null, held: false, resetAt: null };
       }
 
       recordCooldown({ harness: agent.harness, model: agent.model, kind: failure.kind, reason: failure.reason, until: failure.resetAt });
@@ -686,6 +856,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
       hops++;
       retrySession = plan.sameHarness ? r.session ?? retrySession : null;
       prompt = applyFallback(plan, { prompt, lastReply: r.text, reason: failure.reason, failure, notes, visited });
+      basePrompt = prompt;
     }
   }
 

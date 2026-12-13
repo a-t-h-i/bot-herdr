@@ -8,7 +8,7 @@
 // Worktrees: <project>/.bot-herdr/worktrees/<branch>, kept out of `git add -A` by a local exclude.
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { store } from "./core.mjs";
@@ -72,18 +72,50 @@ function canon(p) {
   }
 }
 
+function addGitExclude(git, top, line, comment) {
+  try {
+    const file = resolve(top, git(top, ["rev-parse", "--git-path", "info/exclude"]));
+    const current = existsSync(file) ? readFileSync(file, "utf8") : "";
+    if (current.split("\n").some((l) => l.trim() === line)) return;
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${current && !current.endsWith("\n") ? "\n" : ""}# ${comment}\n${line}\n`);
+  } catch {
+    // only a convenience: a read-only .git leaves exclusions untouched
+  }
+}
+
 function excludeWorktrees(git, top, root) {
   try {
     const inside = relative(canon(top), canon(worktreesRoot(root)));
     if (!inside || inside.startsWith("..") || isAbsolute(inside)) return;
-    const file = resolve(top, git(top, ["rev-parse", "--git-path", "info/exclude"]));
-    const line = `/${inside.split(sep).join("/")}/`;
-    const current = existsSync(file) ? readFileSync(file, "utf8") : "";
-    if (current.split("\n").some((l) => l.trim() === line)) return;
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${current && !current.endsWith("\n") ? "\n" : ""}# bot-herdr: one worktree per task\n${line}\n`);
+    addGitExclude(git, top, `/${inside.split(sep).join("/")}/`, "bot-herdr: one worktree per task");
   } catch {
     // only a convenience: a read-only .git leaves the worktrees showing as untracked
+  }
+}
+
+/** Links the project's node_modules into a worktree so local tools resolve without reinstalling. */
+export function linkModules(root, path) {
+  const from = join(root, "node_modules");
+  const to = join(path, "node_modules");
+  if (!existsSync(from) || existsSync(to)) return;
+  try {
+    symlinkSync(from, to, "junction");
+  } catch {
+    return;
+  }
+  // A trailing-slash `node_modules/` in .gitignore does not ignore a symlink: exclude it locally.
+  addGitExclude(runGit, path, "/node_modules", "bot-herdr: linked node_modules symlink");
+}
+
+/** Removes a symlinked node_modules before removing a worktree, leaving the main checkout untouched. */
+export function unlinkModules(path) {
+  if (!path) return;
+  const link = join(path, "node_modules");
+  try {
+    if (lstatSync(link).isSymbolicLink()) unlinkSync(link);
+  } catch {
+    /* no link */
   }
 }
 
@@ -290,6 +322,7 @@ export function createWorkspace({ cwd, root = cwd, name, mode, git = runGit }) {
     return `could not create a worktree for ${branch}: ${e.message}`;
   }
   excludeWorktrees(git, top, root);
+  linkModules(root, path);
   return { mode: "worktree", ...base, path };
 }
 
@@ -328,13 +361,17 @@ export function createChildWorktree({ task, name, cwd, root = cwd, git = runGit 
     return `could not create a worktree for ${name}: ${e.message}`;
   }
   excludeWorktrees(git, top, root);
+  linkModules(root, path);
   return { path, branch, base };
 }
 
 /** Removes a child's worktree and deletes its branch; a failure comes back as one line. */
 export function removeChildWorktree({ child, cwd, git = runGit }) {
   try {
-    if (child.path && existsSync(child.path)) git(cwd, ["worktree", "remove", "--force", child.path]);
+    if (child.path && existsSync(child.path)) {
+      unlinkModules(child.path);
+      git(cwd, ["worktree", "remove", "--force", child.path]);
+    }
     git(cwd, ["branch", "-D", child.branch]);
     return "";
   } catch (e) {

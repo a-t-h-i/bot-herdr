@@ -278,7 +278,7 @@ function gitOut(cwd, args) {
  * it, where the task and its step stand, the recent board, the last reply and the user's message.
  * Never throws: outside git it simply has no diff to show.
  */
-export function dirtyTreeHandoff({ cwd, root = cwd, task = null, step = null, from = null, to = null, reason = "", lastReply = "", input = "" } = {}) {
+export function dirtyTreeHandoff({ cwd, root = cwd, task = null, step = null, from = null, to = null, reason = "", lastReply = "", input = "", actions = [] } = {}) {
   const id = typeof task === "string" ? task : task?.id ?? null;
   let saved = typeof task === "object" && task ? task : null;
   if (!saved && id) {
@@ -311,8 +311,10 @@ export function dirtyTreeHandoff({ cwd, root = cwd, task = null, step = null, fr
   if (id) lines.push(`- Task: ${id}${saved?.title ? ` — ${saved.title}` : ""}`);
   if (active) lines.push(`- Step: ${active.n}. ${active.title} (${active.status})`);
   if (saved?.status) lines.push(`- Task status: ${saved.status}`);
+  const taken = Array.isArray(actions) ? actions.map((a) => String(a ?? "").trim()).filter(Boolean).slice(-20) : [];
   if (status) lines.push("", "### Uncommitted changes (git status --short)", "", "```", clip(status, 4000), "```");
   if (stat) lines.push("", "### Change size (git diff --stat)", "", "```", clip(stat, 4000), "```");
+  if (taken.length) lines.push("", "### Actions already taken in the failed turn", ...taken.map((a) => `- ${clip(a, 200)}`));
   if (recent.length) lines.push("", "### Recent board posts", ...recent.map((e) => `- [${e.kind}] #${e.n}${e.from ? ` from ${e.from}` : ""}: ${clip(e.text, 400)}`));
   if (String(lastReply ?? "").trim()) lines.push("", "### The previous reply before it failed", "", clip(lastReply, 1500));
   if (String(input ?? "").trim()) lines.push("", "### The message still to answer", "", clip(input, 4000));
