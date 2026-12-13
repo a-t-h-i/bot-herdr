@@ -222,6 +222,7 @@ function defaultInstall(root, beforeMain) {
   const extra = { FORCE_COLOR: "0" };
   if (process.env.BH_APP_HOME) extra.BH_APP_HOME = process.env.BH_APP_HOME;
   if (process.env.HERDR_APP_HOME) extra.HERDR_APP_HOME = process.env.HERDR_APP_HOME;
+  if (!extra.HERDR_APP_HOME && process.env.BH_APP_HOME) extra.HERDR_APP_HOME = process.env.BH_APP_HOME;
   const args = [join(root, "install.mjs"), "--skip-tools", "--allow-older", ...(beforeMain ? ["--rollback-ref", beforeMain] : [])];
   const r = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", timeout: 120000, env: testEnv(process.env, extra), windowsHide: true });
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
@@ -238,7 +239,11 @@ function maybeInstallAfterShip(root, task, beforeMain, merged, { hc, runInstall,
   if (inst?.ok) return null;
   if (ship.milestone == null) stopLead(task, hc);
   const detail = String(inst?.out || inst?.error || "install/smoke failed").trim();
-  const rollbackNote = beforeMain ? ` Rollback ran against ${beforeMain.slice(0, 7)}.` : " Rollback ran.";
+  const restored = Boolean(inst?.rolledBack) || /\brollback\s+restored\b/i.test(detail);
+  const sha = beforeMain ? beforeMain.slice(0, 7) : "";
+  const rollbackNote = restored
+    ? (sha ? ` Rollback restored against ${sha}.` : " Rollback restored.")
+    : (sha ? ` Rollback attempted against ${sha} (check output above).` : " Check install/rollback output above.");
   const msg = `Post-ship install/smoke failed for ${task.title}: ${detail}.${rollbackNote}`;
   convo.appendTurn(root, "main", { role: "system", from: "ship", text: msg, tools: [], ref: task.id });
   return failed(root, ship, msg, { localMerged: true, head: merged.head, rollback: shipRef(ship), installFailed: true });

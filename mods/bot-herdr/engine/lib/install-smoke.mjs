@@ -42,7 +42,7 @@ function fakeClaudeSource(installedBh) {
     'if (!prompt.trim()) { console.error("smoke fake-claude: empty prompt"); process.exit(2); }',
     'const taskId = process.env.BH_TASK;',
     'if (!taskId) { console.error("smoke fake-claude: missing BH_TASK"); process.exit(3); }',
-    'const chk = spawnSync(process.execPath, [BH, "check"], { cwd: process.cwd(), encoding: "utf8", env: process.env, windowsHide: true });',
+    'const chk = spawnSync(process.execPath, [BH, "check", "--full"], { cwd: process.cwd(), encoding: "utf8", env: process.env, windowsHide: true });',
     'if (chk.status !== 0) { console.error("smoke bh check failed:", chk.stdout, chk.stderr); process.exit(chk.status ?? 4); }',
     'const relReport = `.bot-herdr/tasks/${taskId}/reports/dev-smoke.md`;',
     'const absReport = join(process.cwd(), relReport);',
@@ -91,8 +91,11 @@ function initSmokeRepo(root) {
 function verifySmokeArtifacts(repoDir, taskId) {
   const taskDir = join(repoDir, ".bot-herdr", "tasks", taskId);
   const checks = readJsonl(join(taskDir, "checks.jsonl"));
-  const passedCheck = checks.find((c) => c.exit === 0 && c.outcome === "pass");
-  if (!passedCheck) throw new Error(`checks.jsonl has no passing receipt (${checks.length} entry/entries)`);
+  const passedCheck = checks.find((c) => c.exit === 0 && c.outcome === "pass" && Number(c.counts?.pass ?? 0) >= 1);
+  if (!passedCheck) {
+    const counts = checks.map((c) => Number(c.counts?.pass ?? 0));
+    throw new Error(`checks.jsonl has no passing receipt with >= 1 passing test (${checks.length} entry/entries, pass counts: [${counts.join(", ")}])`);
+  }
   const board = readJsonl(join(taskDir, "board.jsonl"));
   const done = board.find((e) => e.kind === "done" && e.from === "dev-smoke" && e.status === "done" && e.receipt?.exit === 0);
   if (!done) throw new Error("board.jsonl has no done report from dev-smoke with receipt.exit === 0");
@@ -176,6 +179,7 @@ function restoreFromFallbackDir({ fallbackDir, modDir, syncModDir }) {
   syncModDir(fallbackDir, modDir);
   const stampFile = join(fallbackDir, STAMP);
   if (existsSync(stampFile)) cpSync(stampFile, join(modDir, STAMP), { force: true });
+  else rmSync(join(modDir, STAMP), { force: true });
   return { ok: true, restoredFrom: "pre-install backup", commit: readStampCommit(fallbackDir), error: "" };
 }
 

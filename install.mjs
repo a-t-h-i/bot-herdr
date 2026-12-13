@@ -185,13 +185,15 @@ export function syncModDir(src, dest) {
 }
 
 function resolveAppHome() {
+  if (process.env.HERDR_APP_HOME || process.env.BH_APP_HOME) {
+    return process.env.HERDR_APP_HOME || process.env.BH_APP_HOME;
+  }
   const candidates = [
     join(homedir(), ".config", "herdr-app"),
     process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "herdr-app") : null,
     process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null,
   ].filter(Boolean);
-  return process.env.HERDR_APP_HOME
-    || candidates.find((p) => existsSync(p))
+  return candidates.find((p) => existsSync(p))
     || (process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "herdr-app") : null)
     || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "herdr-app");
 }
@@ -319,7 +321,10 @@ function checkModInstall(mod, checkMod) {
     console.log(`check    ${herdrApp} isn't runnable; run: herdr-app check ` + mod);
     return { ok: true, herdrApp };
   }
-  if ((check?.status ?? 0) !== 0) return { ok: false, herdrApp, error: `herdr-app check failed with exit ${check.status ?? 1}` };
+  if (check?.status !== 0) {
+    const why = check?.signal ? `signal ${check.signal}` : `exit ${check?.status ?? 1}`;
+    return { ok: false, herdrApp, error: `herdr-app check failed with ${why}` };
+  }
   return { ok: true, herdrApp };
 }
 
@@ -362,7 +367,7 @@ export async function runInstall(argv = process.argv.slice(2), deps = {}) {
     mergeKeys(repoDir, appHome);
     mergePrograms(repoDir, appHome);
     const checked = checkModInstall(mod, checkMod);
-    const smoke = flags.has("--no-smoke") ? null : await runSmoke({ modDir: mod, appHome });
+    const smoke = !checked.ok || flags.has("--no-smoke") ? null : await runSmoke({ modDir: mod, appHome });
     if (!checked.ok || (smoke && !smoke.ok)) {
       const error = !checked.ok ? checked.error : `smoke failed: ${smoke.error}`;
       return rollbackOnFailure({ repoDir, rollbackRef, mod, backupDir, error, smoke });
