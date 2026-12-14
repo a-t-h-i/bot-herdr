@@ -310,6 +310,18 @@ function splitHcFrom(fromRaw, body) {
 const isTaskStopped = (t) => Boolean(t?.archived || t?.status === "done" || t?.status === "abandoned");
 const idMatches = (val, ids) => Boolean(val && (ids.has(String(val).trim()) || ids.has(String(val).trim().split(/\s+/)[0])));
 
+function clearAwaitingParent(root, taskId, ids) {
+  try {
+    T.updateTask(root, taskId, (rec) => {
+      for (const ch of rec.children ?? []) {
+        if (!ch.branch && ch.state === "done" && ch.awaitingParent === true && (idMatches(ch.address, ids) || idMatches(ch.name, ids))) {
+          ch.awaitingParent = false;
+        }
+      }
+    });
+  } catch {}
+}
+
 function findStoppedSender(root, ids, parsed) {
   let tasks = [];
   try {
@@ -323,6 +335,10 @@ function findStoppedSender(root, ids, parsed) {
     for (const c of t.children ?? []) {
       if (!idMatches(c.address, ids) && !idMatches(c.name, ids)) continue;
       if ((c.state === "open" || c.state === "starting") && !taskStopped) return null;
+      if (!taskStopped && !c.branch && c.state === "done" && c.awaitingParent === true) {
+        clearAwaitingParent(root, t.id, ids);
+        return null;
+      }
       if (!stopped || String(t.updated ?? "") >= String(stopped.updated ?? "")) {
         stopped = { taskId: t.id, childName: c.name || parsed.name || parsed.address || parsed.from, updated: t.updated ?? "" };
       }
@@ -873,7 +889,7 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
     if ((effectiveRole === "main" || effectiveRole === "sub") && effectiveThread) {
       consumeThreadHandovers(root, effectiveThread);
     } else if (effectiveRole === "child" && effectiveThread && /^\s*## Handover:/m.test(text)) {
-      consumeThreadHandovers(root, effectiveThread);
+      consumeThreadHandovers(root, effectiveThread, { prefix: `rotation-${slug(who)}-` });
     }
     const extra = envHandover && !text.includes(envHandover.slice(0, 80)) ? envHandover : "";
     return [rotated, extra].filter(Boolean).join("\n\n");
@@ -1002,8 +1018,9 @@ export async function runAgent({ word, mode = "lead", name = null, parent = null
   function rotateInPlace({ turnInput = 0, limit = 0 } = {}) {
     const threadId = effectiveThread || task || (effectiveRole === "main" ? "main" : who);
     pendingHandover = buildHandover(root, { threadId, kind: "rotation" });
-    const filename = effectiveRole === "child" ? `rotation-${slug(who)}-${Date.now()}.md` : `rotation-${Date.now()}.md`;
-    pendingHandoverFile = writeHandoverFile(root, threadId, filename, pendingHandover);
+    const childPrefix = effectiveRole === "child" ? `rotation-${slug(who)}-` : null;
+    const filename = childPrefix ? `${childPrefix}${Date.now()}.md` : `rotation-${Date.now()}.md`;
+    pendingHandoverFile = writeHandoverFile(root, threadId, filename, pendingHandover, { prefix: childPrefix });
     acp.current?.close();
     acp.current = null;
     const sessions = { ...(state.sessions ?? {}) };

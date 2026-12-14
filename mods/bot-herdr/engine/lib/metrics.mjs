@@ -309,7 +309,7 @@ function parseGitLog(stdout) {
 /** Regret-free ship rate computed from git history in `root`, or null when git is unavailable. */
 export function regretFreeShipRate(root, { windowDays = 14, git = null } = {}) {
   if (!root) return null;
-  const args = ["log", "--format=%H%x1f%aI%x1f%s", "--name-only", "-n", "200"];
+  const args = ["log", "-m", "--first-parent", "--format=%H%x1f%aI%x1f%s", "--name-only", "-n", "200"];
   let res;
   try {
     res = typeof git === "function"

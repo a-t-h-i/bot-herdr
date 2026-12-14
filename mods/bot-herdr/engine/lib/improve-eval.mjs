@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BH, ENGINE, ensureDir, newId, store } from "./core.mjs";
-import { defaultRunCommand, matchExpect, parseArgv } from "./goal.mjs";
+import { matchExpect, parseArgv } from "./goal.mjs";
 import { linkModules, runGit, unlinkModules } from "./workspace.mjs";
 
 export const DEFAULT_EVAL_SET = join(ENGINE, "eval-set.json");
@@ -27,9 +27,13 @@ function cleanEvalEnv(extra = {}) {
   delete env.NODE_TEST_CONTEXT;
   delete env.BH_TASK;
   delete env.BH_AGENT;
+  delete env.BH_PARENT;
+  delete env.BH_ROLE;
   delete env.BH_THREAD;
   delete env.BH_STEP;
+  delete env.BH_SPAWN_DEPTH;
   delete env.BH_ROOT;
+  delete env.HC_TERMINAL_ID;
   return env;
 }
 
@@ -109,11 +113,14 @@ function runDefaultCheck(cwd, base, bhPath) {
 }
 
 function runDefaultCommand(cwd, cmd, bhPath) {
-  if (!bhPath || bhPath === BH) return defaultRunCommand(cwd, cmd, { timeoutMs: EVAL_TIMEOUT_MS });
   const argv = parseArgv(cmd);
-  if (argv[0] !== "bh") return defaultRunCommand(cwd, cmd, { timeoutMs: EVAL_TIMEOUT_MS });
+  let [bin, ...args] = argv;
+  if (bin === "bh") {
+    bin = process.execPath;
+    args = [bhPath || BH, ...args];
+  }
   const started = Date.now();
-  const r = spawnSync(process.execPath, [bhPath, ...argv.slice(1)], {
+  const r = spawnSync(bin, args, {
     cwd,
     shell: false,
     encoding: "utf8",

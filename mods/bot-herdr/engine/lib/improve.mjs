@@ -655,11 +655,12 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
   };
 }
 
-function runEvalGate(root, { branch, baseCommit, eval: useEval = false, evalSet = null, evalSetFile = null, runEval = null, evalRunTask = null }) {
+function runEvalGate(root, { branch, baseCommit, eval: useEval = false, evalSet = null, evalSetFile = null, evalReplay = false, replay = false, runEval = null, evalRunTask = null }) {
   if (!useEval && typeof runEval !== "function" && typeof evalRunTask !== "function") return null;
+  const useReplay = Boolean(evalReplay || replay);
   const invoke = (candidateRef) => (typeof runEval === "function"
-    ? runEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask })
-    : runImproveEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask }));
+    ? runEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask, replay: useReplay })
+    : runImproveEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask, replay: useReplay }));
   const current = invoke(baseCommit);
   const candidate = invoke(branch);
   const pick = (r) => ({ passed: Number(r?.passed ?? 0), total: Number(r?.total ?? 0), score: Number(r?.score ?? 0) });

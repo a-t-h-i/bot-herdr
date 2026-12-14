@@ -125,10 +125,11 @@ export function scheduleQuotaRetry(root, threadId, { resetAtMs, reason = "", pro
     const prev = data.counts[threadId] ?? {};
     const attempts = prev.progressMarker && prev.progressMarker !== marker ? 0 : Number(prev.attemptsWithoutProgress ?? 0);
     if (attempts >= MAX_QUOTA_RETRIES_WITHOUT_PROGRESS) {
+      const alreadyFlagged = Boolean(prev.progressMarker === marker && prev.capFlagPosted);
       delete data.pending[threadId];
-      data.counts[threadId] = { attemptsWithoutProgress: attempts, progressMarker: marker };
+      data.counts[threadId] = { attemptsWithoutProgress: attempts, progressMarker: marker, capFlagPosted: true };
       writeJson(file, data);
-      return { scheduled: false, capped: true, attemptsWithoutProgress: attempts };
+      return { scheduled: false, capped: true, postFlag: !alreadyFlagged, attemptsWithoutProgress: attempts };
     }
     const baseResetMs = toMs(resetAtMs) ?? nowMs;
     const wakeAtMs = baseResetMs + QUOTA_RETRY_BUFFER_MS;
@@ -142,11 +143,16 @@ export function scheduleQuotaRetry(root, threadId, { resetAtMs, reason = "", pro
       reason: String(reason ?? ""),
     };
     data.pending[threadId] = entry;
-    data.counts[threadId] = { attemptsWithoutProgress: attempts, progressMarker: marker };
+    data.counts[threadId] = { attemptsWithoutProgress: attempts, progressMarker: marker, capFlagPosted: false };
     writeJson(file, data);
     return { scheduled: true, capped: false, entry };
   });
-  if (result.capped) {
+  if (result.scheduled) {
+    try {
+      WT.registerProject(root);
+    } catch {}
+  }
+  if (result.capped && result.postFlag) {
     try {
       T.post(root, threadId, {
         kind: "flag",
@@ -155,7 +161,9 @@ export function scheduleQuotaRetry(root, threadId, { resetAtMs, reason = "", pro
       });
     } catch {}
   }
-  return result;
+  return result.capped
+    ? { scheduled: false, capped: true, attemptsWithoutProgress: result.attemptsWithoutProgress }
+    : result;
 }
 
 /** Cancels a pending quota retry for `threadId` (and resets its counter when `resetCount` is true). */
@@ -236,7 +244,7 @@ function bumpRetryCount(root, file, entry) {
   const nextMarker = progressed ? currentMarker : (entry.progressMarker ?? currentMarker);
   withLock(file, () => {
     const data = readQuotaRetries(root);
-    data.counts[entry.threadId] = { attemptsWithoutProgress: nextAttempts, progressMarker: nextMarker };
+    data.counts[entry.threadId] = { attemptsWithoutProgress: nextAttempts, progressMarker: nextMarker, capFlagPosted: false };
     writeJson(file, data);
   });
   return nextAttempts;

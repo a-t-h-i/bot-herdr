@@ -219,3 +219,33 @@ test("handover file lifecycle: writeHandoverFile supersedes prior files, consume
   assert.equal(existsSync(convoPath), true, "conversation.jsonl untouched");
   assert.equal(existsSync(stopPath), true, "stop-after-turn.json untouched");
 });
+
+test("scoped prefix handover writes and consumes delete only matching child rotation files", () => {
+  const proj = mkdtempSync(join(tmp, "scoped-prefix-"));
+  const tid = "t-20261213-scope";
+  const dir = threadHandoverDir(proj, tid);
+  mkdirSync(dir, { recursive: true });
+
+  const kickoff = join(dir, "kickoff.md");
+  const leadHandover = join(dir, "handover-2.md");
+  const siblingRot = join(dir, "rotation-dev-b-123.md");
+  const oldDevA = join(dir, "rotation-dev-a-100.md");
+  writeFileSync(kickoff, "lead kickoff");
+  writeFileSync(leadHandover, "lead cycle 2");
+  writeFileSync(siblingRot, "dev-b rotation");
+  writeFileSync(oldDevA, "dev-a old rotation");
+
+  const newDevA = writeHandoverFile(proj, tid, "rotation-dev-a-200.md", "dev-a new rotation", { prefix: "rotation-dev-a-" });
+  assert.equal(existsSync(oldDevA), false, "prior rotation-dev-a-*.md superseded");
+  assert.equal(existsSync(newDevA), true, "new rotation-dev-a-*.md written");
+  assert.equal(existsSync(kickoff), true, "kickoff.md preserved");
+  assert.equal(existsSync(leadHandover), true, "handover-2.md preserved");
+  assert.equal(existsSync(siblingRot), true, "sibling rotation-dev-b-123.md preserved");
+
+  const deleted = consumeThreadHandovers(proj, tid, { prefix: "rotation-dev-a-" });
+  assert.deepEqual(deleted, [newDevA]);
+  assert.equal(existsSync(newDevA), false, "dev-a rotation deleted on scoped consume");
+  assert.equal(existsSync(kickoff), true, "kickoff.md still preserved");
+  assert.equal(existsSync(leadHandover), true, "handover-2.md still preserved");
+  assert.equal(existsSync(siblingRot), true, "sibling rotation-dev-b-123.md still preserved");
+});

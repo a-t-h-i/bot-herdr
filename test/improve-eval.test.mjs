@@ -376,6 +376,57 @@ test("bh improve eval --set <tempSet> --json CLI works end to end on a temp repo
   assert.match(badSub.err, /eval/);
 });
 
+test("criterion command env strips BH_PARENT, BH_ROLE, BH_SPAWN_DEPTH, HC_TERMINAL_ID and applyExperiment forwards evalReplay", () => {
+  const dir = makeRepo({
+    "check-env.mjs": [
+      'const leaked = ["BH_PARENT", "BH_ROLE", "BH_SPAWN_DEPTH", "HC_TERMINAL_ID"].filter((k) => process.env[k]);',
+      'if (leaked.length) throw new Error(leaked.join(","));',
+      'console.log("CLEAN_ENV");',
+      "",
+    ].join("\n"),
+  });
+  const vars = ["BH_PARENT", "BH_ROLE", "BH_SPAWN_DEPTH", "HC_TERMINAL_ID"];
+  const saved = Object.fromEntries(vars.map((k) => [k, process.env[k]]));
+  process.env.BH_PARENT = "t0";
+  process.env.BH_ROLE = "child";
+  process.env.BH_SPAWN_DEPTH = "2";
+  process.env.HC_TERMINAL_ID = "t99";
+  try {
+    const res = IE.evaluateCriterion(dir, {
+      id: "c-env",
+      kind: "command",
+      text: "agent env vars are stripped",
+      command: "node check-env.mjs",
+      expect: "contains: CLEAN_ENV",
+    });
+    assert.equal(res.ok, true, res.detail);
+  } finally {
+    for (const k of vars) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+
+  const branch = makeBranch(dir, "eval-replay-fwd", { "src/a.mjs": "export const value = 1;\n// replay\n" });
+  const seenReplay = [];
+  const applied = IM.applyExperiment(dir, {
+    branch,
+    title: "Forward replay flag",
+    install: false,
+    eval: true,
+    evalReplay: true,
+    runTests: () => ({ ok: true }),
+    runCheck: () => ({ ok: true }),
+    runEval: ({ candidateRef, replay }) => {
+      seenReplay.push({ candidateRef, replay });
+      return { ref: candidateRef, passed: 1, total: 1, score: 1, tasks: [] };
+    },
+  });
+  assert.equal(applied.ok, true, applied.experiment?.reason);
+  assert.equal(seenReplay.length, 2);
+  assert.equal(seenReplay.every((s) => s.replay === true), true, `expected replay: true on both eval calls, got ${JSON.stringify(seenReplay)}`);
+});
+
 test("cleanup", () => {
   rmSync(tmp, { recursive: true, force: true });
 });

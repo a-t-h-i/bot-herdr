@@ -165,7 +165,7 @@ Self-improvement (eval-gated; \`bh improve resume\` is the user's)
   bh improve prune [--days N] [--dry-run]    fold stale knowledge + archive stale/unused/broken project scripts
   bh improve check-diff [--base R] [--target R]   the safety invariants a change must pass
   bh improve eval [--branch R|--target R] [--current] [--set F] [--limit N]   replay fixed eval set in throwaway worktrees
-  bh improve apply --branch bh/improve-X [--title T] [--no-install] [--eval] [--set F]   gate it, merge it, install it
+  bh improve apply --branch bh/improve-X [--title T] [--no-install] [--eval] [--set F] [--replay]   gate it, merge it, install it
   bh improve verify [--id ID] [--no-rollback]      roll back when the next window's metrics regress
   bh improve rollback [ID] [--reason R]      bh improve history [--limit N]      bh improve resume
 
@@ -930,7 +930,7 @@ function completeNonWorktreeChild(root, id, from) {
   if (!(T.loadTask(root, id).children ?? []).some(match)) return;
   T.updateTask(root, id, (t) => {
     for (const c of t.children ?? []) {
-      if (match(c)) Object.assign(c, { state: "done", doneAt: now() });
+      if (match(c)) Object.assign(c, { state: "done", doneAt: now(), awaitingParent: true });
     }
   });
 }
@@ -2760,12 +2760,13 @@ async function main(argv) {
       }
       if (sub === "apply") {
         const result = IM.applyExperiment(root, {
-          branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install] [--eval] [--set <file>]"),
+          branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install] [--eval] [--set <file>] [--replay]"),
           title: flags.title ?? "",
           install: flags["no-install"] !== true,
           window,
           eval: flags.eval === true || typeof flags.set === "string",
           evalSetFile: typeof flags.set === "string" ? flags.set : null,
+          evalReplay: flags.replay === true,
         });
         out(flags, result, improveLine);
         if (!result.ok) process.exitCode = 1;

@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,7 @@ const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const QR = await lib("lib/quota-retry.mjs");
 const RZ = await lib("lib/resilience.mjs");
+const SCH = await lib("lib/scheduler.mjs");
 const SHIP = await lib("lib/ship.mjs");
 const T = await lib("lib/tasks.mjs");
 const WT = await lib("lib/workthread.mjs");
@@ -343,4 +344,75 @@ test("agent quota hold schedules retry at earliest chain reset + 60s for task th
   const boardNotes = T.board(dir, task.id, { kinds: ["note"] });
   assert.ok(boardNotes.some((n) => /Auto-retry scheduled for/.test(n.text)), "held note includes scheduled auto-retry time");
   assert.ok(readFileSync(QR.quotaRetriesFile(dir), "utf8").includes(task.id));
+});
+
+test("scheduleQuotaRetry registers plain Task projects so default SCH.tick() wakes and clears them", async () => {
+  rmSync(join(DATA, "projects.json"), { force: true });
+  assert.deepEqual(WT.registeredProjects(), []);
+
+  const dir = project();
+  const task = T.newTask(dir, { request: "Plain task quota wake", steps: ["Step 1"] });
+  assert.equal(WT.registeredProjects().some((p) => p.root === dir), false, "newTask alone does not register project");
+
+  const sched = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 2 * MIN, reason: "quota hit", nowMs: T0 });
+  assert.equal(sched.scheduled, true);
+  assert.equal(WT.registeredProjects().some((p) => p.root === dir), true, "scheduleQuotaRetry registered plain Task project");
+
+  const hcCalls = [];
+  const fakeHc = (args) => {
+    hcCalls.push(args);
+    if (args[0] === "ls") return { code: 0, out: JSON.stringify({ terminals: [] }), err: "" };
+    if (args[0] === "run") return { code: 0, out: "t-plain-wake\n", err: "" };
+    return { code: 0, out: "", err: "" };
+  };
+
+  // Call SCH.tick() WITHOUT passing `projects` so discovery relies on DATA/projects.json.
+  const report = await SCH.tick({ nowMs: T0 + 4 * MIN, hc: fakeHc, polls: false, openQuestions: [] });
+  assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
+  assert.equal(report.quotaRetries.length, 1);
+  assert.equal(report.quotaRetries[0].threadId, task.id);
+  assert.equal(report.quotaRetries[0].woke, true);
+  assert.equal(QR.readQuotaRetries(dir).pending[task.id], undefined, "pending retry deleted after tick wake");
+  assert.equal(hcCalls.some((a) => a[0] === "run"), true, "fakeHc spawned wake lead");
+});
+
+test("repeated holds after reaching the 3-retry cap deduplicate board flag warnings until progress or cancelQuotaRetry resets the streak", () => {
+  const dir = project();
+  const task = T.newTask(dir, { request: "Dedup cap flag", steps: ["Step 1", "Step 2"] });
+
+  const burnThree = (baseMs) => {
+    for (let i = 1; i <= 3; i++) {
+      const tNow = baseMs + i * 10 * MIN;
+      const sched = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: tNow + 5 * MIN, nowMs: tNow });
+      assert.equal(sched.scheduled, true);
+      const fired = QR.fireDueQuotaRetries(dir, { nowMs: tNow + 6 * MIN, wake: () => ({ id: task.id, woke: true }) });
+      assert.equal(fired.fired.length, 1);
+    }
+  };
+
+  // First 3-retry streak without progress: 4th posts one flag, 5th does not duplicate it.
+  burnThree(T0);
+  const fourth = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 50 * MIN, nowMs: T0 + 45 * MIN });
+  assert.deepEqual(fourth, { scheduled: false, capped: true, attemptsWithoutProgress: 3 });
+  assert.equal(T.board(dir, task.id, { kinds: ["flag"] }).length, 1);
+
+  const fifth = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 60 * MIN, nowMs: T0 + 55 * MIN });
+  assert.deepEqual(fifth, { scheduled: false, capped: true, attemptsWithoutProgress: 3 });
+  assert.equal(T.board(dir, task.id, { kinds: ["flag"] }).length, 1, "5th call in same streak must not duplicate flag");
+
+  // Progress resets streak: a later 3-retry no-progress streak posts a new flag once.
+  T.updateTask(dir, task.id, (t) => T.moveStep(t, 1, "done"));
+  burnThree(T0 + 100 * MIN);
+  const cappedAgain = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 150 * MIN, nowMs: T0 + 145 * MIN });
+  assert.equal(cappedAgain.capped, true);
+  assert.equal(T.board(dir, task.id, { kinds: ["flag"] }).length, 2, "new streak after progress posts a new flag");
+  QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 160 * MIN, nowMs: T0 + 155 * MIN });
+  assert.equal(T.board(dir, task.id, { kinds: ["flag"] }).length, 2, "still deduplicated within second streak");
+
+  // cancelQuotaRetry also resets the streak and allows a fresh cap flag if hit again.
+  QR.cancelQuotaRetry(dir, task.id);
+  burnThree(T0 + 200 * MIN);
+  const cappedThird = QR.scheduleQuotaRetry(dir, task.id, { resetAtMs: T0 + 250 * MIN, nowMs: T0 + 245 * MIN });
+  assert.equal(cappedThird.capped, true);
+  assert.equal(T.board(dir, task.id, { kinds: ["flag"] }).length, 3, "new streak after cancelQuotaRetry posts a new flag");
 });

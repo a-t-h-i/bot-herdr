@@ -42,11 +42,14 @@ export function listHandoverFiles(root, threadId) {
     .sort();
 }
 
-/** Deletes all matching handover files for `threadId` (except `keep` basename if given). */
-export function cleanupThreadHandovers(root, threadId, { keep = null } = {}) {
+/** Deletes all matching handover files for `threadId` (except `keep` basename if given; scoped to `prefix` if given). */
+export function cleanupThreadHandovers(root, threadId, { keep = null, prefix = null } = {}) {
+  const pre = prefix ? String(prefix).toLowerCase() : "";
   const deleted = [];
   for (const file of listHandoverFiles(root, threadId)) {
-    if (keep && basename(file) === keep) continue;
+    const name = basename(file);
+    if (keep && name === keep) continue;
+    if (pre && !name.toLowerCase().startsWith(pre)) continue;
     rmSync(file, { force: true });
     deleted.push(file);
   }
@@ -54,8 +57,8 @@ export function cleanupThreadHandovers(root, threadId, { keep = null } = {}) {
 }
 
 /** Deletes any superseded handover files for `threadId`, writes `filename`, and returns its path. */
-export function writeHandoverFile(root, threadId, filename, text) {
-  cleanupThreadHandovers(root, threadId);
+export function writeHandoverFile(root, threadId, filename, text, { prefix = null } = {}) {
+  cleanupThreadHandovers(root, threadId, { prefix });
   const file = join(threadHandoverDir(root, threadId), filename);
   writeText(file, text);
   return file;
@@ -70,8 +73,8 @@ export function consumeHandoverFile(filePath) {
 }
 
 /** Deletes all matching handover files in `threadHandoverDir(root, threadId)` and returns deleted paths. */
-export function consumeThreadHandovers(root, threadId) {
-  return cleanupThreadHandovers(root, threadId);
+export function consumeThreadHandovers(root, threadId, { prefix = null } = {}) {
+  return cleanupThreadHandovers(root, threadId, { prefix });
 }
 
 // ── Collapsing a turn ────────────────────────────────────────────────────────────────────

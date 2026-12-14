@@ -297,3 +297,30 @@ test("regretFreeShipRate reads a real git repo and returns null without throwing
   const answer = M.metrics({ records: [record({ agent: "dev", costUsd: 0.5 })], agents, window: "7d", now, root: repoDir });
   assert.deepEqual(answer.totals.regretFreeShipRate, { ships: 2, regrets: 1, rate: 0.5 });
 });
+
+test("regretFreeShipRate detects overlapping fixes after a real --no-ff Ship merge commit", () => {
+  const repoDir = mkdtempSync(join(tmpdir(), "bh-metrics-merge-"));
+  const runGit = (args, date) => {
+    const env = date ? { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : process.env;
+    const res = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd: repoDir, encoding: "utf8", env });
+    assert.equal(res.status, 0, res.stderr);
+  };
+  runGit(["init", "-q", "-b", "main"]);
+  writeFileSync(join(repoDir, "base.txt"), "base\n");
+  runGit(["add", "base.txt"]);
+  runGit(["commit", "-q", "-m", "init"], "2026-11-01T10:00:00Z");
+
+  runGit(["checkout", "-q", "-b", "feat/one"]);
+  writeFileSync(join(repoDir, "a.mjs"), "export const a = 1;\n");
+  runGit(["add", "a.mjs"]);
+  runGit(["commit", "-q", "-m", "implement feature 1"], "2026-11-02T09:00:00Z");
+
+  runGit(["checkout", "-q", "main"]);
+  runGit(["merge", "--no-ff", "-q", "feat/one", "-m", "Ship Feature 1 (t-20261102-aaaa)"], "2026-11-02T10:00:00Z");
+
+  writeFileSync(join(repoDir, "a.mjs"), "export const a = 2;\n");
+  runGit(["add", "a.mjs"]);
+  runGit(["commit", "-q", "-m", "fix bug in feature 1"], "2026-11-04T10:00:00Z");
+
+  assert.deepEqual(M.regretFreeShipRate(repoDir), { ships: 1, regrets: 1, rate: 0 });
+});

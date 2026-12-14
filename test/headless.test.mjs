@@ -782,6 +782,41 @@ test("Step 15: Main skips LLM turns on late reports from stopped children and sa
   assert.equal(hcLines.some((a) => a[0] === "send"), false, "already-stopped child never sends failure to parent");
 });
 
+test("non-worktree child hc send report after bh report wakes Main once, then suppresses late follow-ups", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { handleStoppedChildReport } = await lib("lib/agent.mjs");
+
+  const proj = mkdtempSync(join(tmp, "non-wt-child-report-"));
+  const task = T.newTask(proj, { request: "Review non-worktree child report", title: "Review report", steps: ["Review"] });
+  T.updateTask(proj, task.id, (t) => {
+    t.children = [{ name: "qa-review", mode: "review", state: "open", address: "t55" }];
+  });
+
+  const rep = spawnSync(process.execPath, [BH, "report", task.id, "--step", "1", "--file", "qa.md", "QA review done", "--json"], {
+    cwd: proj,
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, BH_APP_HOME: APP, BH_AGENT: "qa-review", HC_TERMINAL_ID: "t55", BH_TASK: "", BH_THREAD: "", BH_ROLE: "", BH_PARENT: "" },
+  });
+  assert.equal(rep.status, 0, rep.stderr);
+
+  const afterReport = T.loadTask(proj, task.id).children[0];
+  assert.equal(afterReport.state, "done");
+  assert.equal(afterReport.awaitingParent, true);
+
+  // Legitimate hc send right after bh report passes through to Main and clears awaitingParent.
+  const first = handleStoppedChildReport(proj, '<hc from="t55 qa-review">QA review done — qa.md</hc>');
+  assert.deepEqual(first, { handled: false });
+  assert.equal(T.loadTask(proj, task.id).children[0].awaitingParent, false);
+
+  // Any subsequent late follow-up from the same done child is intercepted and saved to the board.
+  const second = handleStoppedChildReport(proj, '<hc from="t55 qa-review">Late follow-up after done</hc>');
+  assert.deepEqual(second, { handled: true, taskId: task.id, childName: "qa-review" });
+  const notes = T.board(proj, task.id, { kinds: ["note"] }).filter((e) => e.from === "qa-review");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /Late follow-up after done/);
+});
+
 test("Step 15: Main, Task lead, and child rotate on configurable context limits via capped handover and delete handover files immediately", async () => {
   const T = await lib("lib/tasks.mjs");
   const RZ = await lib("lib/resilience.mjs");
