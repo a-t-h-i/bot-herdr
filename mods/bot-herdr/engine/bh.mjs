@@ -1081,7 +1081,7 @@ function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefin
   const [full, fullMs] = command ? timed(() => runSuite(cwd, command, { timeoutMs: suiteMs })) : [null, 0];
   const proj = runProjectChecks(cwd, suiteTimeoutMs ? { timeoutMs: Math.min(60000, suiteTimeoutMs) } : undefined);
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
-  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0), projectChecks: proj.ran };
+  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0), ...(proj.ran > 0 ? { projectChecks: proj.ran } : {}) };
   const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran) || proj.ran > 0;
   const codes = [lint.code, full?.code, command ? undefined : targeted.code, ...proj.checks.map((c) => c.exit)].filter((code) => code !== undefined);
   const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command, proj);

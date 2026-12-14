@@ -143,7 +143,7 @@ test("worktree bh check only runs checks present in that worktree, never leaking
   const wtRes = runBh(["check", "--no-task", "--json"], wt);
   assert.equal(wtRes.code, 0, wtRes.out + wtRes.err);
   const receipt = JSON.parse(wtRes.out);
-  assert.equal(receipt.ran.projectChecks, 0);
+  assert.equal(receipt.ran.projectChecks ?? 0, 0);
   assert.equal(receipt.projectChecks, undefined);
 });
 
