@@ -262,3 +262,32 @@ test("bh report auto-records sourced+dated Fact proposals and leaves Standards, 
   assert.match(inbox.out, /Unsourced fact with date/);
   assert.match(inbox.out, /Undated fact with source/);
 });
+
+test("bh report pairs task.uiShots beforeShot with --after-image and accepts repeatable --image", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const M = await lib("lib/media.mjs");
+  const pngA = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const pngB = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==", "base64");
+  const beforePath = join(PROJECT, "rep-before.png");
+  const afterPath = join(PROJECT, "rep-after.png");
+  writeFileSync(beforePath, pngA);
+  writeFileSync(afterPath, pngB);
+
+  const t1 = T.newTask(PROJECT, { request: "Pair shots", steps: ["Style"] });
+  const prev = M.preview(beforePath);
+  T.updateTask(PROJECT, t1.id, (rec) => {
+    rec.uiShots = { "design-pair": { file: beforePath, image: prev.image, at: new Date().toISOString() } };
+  });
+  const r1 = run(["report", t1.id, "--step", "1", "--file", "r-pair.md", "--after-image", "rep-after.png", "styled it"], { BH_AGENT: "design-pair" });
+  assert.equal(r1.code, 0, r1.err);
+  const note1 = T.board(PROJECT, t1.id, { kinds: ["note"] }).at(-1);
+  assert.ok(note1);
+  assert.deepEqual(note1.images.map((x) => x.label), ["Before", "After"]);
+
+  const t2 = T.newTask(PROJECT, { request: "Direct images", steps: ["Draw"] });
+  const r2 = run(["report", t2.id, "--step", "1", "--file", "r-img.md", "--image", "rep-before.png", "--image", "rep-after.png", "drew it"], { BH_AGENT: "design-direct" });
+  assert.equal(r2.code, 0, r2.err);
+  const note2 = T.board(PROJECT, t2.id, { kinds: ["note"] }).at(-1);
+  assert.ok(note2);
+  assert.deepEqual(note2.images.map((x) => x.label), ["Before", "After"]);
+});

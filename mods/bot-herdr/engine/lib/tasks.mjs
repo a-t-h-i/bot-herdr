@@ -380,7 +380,16 @@ export function worked(root, task) {
 
 export const REPORT_STATUSES = ["done", "partial", "blocked", "unknown"];
 
-export function post(root, id, { kind, text, from = null, to = null, step = null, file = null, code = null, status = null, receipt = undefined }) {
+function normalizeImages(images) {
+  if (!Array.isArray(images) || !images.length) return null;
+  const list = images
+    .filter((img) => img && typeof img === "object")
+    .map((img) => ({ image: img.image ?? null, file: img.file ?? null, ...(img.label ? { label: String(img.label) } : {}) }))
+    .filter((x) => x.image || x.file);
+  return list.length ? list : null;
+}
+
+export function post(root, id, { kind, text, from = null, to = null, step = null, file = null, code = null, status = null, receipt = undefined, images = null }) {
   if (!BOARD_KINDS.includes(kind)) throw new Error(`A board post is one of: ${BOARD_KINDS.join(", ")}.`);
   const path = join(dir(root, id), "board.jsonl");
   return withLock(path, () => {
@@ -391,6 +400,8 @@ export function post(root, id, { kind, text, from = null, to = null, step = null
     if (kind === "flag") entry.code = code || `F-${entry.n}`;
     if (status !== null) entry.status = status;
     if (receipt !== undefined) entry.receipt = receipt;
+    const normalized = normalizeImages(images);
+    if (normalized) entry.images = normalized;
     appendJsonl(path, entry);
     return entry;
   });
@@ -619,14 +630,18 @@ const echo = (e) => e.kind === "done" && (Boolean(e.file) || String(e.text ?? ""
 /** A board entry as a timeline event; a flag carries its code and whether QA cleared it. */
 function boardEvent(e, flagMap) {
   const ev = { at: e.at, kind: "board", text: e.text, detail: e.kind, from: e.from ?? null };
+  if (Array.isArray(e.images) && e.images.length) ev.images = e.images;
   return e.kind === "flag" ? { ...ev, code: e.code ?? null, cleared: Boolean(flagMap?.get(e.n)?.cleared) } : ev;
 }
 
 /** Everything that happened to one step, oldest first: board posts, its report, checks and merges. */
 function stepEvents(step, entries, receipts, children, flagMap = null) {
+  const reportImages = Array.isArray(step.report?.images) && step.report.images.length
+    ? step.report.images
+    : entries.find((e) => e.step === step.n && echo(e) && e.file === step.report?.file && Array.isArray(e.images) && e.images.length)?.images ?? null;
   const events = [
     ...entries.filter((e) => e.step === step.n && !echo(e)).map((e) => boardEvent(e, flagMap)),
-    ...(step.report ? [{ at: step.report.at, kind: "report", text: step.report.summary, detail: step.report.file, from: step.report.from ?? null }] : []),
+    ...(step.report ? [{ at: step.report.at, kind: "report", text: step.report.summary, detail: step.report.file, from: step.report.from ?? null, ...(reportImages ? { images: reportImages } : {}) }] : []),
     ...receipts.filter((r) => r.step === step.n).map((r) => ({ at: r.at, kind: "check", text: r.exit === 0 ? "Checks passed" : "Checks failed", detail: checkDetail(r), from: r.from ?? null })),
     ...children.filter((c) => c.step === step.n && c.state === "merged").map((c) => ({ at: c.mergedAt ?? c.at, kind: "merge", text: `Merged ${c.name}`, detail: `+${c.stat?.added ?? 0} −${c.stat?.removed ?? 0}`, from: c.agent ?? null })),
   ];

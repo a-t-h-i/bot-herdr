@@ -8,7 +8,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
-import { extname, isAbsolute, join, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { argvOf, effortsOf, findAgent, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
@@ -19,6 +19,7 @@ import * as Q from "./lib/ask.mjs";
 import * as L from "./lib/learn.mjs";
 import * as team from "./lib/team.mjs";
 import * as MX from "./lib/metrics.mjs";
+import * as M from "./lib/media.mjs";
 import { listHarnesses, listTools } from "./lib/tools.mjs";
 import * as W from "./lib/workspace.mjs";
 import * as RZ from "./lib/resilience.mjs";
@@ -61,9 +62,9 @@ Tasks
                                   with ## What changed and ## How it was checked, a clean tree; then queued for bh ship
   bh task new … [--lead|--no-lead] [--since-turn N]   start the task's own lead (Sub-Orchestrator) from a kickoff handover
   bh task wake <id> [--message "<text>"]   (also bh goal wake, bh thread wake) message the thread's lead, or restart it from a handover
-  bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
+  bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B] [--image <path>]… [--image-label <text>]…
   bh board read <task> [--kinds a,b] [--since N]
-  bh report <task> [--step N] --file <path> "<summary>"   record a report on the task (the board entry is the record)
+  bh report <task> [--step N] --file <path> [--image <path>]… [--after-image <path>] "<summary>"   record a report on the task (the board entry is the record)
   bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] [--milestone <n>] --file <report> "<summary>"   record the QA gate's verdict
   bh inbox [--task T] [--peek]    reports addressed to me that I have not seen yet
   bh usage [--task T] [--since ISO date]   tokens, cost and minutes per agent and model
@@ -1760,13 +1761,107 @@ function assertGoalGatePass(root, task, cwd, from, { milestone = null } = {}) {
   if (hasGoalContract(task) && !isIntermediateMilestone(task, milestone)) assertGoalContractPass(root, task, cwd);
 }
 
+/** Flattens repeatable `--image` values, splitting commas only when the exact path doesn't exist. */
+function splitImagePaths(rawPaths, cwd) {
+  const out = [];
+  for (const item of [rawPaths ?? []].flat()) {
+    if (item === undefined || item === null || item === false) continue;
+    if (typeof item !== "string" || !item.trim()) throw new UsageError("bh board post --image takes a file path.");
+    const raw = item.trim();
+    const parts = raw.includes(",") && !exists(resolve(cwd, raw)) ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [raw];
+    out.push(...parts);
+  }
+  return out;
+}
+
+/** Validates and previews board image paths, applying explicit labels or Before/After for pairs. */
+function prepareBoardImages(rawPaths, rawLabels = [], cwd = process.cwd()) {
+  const paths = splitImagePaths(rawPaths, cwd);
+  if (!paths.length) return [];
+  const labels = [rawLabels ?? []].flat().map((x) => (typeof x === "string" ? x.trim() : ""));
+  const pairDefault = paths.length === 2 && !labels.some(Boolean);
+  return paths.map((p, i) => {
+    const resolvedPath = resolve(cwd, p);
+    const prev = M.preview(resolvedPath);
+    if (prev.error) throw new Error(`Image "${p}": ${prev.error}`);
+    const label = labels[i] || (pairDefault ? (i === 0 ? "Before" : "After") : basename(resolvedPath));
+    return { image: prev.image, file: resolvedPath, label };
+  });
+}
+
+/** Path where a UI child's before/after screenshot is stored under the task. */
+const designShotFile = (root, taskId, name, kind) => store(root, "tasks", taskId, "shots", `${slug(name)}-${kind}.png`);
+
+/** Resolves an optional image/HTML path against `cwd`, falling back to `fallbackCwd` when needed. */
+function resolveShotFile(raw, cwd, fallbackCwd = null) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const primary = resolve(cwd, raw.trim());
+  if (exists(primary) || !fallbackCwd) return primary;
+  const alt = resolve(fallbackCwd, raw.trim());
+  return exists(alt) ? alt : primary;
+}
+
+/** Captures a UI screenshot from explicit options or `BH_SHOT_*` env; degrades gracefully without throwing. */
+function captureUiShot(cwd, outFile, { url = null, html = null, file = null } = {}) {
+  const shotFile = resolveShotFile(file, cwd);
+  const shotUrl = typeof url === "string" && url.trim() ? url.trim() : null;
+  const shotHtml = resolveShotFile(html, cwd);
+  const envFile = !shotFile && !shotUrl && !shotHtml ? resolveShotFile(process.env.BH_SHOT_FILE, cwd) : null;
+  const envUrl = !shotFile && !shotUrl && !shotHtml && process.env.BH_SHOT_URL ? process.env.BH_SHOT_URL.trim() : null;
+  const envHtml = !shotFile && !shotUrl && !shotHtml ? resolveShotFile(process.env.BH_SHOT_HTML, cwd) : null;
+  const target = { file: shotFile ?? envFile, url: shotUrl ?? envUrl, htmlFile: shotHtml ?? envHtml, outFile };
+  if (!target.file && !target.url && !target.htmlFile) return { ok: false, degraded: true, error: "No UI screenshot target configured." };
+  try {
+    return M.captureScreenshot(target);
+  } catch (err) {
+    return { ok: false, degraded: true, error: err?.message ?? String(err) };
+  }
+}
+
+/** Best-effort before-shot capture for a Design child; never throws or blocks spawn. */
+function captureBeforeShot(root, taskId, task, name, flags) {
+  const baseCwd = task?.git?.path ?? root;
+  const rawBefore = typeof flags["before-image"] === "string" ? flags["before-image"] : (process.env.BH_BEFORE_IMAGE || null);
+  const beforeFile = resolveShotFile(rawBefore, process.cwd(), baseCwd);
+  const shotUrl = typeof flags["shot-url"] === "string" && flags["shot-url"].trim() ? flags["shot-url"].trim() : null;
+  const cap = captureUiShot(baseCwd, designShotFile(root, taskId, name, "before"), { file: beforeFile, url: shotUrl });
+  if (!cap.ok) return null;
+  return { file: cap.file, image: cap.image, at: now(), ...(shotUrl ? { url: shotUrl } : {}) };
+}
+
+/** Normalizes a stored `beforeShot` entry, computing its preview when only `file` was recorded. */
+function normalizeBeforeShot(root, shot) {
+  if (!shot || typeof shot !== "object") return null;
+  if (shot.image) return { image: shot.image, file: shot.file ?? null, label: "Before" };
+  if (!shot.file) return null;
+  const prev = M.preview(resolve(root, shot.file));
+  return prev.error ? null : { image: prev.image, file: prev.file, label: "Before" };
+}
+
+/** Builds paired Before/After screenshots and/or explicit `--image` entries for `bh report`. */
+function collectReportImages(root, id, from, flags, explicit = []) {
+  const task = T.loadTask(root, id);
+  const before = task.uiShots?.[from] ?? (task.children ?? []).findLast((c) => c.name === from && c.beforeShot)?.beforeShot ?? null;
+  const rawAfter = typeof flags["after-image"] === "string" ? flags["after-image"] : (process.env.BH_AFTER_IMAGE || null);
+  const shotUrl = typeof flags["shot-url"] === "string" && flags["shot-url"].trim() ? flags["shot-url"].trim() : (before?.url ?? null);
+  if (!before && !rawAfter) return explicit;
+  const cwd = W.taskCwd(task, root);
+  const afterFile = resolveShotFile(rawAfter, process.cwd(), cwd);
+  const after = captureUiShot(cwd, designShotFile(root, id, from || "design", "after"), { file: afterFile, url: shotUrl });
+  if (!after.ok) return explicit;
+  const afterEntry = { image: after.image, file: after.file, label: "After" };
+  const beforeEntry = normalizeBeforeShot(root, before);
+  const paired = beforeEntry ? [beforeEntry, afterEntry] : [afterEntry];
+  return [...paired, ...explicit];
+}
+
 async function main(argv) {
   const [cmd = "help", sub, ...more] = argv;
   const root = projectRoot();
   const c = C.makeClassifier();
   const { flags, rest } = parseArgs(
     argv.slice(1),
-    ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
+    ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone", "image", "image-label"],
     [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
       // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
       .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
@@ -1923,8 +2018,10 @@ async function main(argv) {
       if (sub === "post") {
         refuseWrongThread(id, "bh board post");
         const [kind, ...words] = args.slice(1);
-        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null });
-        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}.`);
+        const text = need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"');
+        const images = prepareBoardImages(flags.image, flags["image-label"], process.cwd());
+        const entry = T.post(root, id, { kind, text, from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null, images });
+        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}${e.images?.length ? ` (${e.images.length} image${e.images.length === 1 ? "" : "s"})` : ""}.`);
       }
       const kinds = flags.kinds ? String(flags.kinds).split(",") : null;
       return out(flags, T.board(root, id, { kinds, since: Number(flags.since ?? 0) }), (l) => l.map(T.boardLine).join("\n") || "The board is empty.");
@@ -1967,20 +2064,27 @@ async function main(argv) {
       const step = flags.step === undefined ? null : Number(flags.step);
       const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
       if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
+      const explicitImages = prepareBoardImages(flags.image, flags["image-label"], process.cwd());
       const from = flags.from ?? actor();
       const lateStopped = isLateStoppedReport(root, id, from);
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      const isNewReport = T.board(root, id).length > beforeCount;
       try {
         const reportPath = isAbsolute(file) ? file : join(root, file);
         const md = readText(reportPath);
         if (md) K.recordSourcedFacts(root, resolveKnowledgeAgent(from), md);
       } catch {}
       if (!lateStopped) completeNonWorktreeChild(root, id, from);
-      const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
+      const reason = status === "done" && isNewReport ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
-      const payload = lateStopped ? { ...entry, lateStopped: true, notifiedParent: false } : entry;
+      const reportImages = isNewReport ? collectReportImages(root, id, from, flags, explicitImages) : [];
+      if (reportImages.length) {
+        const paired = reportImages.some((x) => x.label === "Before") && reportImages.some((x) => x.label === "After");
+        T.post(root, id, { kind: "note", text: paired ? "Before and after screenshots" : `Screenshots (${reportImages.length})`, from, step, images: reportImages });
+      }
+      const payload = { ...entry, ...(lateStopped ? { lateStopped: true, notifiedParent: false } : {}), ...(reportImages.length ? { images: reportImages } : {}) };
       return out(flags, payload, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}${e.lateStopped ? " (saved to board; child already stopped)" : ""}`);
     }
 
@@ -2685,6 +2789,7 @@ async function main(argv) {
           ? ["## Suggested scripts", ...pickedScripts.slice(0, 3).map(scriptLine)].join("\n")
           : "";
         const first = [text, order ? WO.renderOrder(order) : "", `(${about})`, review, suggested].filter(Boolean).join("\n\n");
+        const beforeShot = a.role === "design" && task ? captureBeforeShot(root, task, current, name, flags) : null;
         let r;
         if (team.runsHeadless(agent)) {
           // The agent terminal: it runs the harness headless, writes its own brief, and reports
@@ -2712,13 +2817,17 @@ async function main(argv) {
           state: "open",
           ...(worktree ? { branch: worktree.branch, path: worktree.path, base: worktree.base } : {}),
           ...(address ? { address } : {}),
+          ...(beforeShot ? { beforeShot } : {}),
         });
         promoted = true;
+        if (task && beforeShot) T.updateTask(root, task, (t) => {
+          t.uiShots = { ...(t.uiShots ?? {}), [name]: beforeShot };
+        });
         if (task && flags.step) T.updateTask(root, task, (t) => {
           const step = T.moveStep(t, flags.step, "start", { agent: name });
           step.skills = { pinned: [...(a.skills ?? [])], picked: entry?.picked ?? [], added: entry?.added ?? [], fallback: !Array.isArray(entry?.picked) };
         });
-        return out(flags, { name, agent: a.name, effort, routed, isolation, hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
+        return out(flags, { name, agent: a.name, effort, routed, isolation, ...(beforeShot ? { beforeShot } : {}), hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
       } catch (err) {
         if (!promoted) {
           try {
@@ -3012,7 +3121,6 @@ async function main(argv) {
     case "mockup": {
       // The chat's pictures: a mockup drawn by a headless browser (`bh mockup <file.html>`, or
       // its HTML with --data), shown as an image.
-      const M = await import("./lib/media.mjs");
       const r = typeof flags.data === "string" ? M.drawHtml(bodyText(flags, [])) : M.drawMockup(need(sub, "bh mockup <file.html>  or  bh mockup --data <html>"), { force: Boolean(flags.force) });
       if (r.error && !flags.json) throw new Error(r.error);
       return out(flags, r, (x) => x.png);
@@ -3020,14 +3128,12 @@ async function main(argv) {
 
     case "clip": {
       // A paste that held no text: the clipboard's image (saved as a PNG) or copied files.
-      const M = await import("./lib/media.mjs");
       const { files } = M.clipboard();
       return out(flags, files.map((file) => ({ file, ...M.preview(file) })), (l) => l.map((x) => x.file).join("\n") || "The clipboard holds no image or files.");
     }
 
     case "preview": {
       // Image files as herdr can show them (it reads images from its own folder only).
-      const M = await import("./lib/media.mjs");
       const files = [sub, ...args].filter(Boolean);
       need(files.length || "", "bh preview <image file>…");
       return out(flags, files.map((file) => ({ file, ...M.preview(file) })), (l) => l.map((x) => x.image ?? `${x.file}: ${x.error}`).join("\n"));
