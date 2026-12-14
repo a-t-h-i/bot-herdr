@@ -62,6 +62,18 @@ export function cells(m) {
   ];
 }
 
+/** The totals row's eight numbers: the six standard cells plus Cost / task and Cached / task. */
+export function totalCells(m) {
+  const est = m?.estimated ?? {};
+  const tip = (on) => (on ? ESTIMATED_TIP : null);
+  const costEst = Boolean(est.cost) && m?.costPerCompletedTask != null;
+  return [
+    ...cells(m),
+    { key: "costPerTask", label: estimatedLabel("Cost / task", costEst), value: formatCost(m?.costPerCompletedTask), sub: null, tip: tip(costEst) },
+    { key: "cachePerTask", label: "Cached / task", value: m?.cacheReadPerCompletedTask == null ? "—" : formatTokens(m.cacheReadPerCompletedTask), sub: null, tip: null },
+  ];
+}
+
 /** The one number an agent's card leads with: what it cost, the number the spend caps watch. */
 export function hero(m) {
   const est = Boolean(m?.estimated?.cost) && m?.costUsd != null;

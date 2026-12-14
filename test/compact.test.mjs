@@ -1,7 +1,7 @@
-// Compacting the Orchestrator's conversation between tasks: `bh task status … done` and
-// `bh plan task` leave a marker, its agent terminal consumes it before the next message (Claude
-// Code compacts its own saved session headless; a failed compaction, or no Claude session, starts
-// over with a handoff of the finished task), and a child never touches it.
+// Rotating the Orchestrator's conversation between tasks: `bh task status … done` and
+// `bh plan task` leave a marker, its agent terminal consumes it before the next message and
+// rotates to a fresh session with a capped handover across every harness (including Claude Code,
+// with zero `/compact` calls), and a child never touches it.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -89,7 +89,7 @@ test("bh plan task leaves the marker for the task it made", async () => {
   assert.equal(m.project, PROJECT);
 });
 
-test("the lead compacts its session once, before the next message", () => {
+test("the lead rotates into a fresh session with a handover once, before the next message (zero /compact calls)", () => {
   setTeam();
   rmSync(LOG, { force: true });
   rmSync(MARKER, { force: true });
@@ -97,12 +97,19 @@ test("the lead compacts its session once, before the next message", () => {
   assert.equal(calls().filter((c) => c.prompt === "/compact").length, 0); // nothing pending
   writeFileSync(MARKER, JSON.stringify({ at: new Date().toISOString(), kind: "done", project: PROJECT, reason: "task t-1 done", task: "t-1" }));
   assert.equal(lead("", "--", "after").status, 0);
-  const compacts = calls().filter((c) => c.prompt === "/compact");
-  assert.equal(compacts.length, 1);
-  assert.ok(compacts[0].argv.includes("--resume"));
+  const afterCalls = calls();
+  assert.equal(afterCalls.filter((c) => c.prompt === "/compact").length, 0, "Claude rotates via handover, never /compact");
+  const rotated = afterCalls.at(-1);
+  assert.equal(rotated.argv.includes("--resume"), false, "rotated turn starts a fresh session");
+  assert.ok(rotated.argv.includes("--session-id"));
+  assert.match(rotated.prompt, /^## Handover: t-1 \(t-1, rotation\)/);
+  assert.ok(rotated.prompt.endsWith("\n\nafter"));
   assert.equal(existsSync(MARKER), false);
   assert.equal(lead("", "--", "later").status, 0);
-  assert.equal(calls().filter((c) => c.prompt === "/compact").length, 1); // consumed once
+  const latest = calls().at(-1);
+  assert.equal(calls().filter((c) => c.prompt === "/compact").length, 0);
+  assert.equal(latest.argv.includes("--resume"), true, "marker consumed once; later turn resumes new session");
+  assert.equal(latest.prompt.includes("## Handover:"), false);
 });
 
 test("a child never consumes the marker", () => {
@@ -116,22 +123,23 @@ test("a child never consumes the marker", () => {
   rmSync(MARKER, { force: true });
 });
 
-test("a failed compaction starts a new session from a handoff that lists the steps", () => {
+test("a finished task rotates into a new session from a handoff that lists the steps (zero /compact calls)", () => {
   setTeam();
   const task = T.newTask(PROJECT, { request: "Handoff", title: "Handoff work", steps: ["First", "Second"] });
   rmSync(MARKER, { force: true });
-  assert.equal(lead("", "--task", task.id, "--", "one").status, 0); // a conversation to compact
-  writeFileSync(FAIL, "1");
+  assert.equal(lead("", "--task", task.id, "--", "one").status, 0); // a conversation to rotate
   assert.equal(run(["task", "status", task.id, "done"]).status, 0);
   rmSync(LOG, { force: true });
   assert.equal(lead("", "--task", task.id, "--", "two").status, 0);
-  const [compact, fresh] = calls();
-  assert.equal(compact.prompt, "/compact");
+  const all = calls();
+  assert.equal(all.filter((c) => c.prompt === "/compact").length, 0);
+  assert.equal(all.length, 1);
+  const [fresh] = all;
+  assert.equal(fresh.argv.includes("--resume"), false);
   assert.match(fresh.prompt, new RegExp(`^## Handover: Handoff work \\(${task.id}, rotation\\)\nHandoff work: done\\.`));
   assert.match(fresh.prompt, /## Where things are\n[\s\S]*1\. First — todo\n2\. Second — todo/);
   assert.match(fresh.prompt, /## Recent Conversation Tail\n/);
   assert.ok(fresh.prompt.endsWith("\n\ntwo"));
-  rmSync(FAIL, { force: true });
 });
 
 test("a non-Orchestrator lead agent leaves the marker for the Orchestrator", () => {
@@ -156,23 +164,25 @@ test("another project's marker is left alone", () => {
   rmSync(MARKER, { force: true });
 });
 
-test("a plan that became a task hands off as starting now, not as done", async () => {
+test("a plan that became a task hands off as starting now, not as done (zero /compact calls)", async () => {
   setTeam();
   rmSync(LOG, { force: true });
   rmSync(MARKER, { force: true });
-  // a conversation to compact, then the plan becomes a task
+  // a conversation to rotate, then the plan becomes a task
   const P2 = await import(new URL("../mods/bot-herdr/engine/lib/plans.mjs", import.meta.url));
   const plan = P2.newPlan(PROJECT, { idea: "Build feature" });
   P2.writeDraft(plan, "## Status\nREADY\n\n## Title\nBuild feature\n\n## Plan\n\n### Steps\n1. Build it\n2. Test it\n");
   P2.savePlan(PROJECT, plan);
   assert.equal(lead("", "--", "one").status, 0);
-  writeFileSync(FAIL, "1");
   assert.equal(run(["plan", "task", plan.id]).status, 0);
   rmSync(LOG, { force: true });
   assert.equal(lead("", "--", "two").status, 0);
-  const [, fresh] = calls();
+  const all = calls();
+  assert.equal(all.filter((c) => c.prompt === "/compact").length, 0);
+  assert.equal(all.length, 1);
+  const [fresh] = all;
+  assert.equal(fresh.argv.includes("--resume"), false);
   assert.match(fresh.prompt, /^## Handover: Build feature \(t-\d{8}-\w+, rotation\)\nPrevious plan Build feature became task Build feature; it starts now\./);
   assert.match(fresh.prompt, /1\. Build it — todo\n2\. Test it — todo/);
   assert.ok(fresh.prompt.endsWith("\n\ntwo"));
-  rmSync(FAIL, { force: true });
 });

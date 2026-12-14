@@ -707,3 +707,242 @@ test("Step 11: unchanged child worktree is dropped on crash while dirty child wo
   const recDirty = T.loadTask(repo, task.id).children.find((c) => c.name === "dev-dirty-crash");
   assert.equal(recDirty.state, "open");
 });
+
+// ── Step 15: stopped-child late reports, configurable context rotation, handover file cleanup ──
+
+test("Step 15: Main skips LLM turns on late reports from stopped children and saves them idempotently to the task board", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { parseHcSender, handleStoppedChildReport } = await lib("lib/agent.mjs");
+
+  assert.deepEqual(parseHcSender('<hc from="t7 dev-x">Finished step 1</hc>'), { from: "t7 dev-x", address: "t7", name: "dev-x", body: "Finished step 1" });
+  assert.deepEqual(parseHcSender('[hc from="t8"] Late update'), { from: "t8", address: "t8", name: "t8", body: "Late update" });
+  assert.equal(parseHcSender("[child-outcome] dev-z status=unknown: crash").name, "dev-z");
+  assert.equal(parseHcSender("ordinary user message"), null);
+
+  const proj = mkdtempSync(join(tmp, "late-main-"));
+  const task = T.newTask(proj, { request: "Late child test", title: "Late child", steps: ["One"] });
+  T.updateTask(proj, task.id, (t) => {
+    t.children = [{ name: "dev-stopped", agent: "Dev", step: 1, state: "merged", address: "t77" }];
+  });
+
+  // Direct idempotency check
+  const first = handleStoppedChildReport(proj, '<hc from="t77 dev-stopped">Late summary — r.md</hc>');
+  assert.deepEqual(first, { handled: true, taskId: task.id, childName: "dev-stopped" });
+  const second = handleStoppedChildReport(proj, '<hc from="t77 dev-stopped">Late summary — r.md</hc>');
+  assert.deepEqual(second, { handled: true, taskId: task.id, childName: "dev-stopped" });
+  const notes = T.board(proj, task.id, { kinds: ["note"] }).filter((e) => e.from === "dev-stopped");
+  assert.equal(notes.length, 1, "identical late report is not duplicated");
+  assert.match(notes[0].text, /Late summary — r\.md/);
+
+  // End-to-end Main agent run: zero LLM turns invoked on late report from stopped child
+  const mainCalls = join(tmp, "late-main-calls.jsonl");
+  const script = join(tmp, "claude-late-main.mjs");
+  writeFileSync(script, [
+    'import { appendFileSync, readFileSync } from "node:fs";',
+    `const logFile = ${JSON.stringify(mainCalls)};`,
+    'appendFileSync(logFile, JSON.stringify({ argv: process.argv.slice(2), prompt: readFileSync(0, "utf8") }) + "\\n");',
+    'console.log(JSON.stringify({ type: "result", subtype: "success", result: "ran llm" }));',
+  ].join("\n"));
+  mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+  writeFileSync(join(APP, "data", "bot-herdr", "agents.json"), JSON.stringify({
+    agents: [{ role: "orchestrator", harness: "claude", model: "claude-sonnet-5-5" }, { role: "dev", harness: "claude", model: "claude-sonnet-5-5" }],
+    known: [{ key: "claude", name: "claude", run: [process.execPath, script], installed: true }],
+  }));
+  const r = spawnSync(process.execPath, [BH, "agent", "orchestrator", "--mode", "lead"], {
+    cwd: proj,
+    input: '<hc from="t77 dev-stopped">Second late note</hc>\n',
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "m-late", PATH: "", BH_AGENT: "", BH_THREAD: "", BH_TASK: "" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(existsSync(mainCalls), false, "Main ran zero LLM turns for stopped child report");
+  assert.equal(T.board(proj, task.id, { kinds: ["note"] }).some((e) => e.from === "dev-stopped" && e.text.includes("Second late note")), true);
+
+  // Failed turn of an already-stopped child posts to board only and does NOT hc send parent
+  const failTask = T.newTask(proj, { request: "Stopped child crash", steps: ["One"] });
+  T.updateTask(proj, failTask.id, (t) => {
+    t.children = [{ name: "dev-already-done", agent: "Dev", step: 1, state: "merged", address: "c-stopped" }];
+  });
+  const failScript = join(tmp, "claude-stopped-fail.mjs");
+  writeFileSync(failScript, 'import { readFileSync } from "node:fs";\nreadFileSync(0, "utf8");\nprocess.stderr.write("late crash\\n");\nprocess.exitCode = 2;\n');
+  writeFileSync(join(APP, "data", "bot-herdr", "agents.json"), JSON.stringify({
+    agents: [{ role: "dev", harness: "claude", model: "claude-sonnet-5-5" }],
+    known: [{ key: "claude", name: "claude", run: [process.execPath, failScript], installed: true }],
+  }));
+  const hcLog = join(tmp, "hc-stopped-fail.log");
+  const stand = makeFakeStand(hcLog);
+  const rf = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-already-done", "--parent", "t0", "--task", failTask.id, "--step", "1", "--", "run"], {
+    cwd: proj, input: "", encoding: "utf8", timeout: 60000,
+    env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "c-stopped", PATH: "", BH_HC: stand, BH_RETRY_BACKOFF_MS: "0,0,0" },
+  });
+  assert.equal(rf.status, 0, rf.stderr);
+  assert.equal(T.board(proj, failTask.id, { kinds: ["note"] }).some((e) => e.from === "dev-already-done" && /Turn failed/.test(e.text)), true);
+  const hcLines = existsSync(hcLog) ? readFileSync(hcLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  assert.equal(hcLines.some((a) => a[0] === "send"), false, "already-stopped child never sends failure to parent");
+});
+
+test("non-worktree child hc send report after bh report wakes Main once, then suppresses late follow-ups", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const { handleStoppedChildReport } = await lib("lib/agent.mjs");
+
+  const proj = mkdtempSync(join(tmp, "non-wt-child-report-"));
+  const task = T.newTask(proj, { request: "Review non-worktree child report", title: "Review report", steps: ["Review"] });
+  T.updateTask(proj, task.id, (t) => {
+    t.children = [{ name: "qa-review", mode: "review", state: "open", address: "t55" }];
+  });
+
+  const rep = spawnSync(process.execPath, [BH, "report", task.id, "--step", "1", "--file", "qa.md", "QA review done", "--json"], {
+    cwd: proj,
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, BH_APP_HOME: APP, BH_AGENT: "qa-review", HC_TERMINAL_ID: "t55", BH_TASK: "", BH_THREAD: "", BH_ROLE: "", BH_PARENT: "" },
+  });
+  assert.equal(rep.status, 0, rep.stderr);
+
+  const afterReport = T.loadTask(proj, task.id).children[0];
+  assert.equal(afterReport.state, "done");
+  assert.equal(afterReport.awaitingParent, true);
+
+  // Legitimate hc send right after bh report passes through to Main and clears awaitingParent.
+  const first = handleStoppedChildReport(proj, '<hc from="t55 qa-review">QA review done — qa.md</hc>');
+  assert.deepEqual(first, { handled: false });
+  assert.equal(T.loadTask(proj, task.id).children[0].awaitingParent, false);
+
+  // Any subsequent late follow-up from the same done child is intercepted and saved to the board.
+  const second = handleStoppedChildReport(proj, '<hc from="t55 qa-review">Late follow-up after done</hc>');
+  assert.deepEqual(second, { handled: true, taskId: task.id, childName: "qa-review" });
+  const notes = T.board(proj, task.id, { kinds: ["note"] }).filter((e) => e.from === "qa-review");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /Late follow-up after done/);
+});
+
+test("Step 15: Main, Task lead, and child rotate on configurable context limits via capped handover and delete handover files immediately", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const RZ = await lib("lib/resilience.mjs");
+  const { contextLimitFor } = await lib("lib/agent.mjs");
+  const { listHandoverFiles, writeHandoverFile } = await lib("lib/handover.mjs");
+  const TH = await lib("lib/thread.mjs");
+  const SHIP = await lib("lib/ship.mjs");
+  const WT = await lib("lib/workthread.mjs");
+
+  // Default and configurable contextLimitFor
+  assert.equal(contextLimitFor({ role: "main", model: "claude-sonnet-5-5", config: RZ.RESILIENCE_DEFAULTS }), 300000);
+  assert.equal(contextLimitFor({ role: "main", model: "claude-sonnet-5-5", config: { guardrails: { mainContextLimitTokens: 5000 } } }), 5000);
+  assert.equal(contextLimitFor({ role: "sub", model: "claude-sonnet-5-5", config: { guardrails: { leadContextRatio: 0.65, leadContextLimitTokens: 4000 } } }), 4000);
+  assert.equal(contextLimitFor({ role: "child", model: "claude-sonnet-5-5", config: { guardrails: { childContextRatio: 0.65, childContextLimitTokens: 3500 } } }), 3500);
+
+  const proj = mkdtempSync(join(tmp, "ctx-rot-"));
+  const task = T.newTask(proj, { request: "Rotate context", title: "Rotate work", steps: ["Build", "Verify"] });
+  const cfgPath = join(APP, "data", "bot-herdr", "config.json");
+  const savedCfg = existsSync(cfgPath) ? readFileSync(cfgPath, "utf8") : null;
+  writeFileSync(cfgPath, JSON.stringify({
+    agents: { access: "standard" },
+    resilience: {
+      guardrails: {
+        mainContextLimitTokens: 5000,
+        leadContextLimitTokens: 4000,
+        childContextLimitTokens: 3500,
+      },
+    },
+  }));
+
+  const callLog = join(tmp, "ctx-rot-calls.jsonl");
+  const script = join(tmp, "claude-ctx-rot.mjs");
+  writeFileSync(script, [
+    'import { appendFileSync, readFileSync } from "node:fs";',
+    `const logFile = ${JSON.stringify(callLog)};`,
+    'const prompt = readFileSync(0, "utf8");',
+    'appendFileSync(logFile, JSON.stringify({ role: process.env.BH_ROLE, argv: process.argv.slice(2), prompt }) + "\\n");',
+    'const heavy = prompt.trim().split("\\n").pop().includes("HEAVY");',
+    'const input = heavy ? 6000 : 100;',
+    'console.log(JSON.stringify({ type: "result", subtype: "success", result: "ok", usage: { input_tokens: input, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }));',
+  ].join("\n"));
+  mkdirSync(join(APP, "data", "bot-herdr"), { recursive: true });
+  writeFileSync(join(APP, "data", "bot-herdr", "agents.json"), JSON.stringify({
+    agents: [
+      { role: "orchestrator", harness: "claude", model: "claude-sonnet-5-5" },
+      { role: "sub-orchestrator", harness: "claude", model: "claude-sonnet-5-5" },
+      { role: "dev", harness: "claude", model: "claude-sonnet-5-5" },
+    ],
+    known: [{ key: "claude", name: "claude", run: [process.execPath, script], installed: true }],
+  }));
+
+  try {
+    // 1. Main rotates at configured mainContextLimitTokens (5000) and deletes rotation file on turn 2 consume
+    const mainR = spawnSync(process.execPath, [BH, "agent", "orchestrator", "--mode", "lead", "--", "HEAVY main 1"], {
+      cwd: proj, input: "small main 2\n", encoding: "utf8", timeout: 60000,
+      env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "rot-main", PATH: "", BH_AGENT: "", BH_THREAD: "", BH_TASK: "" },
+    });
+    assert.equal(mainR.status, 0, mainR.stderr);
+    const allMain = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(allMain.length, 2);
+    assert.equal(allMain.some((c) => c.prompt === "/compact"), false);
+    assert.equal(allMain[1].argv.includes("--resume"), false, "Main started a fresh session");
+    assert.match(allMain[1].prompt, /## Handover: Main \(main, rotation\)/);
+    assert.match(allMain[1].prompt, new RegExp(task.id));
+    assert.ok(allMain[1].prompt.length <= 6500);
+    assert.deepEqual(listHandoverFiles(proj, "main"), [], "Main rotation handover file deleted on consume");
+
+    // 2. Task lead consumes kickoff.md on turn 1, rotates at leadContextLimitTokens (4000), and deletes rotation file on turn 2
+    rmSync(callLog, { force: true });
+    writeHandoverFile(proj, task.id, "kickoff.md", "## Handover: kickoff");
+    assert.equal(listHandoverFiles(proj, task.id).length, 1);
+    const subR = spawnSync(process.execPath, [BH, "agent", "sub-orchestrator", "--mode", "sub", "--task", task.id, "--thread", task.id, "--", "HEAVY sub 1"], {
+      cwd: proj, input: "small sub 2\n", encoding: "utf8", timeout: 60000,
+      env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "rot-sub", PATH: "", BH_AGENT: "", BH_THREAD: "", BH_TASK: "" },
+    });
+    assert.equal(subR.status, 0, subR.stderr);
+    const allSub = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(allSub.length, 2);
+    assert.equal(allSub[1].argv.includes("--resume"), false, "Task lead rotated to fresh session");
+    assert.match(allSub[1].prompt, new RegExp(`## Handover: Rotate work \\(${task.id}, rotation\\)`));
+    assert.deepEqual(listHandoverFiles(proj, task.id), [], "Task lead kickoff and rotation handovers deleted on consume");
+
+    // 3. Child rotates at childContextLimitTokens (3500) and deletes rotation file + BH_HANDOVER_FILE on consume
+    rmSync(callLog, { force: true });
+    const envHandoverPath = writeHandoverFile(proj, task.id, "handover-env.md", "Transient env handover");
+    const childR = spawnSync(process.execPath, [BH, "agent", "dev", "--mode", "child", "--name", "dev-rot", "--task", task.id, "--thread", task.id, "--", "HEAVY child 1"], {
+      cwd: proj, input: "small child 2\n", encoding: "utf8", timeout: 60000,
+      env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "rot-child", PATH: "", BH_AGENT: "", BH_THREAD: "", BH_TASK: "", BH_HANDOVER_FILE: envHandoverPath },
+    });
+    assert.equal(childR.status, 0, childR.stderr);
+    assert.equal(existsSync(envHandoverPath), false, "BH_HANDOVER_FILE deleted immediately on intake");
+    const allChild = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(allChild.length, 2);
+    assert.equal(allChild[1].argv.includes("--resume"), false, "Child rotated to fresh session");
+    assert.match(allChild[1].prompt, new RegExp(`## Handover: Rotate work \\(${task.id}, rotation\\)`));
+    assert.deepEqual(listHandoverFiles(proj, task.id), [], "Child rotation handover deleted on consume");
+
+    // 4. Supersede via wakeThread and cleanup on thread finish/archive
+    writeHandoverFile(proj, task.id, "handover-9.md", "waiting for wake");
+    const standWake = join(tmp, "wake-hc-step15.mjs");
+    writeFileSync(standWake, 'if (process.argv[2] === "ls") console.log(JSON.stringify({ terminals: [] }));\nelse if (process.argv[2] === "run") console.log("t99");\n');
+    const woke = TH.wakeThread(proj, task.id, { message: "resume", hc: (args) => {
+      const r = spawnSync(process.execPath, [standWake, ...args], { encoding: "utf8" });
+      return { code: r.status ?? 0, out: r.stdout ?? "", err: r.stderr ?? "" };
+    } });
+    assert.equal(woke.woke, true);
+    assert.deepEqual(listHandoverFiles(proj, task.id), [], "wakeThread cleaned up superseded handover file");
+
+    // Thread finish (`bh task status done`) and archive (`bh task archive`, `archiveGoal`) delete handovers
+    writeHandoverFile(proj, task.id, "kickoff.md", "stale kickoff");
+    const doneRun = spawnSync(process.execPath, [BH, "task", "status", task.id, "done"], { cwd: proj, encoding: "utf8", env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "", BH_AGENT: "" } });
+    assert.equal(doneRun.status, 0, doneRun.stderr);
+    assert.deepEqual(listHandoverFiles(proj, task.id), [], "task status done deleted handovers");
+
+    const archTask = T.newTask(proj, { request: "Archive me", title: "Archive me", steps: [] });
+    writeHandoverFile(proj, archTask.id, "kickoff.md", "stale archive kickoff");
+    const archRun = spawnSync(process.execPath, [BH, "task", "archive", archTask.id], { cwd: proj, encoding: "utf8", env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "", BH_AGENT: "" } });
+    assert.equal(archRun.status, 0, archRun.stderr);
+    assert.deepEqual(listHandoverFiles(proj, archTask.id), [], "task archive deleted handovers");
+
+    const g = WT.createThread(proj, { kind: "goal", title: "Archive goal" });
+    writeHandoverFile(proj, g.id, "handover-1.md", "stale goal handover");
+    SHIP.archiveGoal(proj, g.id, { hc: () => ({ code: 0, out: JSON.stringify({ terminals: [] }), err: "" }) });
+    assert.deepEqual(listHandoverFiles(proj, g.id), [], "archiveGoal deleted handovers");
+  } finally {
+    if (savedCfg !== null) writeFileSync(cfgPath, savedCfg);
+    else rmSync(cfgPath, { force: true });
+  }
+});

@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "t-20261111-8c1a",
+      "title": "Fix per-agent model selection",
+      "base": "9c19ff5e0fce494d95b786aa7644e52bea3e910f",
+      "request": "Settings per-agent model selection is broken: Claude Code lets you pick a model but the pick isn't enforced (the harness default runs) and its model list is stale (new models missing); every other harness offers no model choice at all and forces the default. Make the chosen model reach the harness in headless runs, and let every harness with known models be picked in Settings (fresh lists).",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "ACP model selection and reply tests pass",
+          "command": "node --test test/acp-reply.test.mjs",
+          "expect": "exit 0"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "bot-herdr UI mod passes herdr-app check",
+          "command": "herdr-app check mods/bot-herdr",
+          "expect": "exit 0"
+        }
+      ]
+    },
+    {
+      "id": "t-20261111-atq0",
+      "title": "Pause and resume tasks",
+      "base": "189a7ce5db9ccda28551c245a30905e23196807b",
+      "request": "Pause and resume a task: the person should be able to pause a running task and resume it later, from the UI. bh task status already knows active|paused; make it real in the Tasks page and the chat's tasks widget, and define what pausing does to work in flight.",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "Engine task pause and resume tests pass",
+          "command": "node --test test/engine.test.mjs",
+          "expect": "exit 0"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "Tasks page and chat widget pass herdr-app check",
+          "command": "herdr-app check mods/bot-herdr",
+          "expect": "exit 0"
+        }
+      ]
+    },
+    {
+      "id": "t-20261113-pwha",
+      "title": "Repo history git setting",
+      "base": "88adcf4fa6529e643138c7646a83c51f4adf5f4c",
+      "request": "Add a setting to enable repo history: when toggled on, the repo's history through bot-herdr (.bot-herdr data) is also pushed to git; when off it is excluded from git using a gitignore entry",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "Engine access and workspace tests pass",
+          "command": "node --test test/engine.test.mjs",
+          "expect": "exit 0"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "bh access JSON exposes repoHistory",
+          "command": "bh access --json",
+          "expect": "contains: repoHistory"
+        }
+      ]
+    },
+    {
+      "id": "t-20261114-gd43",
+      "title": "Fix the time worked timer",
+      "base": "ece8b2dc4c189a7a5e6502c53438dcdd333ae72d",
+      "request": "The time worked timer on the tasks is incorrect. It seems to be timing based on when the task was first planned and never stops, even if agents do stop. It also blows the time out of proportion.",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "Task time worked engine tests pass",
+          "command": "node --test test/engine.test.mjs",
+          "expect": "exit 0"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "Work page and tracker pass herdr-app check",
+          "command": "herdr-app check mods/bot-herdr",
+          "expect": "exit 0"
+        }
+      ]
+    },
+    {
+      "id": "t-20261118-ftrv",
+      "title": "User-defined custom agents",
+      "base": "031bfe344fd1244a291cd08470072ec919f686d4",
+      "request": "Allow user to setup their own agents.",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "bh tools reports harness skill and MCP support",
+          "command": "bh tools claude --json",
+          "expect": "contains: supported"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "Settings custom agent UI passes herdr-app check",
+          "command": "herdr-app check mods/bot-herdr",
+          "expect": "exit 0"
+        }
+      ]
+    },
+    {
+      "id": "t-20261121-axaz",
+      "title": "Pre-M1 redesign foundation",
+      "base": "e1c3c7713d652f61a4c8bc5b2fc91acb910a0ee4",
+      "request": "Pre-M1 foundation for p-20261121-siir: add typescript devDependency, herdr-app binary lookup + home layout migration in install.mjs, additive bh.mjs dispatchers + stubs for ui-audit/home/thread/approvals/review/goal-progress, consecutive identical-error retry-cap pause + --max-spend 0 in goal.mjs, optional approval hook in runner.mjs, and non-throwing render error boundary in main.js",
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": "check",
+          "text": "bh check passes against base"
+        },
+        {
+          "id": "c2",
+          "kind": "command",
+          "text": "bh help lists the additive redesign dispatchers",
+          "command": "bh help",
+          "expect": "contains: ui-audit"
+        },
+        {
+          "id": "c3",
+          "kind": "command",
+          "text": "Mod with render error boundary passes herdr-app check",
+          "command": "herdr-app check mods/bot-herdr",
+          "expect": "exit 0"
+        }
+      ]
+    }
+  ]
+}

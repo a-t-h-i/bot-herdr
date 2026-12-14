@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { fileKey } from "./agent.mjs";
 import { DATA, UsageError, appendJsonl, bodyText, exists, listDir, myAddress, need, now, readJson, readJsonl, readText, store } from "./core.mjs";
 import { convoFile, readTurns } from "./convo.mjs";
-import { buildHandover } from "./handover.mjs";
+import { buildHandover, cleanupThreadHandovers } from "./handover.mjs";
+import { cancelQuotaRetry } from "./quota-retry.mjs";
 import * as Q from "./ask.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
@@ -745,7 +746,9 @@ export function wakeThread(root, id, { message = "", kind = null, hc = team.hc }
   }
   const handover = buildHandover(root, { threadId: id, kind: kind ?? (isGoalThread(task) ? "cycle" : "rotation") });
   const prompt = message ? `${handover}\n\n## Message\n${message}` : handover;
-  return { id, woke: true, sent: Boolean(message), lead: startLead(root, task, prompt, { hc }) };
+  const lead = startLead(root, task, prompt, { hc });
+  cleanupThreadHandovers(root, id);
+  return { id, woke: true, sent: Boolean(message), lead };
 }
 
 // ── Text ─────────────────────────────────────────────────────────────────────────────────
@@ -798,6 +801,7 @@ export function runThreadCli({ root, sub, args, flags, out }) {
   if (command === "wake") {
     const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--json]');
     const message = typeof flags.message === "string" ? flags.message : "";
+    cancelQuotaRetry(root, id);
     const woke = wakeThread(root, id, { message });
     return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
   }

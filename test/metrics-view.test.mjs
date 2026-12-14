@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatTime, formatTokens, formatCost, tokenLines, cells, columnsFor, barHeights, dailyLabel, ESTIMATED_TIP } from "../mods/bot-herdr/metricsview.js";
+import { formatTime, formatTokens, formatCost, tokenLines, cells, totalCells, columnsFor, barHeights, dailyLabel, ESTIMATED_TIP } from "../mods/bot-herdr/metricsview.js";
 import { fitTabs } from "../mods/bot-herdr/tabfit.js";
 
 const FIXTURE = {
@@ -80,6 +80,24 @@ test("metrics: card columns by width, bars by the busiest day", () => {
   const daily = [{ timeMs: 0 }, { timeMs: 30 * 60000 }, { timeMs: 60 * 60000 }];
   assert.deepEqual(barHeights(daily, 44), [2, 22, 44]);
   assert.equal(dailyLabel(daily), "Daily time worked, oldest first: 0m, 30m, 1h");
+});
+
+test("metrics: totalCells appends Cost / task and Cached / task while leaving cells at 6 items", () => {
+  assert.equal(cells(FIXTURE).length, 6);
+  const full = totalCells({ ...FIXTURE, costPerCompletedTask: 0.894, cacheReadPerCompletedTask: 1250000, estimated: { tokens: false, cost: false } });
+  assert.equal(full.length, 8);
+  assert.deepEqual(full.slice(6), [
+    { key: "costPerTask", label: "Cost / task", value: "$0.89", sub: null, tip: null },
+    { key: "cachePerTask", label: "Cached / task", value: "1.3M", sub: null, tip: null },
+  ]);
+
+  const est = totalCells({ ...FIXTURE, costPerCompletedTask: 2.5, cacheReadPerCompletedTask: 420, estimated: { tokens: false, cost: true } });
+  assert.deepEqual(est[6], { key: "costPerTask", label: "≈ Cost / task", value: "$2.50", sub: null, tip: ESTIMATED_TIP });
+  assert.deepEqual(est[7], { key: "cachePerTask", label: "Cached / task", value: "420", sub: null, tip: null });
+
+  const missing = totalCells({ ...FIXTURE, costPerCompletedTask: null, cacheReadPerCompletedTask: null, estimated: { tokens: false, cost: true } });
+  assert.deepEqual(missing[6], { key: "costPerTask", label: "Cost / task", value: "—", sub: null, tip: null });
+  assert.deepEqual(missing[7], { key: "cachePerTask", label: "Cached / task", value: "—", sub: null, tip: null });
 });
 
 test("fitTabs: all fit; one overflows into More; the open last tab stays shown", () => {

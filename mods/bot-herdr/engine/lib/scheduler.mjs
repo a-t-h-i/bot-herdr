@@ -14,6 +14,7 @@ import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { liveTerminals, parseHcAddress, probeTerminals } from "./thread.mjs";
 import { projectHash } from "./ship.mjs";
+import { fireDueQuotaRetries } from "./quota-retry.mjs";
 import * as WT from "./workthread.mjs";
 
 export const WAKE_LOCK_STALE_MS = 120000;
@@ -304,8 +305,13 @@ async function tickProject(root, opts, report) {
   report.reaped.push(...reapDeadLeads(root, { hc: opts.hc, terminals: opts.terminals }));
   if (opts.polls) await pollEvents(root, opts, report);
   pruneEvents(root, { nowMs: opts.nowMs });
+  const retries = fireDueQuotaRetries(root, { nowMs: opts.nowMs, hc: opts.hc, openQuestions: opts.questions });
+  report.quotaRetries.push(...retries.fired);
+  report.errors.push(...retries.errors);
+  const retriedIds = new Set(retries.fired.map((r) => r.threadId));
   const ctx = { ...opts, events: readEvents(root, { nowMs: opts.nowMs }) };
   for (const task of projectGoals(root)) {
+    if (retriedIds.has(task.id)) continue;
     try {
       considerGoal(root, task, ctx, report);
     } catch (e) {
@@ -320,7 +326,7 @@ async function tickProject(root, opts, report) {
  * skips the git-push and issue pollers.
  */
 export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true } = {}) {
-  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], events: [], errors: [] };
+  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], quotaRetries: [], events: [], errors: [] };
   const probe = probeTerminals(hc);
   if (!probe.ok) {
     report.errors.push({ root: null, error: `hc ls failed (lead status unknown): ${probe.error}` });

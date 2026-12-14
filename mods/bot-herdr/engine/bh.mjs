@@ -22,12 +22,14 @@ import * as MX from "./lib/metrics.mjs";
 import { listHarnesses, listTools } from "./lib/tools.mjs";
 import * as W from "./lib/workspace.mjs";
 import * as RZ from "./lib/resilience.mjs";
+import { cancelAllQuotaRetries, cancelQuotaRetry } from "./lib/quota-retry.mjs";
 import * as IM from "./lib/improve.mjs";
+import * as IE from "./lib/improve-eval.mjs";
 import * as G from "./lib/goal.mjs";
 import * as GH from "./lib/github.mjs";
 import * as convo from "./lib/convo.mjs";
 import * as WO from "./lib/workorder.mjs";
-import { buildHandover } from "./lib/handover.mjs";
+import { buildHandover, cleanupThreadHandovers, writeHandoverFile } from "./lib/handover.mjs";
 import { scanRepoIntegrity } from "./lib/test-integrity.mjs";
 import { digestLog, saveCheckLog } from "./scripts/failure_digest.mjs";
 import * as SHIP from "./lib/ship.mjs";
@@ -162,7 +164,8 @@ Self-improvement (eval-gated; \`bh improve resume\` is the user's)
   bh improve fold [agent] [--dry-run]        dedupe and trim knowledge under the caps (the old version is archived)
   bh improve prune [--days N] [--dry-run]    fold stale knowledge + archive stale/unused/broken project scripts
   bh improve check-diff [--base R] [--target R]   the safety invariants a change must pass
-  bh improve apply --branch bh/improve-X [--title T] [--no-install]   gate it, merge it, install it
+  bh improve eval [--branch R|--target R] [--current] [--set F] [--limit N]   replay fixed eval set in throwaway worktrees
+  bh improve apply --branch bh/improve-X [--title T] [--no-install] [--eval] [--set F] [--replay]   gate it, merge it, install it
   bh improve verify [--id ID] [--no-rollback]      roll back when the next window's metrics regress
   bh improve rollback [ID] [--reason R]      bh improve history [--limit N]      bh improve resume
 
@@ -280,9 +283,14 @@ const foldLine = (f) => `${f.agent}: ${f.beforeChars} → ${f.afterChars} charac
 
 /** `bh improve apply`: an applied experiment, or the rejection/rollback and the pause it left. */
 function improveLine(r) {
-  if (r.ok) return `Applied ${r.experiment.id}: ${r.experiment.title} — merged ${r.experiment.appliedCommit}${r.experiment.evals.install?.detail ? `; ${r.experiment.evals.install.detail}` : ""}.`;
+  const evalDetail = r.experiment?.evals?.evalSet?.detail || "";
+  if (r.ok) {
+    const parts = [r.experiment.evals?.install?.detail, evalDetail].filter(Boolean);
+    return `Applied ${r.experiment.id}: ${r.experiment.title} — merged ${r.experiment.appliedCommit}${parts.length ? `; ${parts.join("; ")}` : ""}.`;
+  }
   const what = r.verdict === "rollback_failed" ? "Rollback FAILED" : r.verdict === "rolled_back" ? "Rolled back" : "Rejected";
-  return `${what} ${r.experiment.id}: ${r.experiment.reason}\nSelf-improvement is paused until the user runs bh improve resume.`;
+  const extra = evalDetail && !String(r.experiment.reason ?? "").includes(evalDetail) ? `\n${evalDetail}` : "";
+  return `${what} ${r.experiment.id}: ${r.experiment.reason}${extra}\nSelf-improvement is paused until the user runs bh improve resume.`;
 }
 
 /** `bh improve verify`: whether the window after the experiment got worse, and what was done about it. */
@@ -350,6 +358,7 @@ function freeBrief(flags, text) {
 
 /** `bh task wake` / `bh goal wake`: the same as `bh thread wake <id>`. */
 async function wakeCli(root, id, flags) {
+  cancelQuotaRetry(root, id);
   const { wakeThread } = await import("./lib/thread.mjs");
   const woke = wakeThread(root, id, { message: typeof flags.message === "string" ? flags.message : "" });
   return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
@@ -374,7 +383,7 @@ async function launchLead(root, task, flags, written = null) {
 function writeKickoff(root, task, flags, extra = "") {
   const handover = buildHandover(root, { threadId: task.id, kind: "kickoff", sourceThread: "main", sinceTurn: Number(flags["since-turn"] ?? 0) || 0 });
   const kickoff = extra ? `${handover}\n\n${extra}` : handover;
-  writeText(store(root, "threads", task.id, "kickoff.md"), kickoff);
+  writeHandoverFile(root, task.id, "kickoff.md", kickoff);
   return kickoff;
 }
 
@@ -602,7 +611,7 @@ function goalPauseResume(root, id, action, flags) {
   const task = loadGoal(root, id);
   const reason = flagText(flags, "reason");
   if (task.goal?.status !== undefined) G.setGoalState(root, id, action, { reason });
-  return T.updateTask(root, id, (t) => {
+  const saved = T.updateTask(root, id, (t) => {
     t.goal = { ...WT.normalizeThread(t).goal, ...t.goal };
     if (action === "pause") Object.assign(t.goal, { state: "paused", reason: reason || "paused", breaker: false, nextWakeAt: null });
     else Object.assign(t.goal, { state: "running", reason: null, breaker: false, consecutiveFailures: 0 });
@@ -611,11 +620,14 @@ function goalPauseResume(root, id, action, flags) {
     if (action === "resume" && t.status !== "active") T.setStatus(t, "active");
     return t;
   });
+  if (action === "pause") cancelQuotaRetry(root, saved.id);
+  return saved;
 }
 
 /** `bh goal wake <id>`: the Goal's lead hears the message (and reason), or starts from a cycle handover. */
 function goalWake(root, id, flags) {
   const task = loadGoal(root, id);
+  cancelQuotaRetry(root, task.id);
   const woke = WT.wakeThread(root, task, { reason: flagText(flags, "reason") ?? "", message: typeof flags.message === "string" ? flags.message : "", handoverKind: "cycle" });
   if (WT.normalizeThread(task).goal.state === "sleeping") {
     T.updateTask(root, id, (t) => {
@@ -685,8 +697,7 @@ function recordCheckpoint(root, id, { result, next, summary, expectedCycle = nul
     t.stage = t.goal.state;
     return t;
   });
-  const handover = store(root, "threads", id, `handover-${cycle}.md`);
-  writeText(handover, buildHandover(root, { threadId: id, kind: "cycle", next }));
+  const handover = writeHandoverFile(root, id, `handover-${cycle}.md`, buildHandover(root, { threadId: id, kind: "cycle", next }));
   writeJson(store(root, "threads", id, "stop-after-turn.json"), { at, cycle, result, by: actor() });
   const g = saved.goal;
   return { id, cycle, result, state: g.state, reason: g.reason, consecutiveFailures: g.consecutiveFailures, nextWakeAt: g.nextWakeAt, handover };
@@ -896,6 +907,21 @@ function removeReservation(root, task, reserved) {
   });
 }
 
+/** True when the reporting child is already stopped (`merged`/`dropped`/`done`) or the task is finished/archived. */
+function isLateStoppedReport(root, id, from) {
+  let task;
+  try {
+    task = T.loadTask(root, id);
+  } catch {
+    return false;
+  }
+  if (task.archived || task.status === "done" || task.status === "abandoned") return true;
+  const ids = new Set([from, actor(), myAddress()].filter(Boolean));
+  const matches = (task.children ?? []).filter((c) => ids.has(c.name) || (c.address && ids.has(c.address)));
+  if (!matches.length) return false;
+  return matches.every((c) => c.state !== "open" && c.state !== "starting");
+}
+
 /** Marks any open non-worktree child matching `from` (or `actor()`) on `task` as done. */
 function completeNonWorktreeChild(root, id, from) {
   const targets = new Set([from, actor()].filter(Boolean));
@@ -904,7 +930,7 @@ function completeNonWorktreeChild(root, id, from) {
   if (!(T.loadTask(root, id).children ?? []).some(match)) return;
   T.updateTask(root, id, (t) => {
     for (const c of t.children ?? []) {
-      if (match(c)) Object.assign(c, { state: "done", doneAt: now() });
+      if (match(c)) Object.assign(c, { state: "done", doneAt: now(), awaitingParent: true });
     }
   });
 }
@@ -1121,6 +1147,20 @@ function metricLine(a) {
   const tokens = sum === null ? "—" : est(sum, a.estimated.tokens);
   const cost = a.costUsd === null ? "—" : est(`$${a.costUsd.toFixed(2)}`, a.estimated.cost);
   return `${a.name} (${a.role}): ${Math.round(a.timeMs / 60000)} min, ${a.turns} turns, ${tokens} tokens, ${cost}, ${a.tasks} tasks, ${a.steps} steps`;
+}
+
+/** One summary line for `bh metrics`: per-done-task cost and cache reads, >1h gap share, and regret-free ship rate when present. */
+function metricsTotalsLine(t) {
+  const est = (text, on) => (on ? `≈${text}` : text);
+  const costPerTask = t.costPerCompletedTask == null ? "—" : est(`$${t.costPerCompletedTask.toFixed(2)}`, Boolean(t.estimated?.cost));
+  const cachePerTask = t.cacheReadPerCompletedTask == null ? "—" : String(t.cacheReadPerCompletedTask);
+  const gapPct = `${Math.round((Number(t.longGapTurnShare) || 0) * 100)}%`;
+  const parts = [`${costPerTask}/done task`, `${cachePerTask} cache-read/done task`, `${gapPct} >1h gaps`];
+  if (t.regretFreeShipRate?.ships > 0 && t.regretFreeShipRate.rate !== null) {
+    const r = t.regretFreeShipRate;
+    parts.push(`${Math.round(r.rate * 100)}% regret-free (${r.ships - r.regrets}/${r.ships} ships)`);
+  }
+  return `Totals: ${parts.join(", ")}`;
 }
 
 /** The panel seats: the four domains and every custom agent (not the Orchestrator and not Scout). */
@@ -1560,6 +1600,8 @@ function writeResolution(root, task, r, milestone = null) {
 function recordResolution(root, task, r) {
   const resolution = writeResolution(root, task, r);
   T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
+  cleanupThreadHandovers(root, task.id);
+  cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: WT.isGoalThread(task) ? "goal" : "task" });
   return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
 }
@@ -1574,6 +1616,7 @@ function recordMilestone(root, task, r, n) {
     t.stage = "shipping";
     return t;
   });
+  cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: "goal", milestone: n });
   const notified = SHIP.notifyMain(root, { ...updated, title: `${updated.title} — milestone ${n}` });
   return { resolved: true, milestone: n, resolution, queued, notified };
@@ -1661,9 +1704,9 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once"]
-      // `bh goal new --on git-push,…` takes a value; elsewhere `--on` stays a bare switch (bh plan seat).
-      .filter((name) => !(cmd === "goal" && name === "on"))
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
+      // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
+      .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
   );
   const args = rest.slice(1);
 
@@ -1740,6 +1783,12 @@ async function main(argv) {
           }
           return T.setStatus(t, status);
         }, ifUpdated(flags));
+        if (task.status === "paused" || task.status === "done" || task.status === "abandoned" || task.status === "resolved") {
+          cancelQuotaRetry(root, task.id);
+        }
+        if (task.status === "done" || task.status === "abandoned") {
+          cleanupThreadHandovers(root, task.id);
+        }
         if (task.status === "done") {
           compactPending(root, { kind: "done", reason: `task ${task.id} done`, task: task.id });
           try {
@@ -1791,10 +1840,16 @@ async function main(argv) {
           t.archived = sub === "archive";
           return t;
         }, ifUpdated(flags));
+        if (task.archived) {
+          cleanupThreadHandovers(root, task.id);
+          cancelQuotaRetry(root, task.id);
+        }
         return out(flags, task, (t) => `${t.id} ${t.archived ? "archived" : "back in the list"}.`);
       }
       if (sub === "delete") {
         const gone = T.deleteTask(root, id, ifUpdated(flags));
+        cleanupThreadHandovers(root, id);
+        cancelQuotaRetry(root, id);
         return out(flags, gone, (g) => `Deleted ${g.deleted}.${g.branch ? ` Its branch ${g.branch} is kept.` : ""}`);
       }
       throw new UsageError("bh task new|list|show|steps|step|status|comment|resolve|commit|wake|archive|delete");
@@ -1850,13 +1905,15 @@ async function main(argv) {
       const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
       if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
       const from = flags.from ?? actor();
+      const lateStopped = isLateStoppedReport(root, id, from);
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
-      completeNonWorktreeChild(root, id, from);
+      if (!lateStopped) completeNonWorktreeChild(root, id, from);
       const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
-      return out(flags, entry, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}`);
+      const payload = lateStopped ? { ...entry, lateStopped: true, notifiedParent: false } : entry;
+      return out(flags, payload, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}${e.lateStopped ? " (saved to board; child already stopped)" : ""}`);
     }
 
     case "inbox": {
@@ -1887,8 +1944,8 @@ async function main(argv) {
       const at = new Date();
       const tasks = T.listTasks(root, { all: true });
       const records = MX.dedupe([...usageFiles(), ...tasks.flatMap((t) => T.usageOf(root, t.id))]);
-      const answer = MX.metrics({ records, tasks, agents: team.team().agents, prices: MX.readPrices(), window: flags.window, now: at });
-      return out(flags, answer, (a) => a.agents.map(metricLine).join("\n") || `No agent worked in ${a.window}.`);
+      const answer = MX.metrics({ records, tasks, agents: team.team().agents, prices: MX.readPrices(), window: flags.window, now: at, root });
+      return out(flags, answer, (a) => (a.agents.length ? [...a.agents.map(metricLine), metricsTotalsLine(a.totals)].join("\n") : `No agent worked in ${a.window}.`));
     }
 
     case "plan": {
@@ -2643,12 +2700,14 @@ async function main(argv) {
       }
       if (sub === "reset") {
         const { cleared, failovers } = RZ.clearCooldowns(args[0] ?? null);
+        cancelAllQuotaRetries(root);
         return out(flags, { ok: true, cleared }, (x) => (x.cleared ? `Cleared ${x.cleared} cooldown${x.cleared === 1 ? "" : "s"}${failovers ? ` and ${failovers} failover${failovers === 1 ? "" : "s"}` : ""}.` : "Nothing was cooling down for that key."));
       }
       if (sub === "pause") {
         const task = guardTask(root, flags);
         need(task, "bh resilience pause [--task <id>]");
         const saved = T.updateTask(root, task.id, (t) => T.setStatus(t, "paused"));
+        cancelQuotaRetry(root, saved.id);
         return out(flags, { ok: true, id: saved.id, status: saved.status }, (x) => `${x.id} is ${x.status}.`);
       }
       throw new UsageError("bh resilience [status|save|reset|pause]");
@@ -2680,8 +2739,35 @@ async function main(argv) {
         if (!verdict.ok) process.exitCode = 1;
         return;
       }
+      if (sub === "eval") {
+        const hasRef = typeof flags.branch === "string" || typeof flags.target === "string";
+        const ref = typeof flags.branch === "string" ? flags.branch : typeof flags.target === "string" ? flags.target : "HEAD";
+        const setFile = typeof flags.set === "string" ? flags.set : null;
+        const limit = Number(flags.limit ?? 0) || 0;
+        const replay = flags.replay === true;
+        if (hasRef && flags.current === true) {
+          const current = IE.runImproveEval({ root, candidateRef: "HEAD", setFile, limit, replay });
+          const candidate = IE.runImproveEval({ root, candidateRef: ref, setFile, limit, replay });
+          const held = candidate.score >= current.score;
+          const detail = IE.formatEvalComparison(candidate, current);
+          const result = { ok: held, held, candidate, current, detail };
+          out(flags, result, (r) => `${r.detail}\n${IE.formatEvalSummary(r.candidate)}\n${IE.formatEvalSummary(r.current)}`);
+          if (!held) process.exitCode = 1;
+          return;
+        }
+        const res = IE.runImproveEval({ root, candidateRef: ref, setFile, limit, replay });
+        return out(flags, res, IE.formatEvalSummary);
+      }
       if (sub === "apply") {
-        const result = IM.applyExperiment(root, { branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install]"), title: flags.title ?? "", install: flags["no-install"] !== true, window });
+        const result = IM.applyExperiment(root, {
+          branch: need(flags.branch, "bh improve apply --branch bh/improve-<name> [--title T] [--no-install] [--eval] [--set <file>] [--replay]"),
+          title: flags.title ?? "",
+          install: flags["no-install"] !== true,
+          window,
+          eval: flags.eval === true || typeof flags.set === "string",
+          evalSetFile: typeof flags.set === "string" ? flags.set : null,
+          evalReplay: flags.replay === true,
+        });
         out(flags, result, improveLine);
         if (!result.ok) process.exitCode = 1;
         return;
@@ -2702,7 +2788,7 @@ async function main(argv) {
         const state = IM.setPaused(root, false, null, null);
         return out(flags, { ok: true, ...state }, "Self-improvement resumed: bh improve apply runs again.");
       }
-      throw new UsageError("bh improve [analyze|fold|check-diff|apply|verify|rollback|history|resume]");
+      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|resume]");
     }
 
     case "classify": {

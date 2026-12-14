@@ -13,9 +13,11 @@ import { join } from "node:path";
 import { resolveLocalBin, testCommand } from "../scripts/lib/common.mjs";
 import { BH, DATA, appendJsonl, newId, now, readJson, readJsonl, store, withLock, writeJson } from "./core.mjs";
 import * as K from "./knowledge.mjs";
+import { computeRegretFreeRate, longGapTurnShare, regretFreeShipRate } from "./metrics.mjs";
 import * as S from "./scripts.mjs";
 import * as T from "./tasks.mjs";
 import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
+import { formatEvalComparison, runImproveEval } from "./improve-eval.mjs";
 import { runGit } from "./workspace.mjs";
 
 const GATE_TIMEOUT = 900000;
@@ -30,7 +32,13 @@ const tail = (text, lines = 6) => String(text ?? "").trimEnd().split("\n").slice
 /** A task's telemetry and what it cost: the usage log, and the time its turns took. */
 function spendOf(root, task) {
   const usage = T.usageOf(root, task.id);
-  return { costUsd: T.usageTotals(usage).costUsd, ms: T.worked(root, task) };
+  return {
+    usage,
+    costUsd: T.usageTotals(usage).costUsd,
+    cacheRead: sum(usage, (u) => u.cacheRead),
+    costEstimated: usage.some((u) => u.reported?.cost === false || typeof u.costUsd !== "number" || !Number.isFinite(u.costUsd)),
+    ms: T.worked(root, task),
+  };
 }
 
 /**
@@ -47,18 +55,24 @@ function windowTasks(root, { window = 10, since = null } = {}) {
     .map((task) => ({ task, checks: T.checks(root, task.id), board: T.board(root, task.id), spend: spendOf(root, task) }));
 }
 
-function metricsOf(rows) {
+function metricsOf(rows, { root = null, commits = null } = {}) {
   const checks = rows.flatMap((r) => r.checks);
   const gates = rows.flatMap((r) => r.task.gates ?? []);
   const failedChecks = checks.filter((c) => Number(c.exit) !== 0).length;
   const failedGates = gates.filter((g) => g.verdict !== "PASS").length;
+  const completedTasks = rows.filter((r) => r.task.status === "done").length;
   const totalCostUsd = round(sum(rows, (r) => r.spend.costUsd));
   const blockerCount = rows.reduce((n, r) => n + r.board.filter((e) => e.kind === "blocker").length, 0);
   return {
     tasks: rows.length,
-    completedTasks: rows.filter((r) => r.task.status === "done").length,
+    completedTasks,
     totalCostUsd,
     avgCostUsd: rows.length ? round(totalCostUsd / rows.length) : 0,
+    costEstimated: rows.some((r) => r.spend.costEstimated),
+    costPerCompletedTask: completedTasks > 0 ? round(totalCostUsd / completedTasks) : null,
+    cacheReadPerCompletedTask: completedTasks > 0 ? Math.round(sum(rows, (r) => r.spend.cacheRead) / completedTasks) : null,
+    longGapTurnShare: longGapTurnShare(rows.flatMap((r) => r.spend.usage ?? [])),
+    regretFreeShipRate: commits ? computeRegretFreeRate(commits) : root ? regretFreeShipRate(root) : null,
     avgWorkedMs: rows.length ? Math.round(sum(rows, (r) => r.spend.ms) / rows.length) : 0,
     totalChecks: checks.length,
     failedChecks,
@@ -72,8 +86,8 @@ function metricsOf(rows) {
 }
 
 /** The window's numbers: tasks, spend, time, check and QA failures, gate rounds, blockers. */
-export function computeMetrics(root, { window = 10, since = null } = {}) {
-  return metricsOf(windowTasks(root, { window, since }));
+export function computeMetrics(root, { window = 10, since = null, commits = null } = {}) {
+  return metricsOf(windowTasks(root, { window, since }), { root, commits });
 }
 
 // ── Findings: each one names the deterministic fix, never a longer prompt ────────────────
@@ -228,7 +242,7 @@ const RATCHET = {
 /** The ranked findings for the window, plus the ratchet rule that ranks them. */
 export function analyze(root, { window = 10 } = {}) {
   const rows = windowTasks(root, { window });
-  const metrics = metricsOf(rows);
+  const metrics = metricsOf(rows, { root });
   const found = [
     qaFinding(rows, metrics),
     checkFinding(rows, metrics),
@@ -633,7 +647,7 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
     rollbackRef: null,
     files,
     baselineMetrics,
-    evals: { safety: null, tests: null, check: null, tsc: null, install: null },
+    evals: { safety: null, tests: null, check: null, tsc: null, evalSet: null, install: null },
     verdict: "applied",
     reason: "",
     rollbackCommit: null,
@@ -641,9 +655,25 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
   };
 }
 
-/** The four gates, in order, inside the branch's isolated worktree. The first failure stops it. */
-function runGates(root, { worktree, branch, baseCommit, files, runTests, runCheck, runTsc }) {
-  const evals = { safety: null, tests: null, check: null, tsc: null, install: null };
+function runEvalGate(root, { branch, baseCommit, eval: useEval = false, evalSet = null, evalSetFile = null, evalReplay = false, replay = false, runEval = null, evalRunTask = null }) {
+  if (!useEval && typeof runEval !== "function" && typeof evalRunTask !== "function") return null;
+  const useReplay = Boolean(evalReplay || replay);
+  const invoke = (candidateRef) => (typeof runEval === "function"
+    ? runEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask, replay: useReplay })
+    : runImproveEval({ root, candidateRef, evalSet, setFile: evalSetFile, runTask: evalRunTask, replay: useReplay }));
+  const current = invoke(baseCommit);
+  const candidate = invoke(branch);
+  const pick = (r) => ({ passed: Number(r?.passed ?? 0), total: Number(r?.total ?? 0), score: Number(r?.score ?? 0) });
+  const c = pick(candidate);
+  const b = pick(current);
+  const held = c.score >= b.score;
+  return { ok: held, held, candidate: c, current: b, detail: formatEvalComparison(c, b) };
+}
+
+/** The gates, in order, inside the branch's isolated worktree. The first failure stops it. */
+function runGates(root, options) {
+  const { worktree, branch, baseCommit, files, runTests, runCheck, runTsc } = options;
+  const evals = { safety: null, tests: null, check: null, tsc: null, evalSet: null, install: null };
   const safety = verifyBranchSafety(root, baseCommit, branch);
   evals.safety = { ok: safety.ok, detail: safety.violations.map((v) => `${v.rule}: ${v.file}${v.detail ? ` — ${v.detail}` : ""}`).join("\n") };
   if (!safety.ok) return { ok: false, reason: `safety invariants violated:\n${evals.safety.detail}`, evals };
@@ -659,6 +689,11 @@ function runGates(root, { worktree, branch, baseCommit, files, runTests, runChec
     : { ok: true, detail: "no mods/bot-herdr UI js changed: tsc not needed" };
   evals.tsc = tsc;
   if (!tsc.ok) return { ok: false, reason: `GPUI tsc failed: ${tsc.detail}`, evals };
+  const evalSetRes = runEvalGate(root, options);
+  if (evalSetRes) {
+    evals.evalSet = evalSetRes;
+    if (!evalSetRes.ok) return { ok: false, reason: `eval set regressed: ${evalSetRes.detail}`, evals };
+  }
   return { ok: true, evals };
 }
 
@@ -806,16 +841,36 @@ function gateMergeInstall(root, experiment, options) {
 
 // ── Regressions: the next window's metrics decide whether the experiment stayed ───────────
 
-/** Whether the window after an apply got worse: more failed checks or gates, or much more spend. */
-export function detectRegression(baseline, post, { minTasks = 2, maxCheckFailDelta = 0.15, maxQaFailDelta = 0.15, maxCostRatio = 1.25 } = {}) {
+function costRegressionReason(baseline, post, maxCostRatio) {
+  if (Number(baseline?.completedTasks ?? 0) > 0 && Number(post?.completedTasks ?? 0) > 0 && Number(baseline?.costPerCompletedTask ?? 0) > 0) {
+    const baseDone = Number(baseline.costPerCompletedTask);
+    if (Number(post.costPerCompletedTask ?? 0) > baseDone * maxCostRatio) {
+      return `cost per completed task rose from $${baseDone} to $${post.costPerCompletedTask} (over ${maxCostRatio}×)`;
+    }
+    return null;
+  }
+  const baseCost = Number(baseline?.avgCostUsd ?? 0);
+  if (baseCost > 0 && Number(post.avgCostUsd ?? 0) > baseCost * maxCostRatio) {
+    return `average task cost rose from $${baseCost} to $${post.avgCostUsd} (over ${maxCostRatio}×)`;
+  }
+  return null;
+}
+
+/** Whether the window after an apply got worse: more failed checks or gates, more spend, or lower regret-free ships. */
+export function detectRegression(baseline, post, { minTasks = 2, maxCheckFailDelta = 0.15, maxQaFailDelta = 0.15, maxCostRatio = 1.25, maxRegretDrop = 0.15 } = {}) {
   if (!post || Number(post.tasks ?? 0) < minTasks) return { regressed: false, enoughData: false, reasons: [] };
   const reasons = [];
   const baseCheck = Number(baseline?.checkFailRate ?? 0);
   const baseQa = Number(baseline?.qaFailRate ?? 0);
   if (Number(post.checkFailRate ?? 0) - baseCheck > maxCheckFailDelta) reasons.push(`check failure rate rose from ${pct(baseCheck)} to ${pct(post.checkFailRate)}`);
   if (Number(post.qaFailRate ?? 0) - baseQa > maxQaFailDelta) reasons.push(`QA failure rate rose from ${pct(baseQa)} to ${pct(post.qaFailRate)}`);
-  const baseCost = Number(baseline?.avgCostUsd ?? 0);
-  if (baseCost > 0 && Number(post.avgCostUsd ?? 0) > baseCost * maxCostRatio) reasons.push(`average task cost rose from $${baseCost} to $${post.avgCostUsd} (over ${maxCostRatio}×)`);
+  const costReason = costRegressionReason(baseline, post, maxCostRatio);
+  if (costReason) reasons.push(costReason);
+  const baseRegret = baseline?.regretFreeShipRate;
+  const postRegret = post?.regretFreeShipRate;
+  if (Number(baseRegret?.ships ?? 0) >= 2 && Number(postRegret?.ships ?? 0) >= 2 && baseRegret.rate - postRegret.rate > maxRegretDrop) {
+    reasons.push(`regret-free ship rate fell from ${pct(baseRegret.rate)} to ${pct(postRegret.rate)}`);
+  }
   return { regressed: reasons.length > 0, enoughData: true, reasons };
 }
 
