@@ -165,20 +165,24 @@ function knowledgeFinding(root) {
   };
 }
 
-/** Each seat's role, harness and model: what a prompt experiment was tuned against. */
+/** Each seat's id, role, harness and model: what a prompt experiment was tuned against. */
 export function rosterSnapshot() {
-  return team().agents.map((a) => ({ role: a.role, harness: a.harness ?? null, model: a.model ?? null }));
+  return team().agents.map((a) => ({ id: a.id ?? null, role: a.role, harness: a.harness ?? null, model: a.model ?? null }));
 }
 
 const seatLabel = (seat) => `${seat?.harness ?? "none"}/${seat?.model ?? "none"}`;
+
+/** Custom seats all share one role, so a seat is known by its id; records from before ids by role. */
+const seatKey = (seat) => seat?.id ?? seat?.role;
+const recordedSeat = (before, seat) => before.get(seatKey(seat)) ?? before.get(seat.role);
 
 /** The seats whose harness or model moved since the last applied experiment's roster, or null. */
 export function seatModelFinding(root, current = rosterSnapshot()) {
   const recorded = latestApplied(root)?.roster;
   if (!Array.isArray(recorded)) return null;
-  const before = new Map(recorded.map((seat) => [seat.role, seat]));
+  const before = new Map(recorded.map((seat) => [seatKey(seat), seat]));
   const changed = current.filter((seat) => {
-    const old = before.get(seat.role);
+    const old = recordedSeat(before, seat);
     return !old || old.harness !== seat.harness || old.model !== seat.model;
   });
   if (!changed.length) return null;
@@ -188,7 +192,7 @@ export function seatModelFinding(root, current = rosterSnapshot()) {
     count: changed.length,
     summary: `${changed.length} seat(s) changed harness or model since the last prompt experiment`,
     recommendation: "Run a fresh prompt-trim audit for the changed seats: smaller models and non-Claude harnesses need their scaffolding (roles/scaffold.md).",
-    evidence: changed.map((seat) => `${seat.role}: ${seatLabel(before.get(seat.role))} -> ${seatLabel(seat)}`),
+    evidence: changed.map((seat) => `${seat.role}${seat.id ? ` (${seat.id})` : ""}: ${seatLabel(recordedSeat(before, seat))} -> ${seatLabel(seat)}`),
   };
 }
 

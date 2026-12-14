@@ -524,6 +524,24 @@ test("seatModelFinding names a seat whose model changed", () => {
   assert.match(finding.evidence[0], /^dev: .*sonnet.* -> .*haiku/);
 });
 
+test("seatModelFinding tells custom seats apart by id", () => {
+  const custom = [
+    { id: "a1", role: "custom", harness: "claude", model: "a" },
+    { id: "a2", role: "custom", harness: "codex", model: "b" },
+  ];
+  const dir = appliedWithRoster(custom);
+  assert.equal(IM.seatModelFinding(dir, custom.map((s) => ({ ...s }))), null);
+  const finding = IM.seatModelFinding(dir, [{ ...custom[0], model: "c" }, custom[1]]);
+  assert.equal(finding.count, 1);
+  assert.deepEqual(finding.evidence, ["custom (a1): claude/a -> claude/c"]);
+});
+
+test("seatModelFinding matches a roster recorded without ids by role", () => {
+  const recorded = [...SEATS, { role: "custom", harness: "codex", model: "b" }];
+  const current = recorded.map((s) => ({ id: s.role === "custom" ? "a1" : s.role, ...s }));
+  assert.equal(IM.seatModelFinding(appliedWithRoster(recorded), current), null);
+});
+
 // ── verify: a worse next window rolls the experiment back and pauses ──────────────────────
 
 test("detectRegression compares the windows and ignores too-small ones", () => {
