@@ -28,6 +28,12 @@ export const autoShipFile = (root) => store(root, "ship", "auto.json");
 const claimFile = (root) => store(root, "ship", "ship.lock");
 export const rollbackRef = (id) => `refs/bot-herdr/shipped/${id}`;
 
+/** The project checkout that owns `root`: a bot-herdr worktree maps to the folder before `/.bot-herdr/worktrees/`. */
+export function shipRoot(root) {
+  const inWorktree = /^(.*?)[\\/]\.bot-herdr[\\/]worktrees[\\/]/.exec(`${root}/`);
+  return inWorktree ? inWorktree[1] : root;
+}
+
 /** The events folder key for a project: 12 hex of its canonical folder (Phase 3's event triggers read it). */
 export const projectHash = (root) => createHash("sha1").update(canonicalProjectDir(root).replace(/\\/g, "/").toLowerCase()).digest("hex").slice(0, 12);
 
@@ -161,17 +167,22 @@ function exclusiveShip(root, fn) {
  * and `install` control the post-land install/smoke hook for bot-herdr repos.
  */
 export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push = null, runInstall = null, install = true } = {}) {
+  root = shipRoot(root);
   return exclusiveShip(root, () => {
     const task = T.loadTask(root, threadId);
     const resolution = readJson(store(root, "tasks", task.id, "resolution.json"), null);
     if (!resolution) return { ok: false, state: null, reason: `${task.id} has no resolution.json: its lead runs bh task resolve first.` };
     const ms = milestoneOf(resolution);
     const ship = { id: task.id, milestone: ms ?? undefined };
+    if (isShipped(root, task.id, ms)) return { ok: false, state: "shipped", skipped: true, reason: `${task.id} already shipped` };
     updateShipItem(root, task.id, { state: "shipping", note: "" }, { milestone: ship.milestone });
     if (!task.git || resolution.noGit) return ms == null ? shipNoGit(root, task, resolution, hc) : failed(root, ship, `${task.id} has no git isolation: a Goal milestone ships from its own branch.`);
     return shipGit(root, task, resolution, { hc, runCheck, push, runInstall, install, ship });
   });
 }
+
+/** Whether the queue already has this thread (or Goal milestone) shipped: a second drain leaves it alone. */
+const isShipped = (root, thread, milestone) => readShipQueue(root).findLast((x) => x.thread === thread && (x.milestone ?? null) === milestone)?.state === "shipped";
 
 /** The Goal milestone a resolution ships, or null for a whole thread. */
 const milestoneOf = (resolution) => (resolution?.kind === "goal" && resolution.milestone != null ? Number(resolution.milestone) : null);
@@ -650,6 +661,7 @@ function shipOne(root, item, opts) {
 }
 
 export function drainShipQueue(root, { hc = team.hc, runCheck = null, push = null, runInstall = null, install = true, commits = null, git = null } = {}) {
+  root = shipRoot(root);
   const attempted = new Set();
   const out = { shipped: [], failed: [], reopened: [] };
   for (let item = nextReadyShipItem(root, attempted); item; item = nextReadyShipItem(root, attempted)) {
@@ -658,9 +670,11 @@ export function drainShipQueue(root, { hc = team.hc, runCheck = null, push = nul
     attempted.add(shipKey(item));
     const res = shipOne(root, item, { hc, runCheck, push, runInstall, install });
     if (res.busy) return { ok: true, busy: true, paused: false, ...out };
+    if (res.skipped) continue;
     const entry = { thread: item.thread, milestone: item.milestone ?? null, ...res };
     (res.ok ? out.shipped : res.state === "reopened" ? out.reopened : out.failed).push(entry);
-    if (res.installFailed) break;
+    // Main was merged locally but not pushed (or installed): later items must not stack on it.
+    if (res.installFailed || res.localMerged) break;
   }
   return { ok: out.failed.length === 0, paused: false, busy: false, ...out };
 }
@@ -675,7 +689,8 @@ export function triggerAutoShip(root, { spawnFn = spawn, noPush = false, noInsta
   if (process.env.BH_NO_AUTO_SHIP === "1") return { triggered: false, reason: "disabled" };
   try {
     const args = [BH, "ship", "drain", ...(noPush ? ["--no-push"] : []), ...(noInstall ? ["--no-install"] : [])];
-    const child = spawnFn(process.execPath, args, { cwd: root, detached: true, stdio: "ignore", env: cleanAutoShipEnv(), windowsHide: true });
+    const child = spawnFn(process.execPath, args, { cwd: shipRoot(root), detached: true, stdio: "ignore", env: cleanAutoShipEnv(), windowsHide: true });
+    child?.on?.("error", () => {});
     child?.unref?.();
     return { triggered: true, pid: child?.pid ?? null };
   } catch (e) {

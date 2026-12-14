@@ -380,3 +380,62 @@ test("CLI bh ship status, pause, resume, and drain work as specified", () => {
   assert.equal(dr.shipped[0].thread, task.id);
   assert.equal(T.loadTask(dir, task.id).status, "done");
 });
+
+const queueItem = (dir, id) => SHIP.readShipQueue(dir).find((x) => x.thread === id);
+
+test("bh ship drain run from a thread worktree ships into main from the main checkout", () => {
+  const dir = repo();
+  const t = resolvedThread(dir, { title: "From worktree", file: "wt.txt", content: "wt\n", summary: "## What changed\nAdded wt.txt.\n" });
+  const r = run(["ship", "drain", "--no-push", "--no-install", "--json"], t.wt);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(JSON.parse(r.out).shipped.map((s) => s.thread), [t.id]);
+  assert.equal(git(dir, "merge-base", "--is-ancestor", t.head, "main").status, 0, "main's HEAD moves to include the thread");
+  assert.equal(queueItem(dir, t.id).state, "shipped");
+});
+
+test("triggerAutoShip from a worktree spawns in the main checkout and listens for spawn errors", () => {
+  const dir = repo();
+  const wt = join(dir, ".bot-herdr", "worktrees", "some-branch");
+  const prev = process.env.BH_NO_AUTO_SHIP;
+  delete process.env.BH_NO_AUTO_SHIP;
+  try {
+    let captured = null;
+    const events = [];
+    const out = SHIP.triggerAutoShip(wt, {
+      spawnFn: (cmd, args, opts) => {
+        captured = opts;
+        return { pid: 7, unref: () => {}, on: (event, fn) => events.push([event, typeof fn]) };
+      },
+    });
+    assert.equal(out.triggered, true);
+    assert.equal(captured.cwd, dir);
+    assert.deepEqual(events, [["error", "function"]]);
+  } finally {
+    if (prev !== undefined) process.env.BH_NO_AUTO_SHIP = prev;
+  }
+});
+
+test("a push failure that leaves main merged locally stops the drain and leaves later items ready", () => {
+  const remote = mkdtempSync(join(tmp, "remote-"));
+  git(remote, "init", "-q", "--bare", "-b", "main");
+  const dir = repo();
+  git(dir, "remote", "add", "origin", remote);
+  git(dir, "push", "-q", "origin", "main");
+  writeFileSync(join(remote, "hooks", "pre-receive"), "#!/bin/sh\necho refused >&2\nexit 1\n", { mode: 0o755 });
+  const first = resolvedThread(dir, { title: "Push one", file: "p1.txt", content: "1\n", summary: "## What changed\nP1.\n", queuedAt: "2026-12-10T10:01:00.000Z" });
+  const second = resolvedThread(dir, { title: "Push two", file: "p2.txt", content: "2\n", summary: "## What changed\nP2.\n", queuedAt: "2026-12-10T10:02:00.000Z" });
+  const res = SHIP.drainShipQueue(dir, { hc: fakeHc().hc, runCheck: green, push: true, install: false });
+  assert.equal(res.ok, false);
+  assert.deepEqual(res.failed.map((f) => [f.thread, f.localMerged]), [[first.id, true]]);
+  assert.equal(queueItem(dir, first.id).state, "failed");
+  assert.equal(queueItem(dir, second.id).state, "ready");
+});
+
+test("shipThread on an already shipped item skips it and leaves it shipped", () => {
+  const dir = repo();
+  const t = resolvedThread(dir, { title: "Twice", file: "twice.txt", content: "2x\n", summary: "## What changed\nTwice.\n" });
+  assert.equal(SHIP.shipThread(dir, t.id, { hc: fakeHc().hc, runCheck: green, push: false, install: false }).ok, true);
+  const again = SHIP.shipThread(dir, t.id, { hc: fakeHc().hc, runCheck: green, push: false, install: false });
+  assert.deepEqual(again, { ok: false, state: "shipped", skipped: true, reason: `${t.id} already shipped` });
+  assert.equal(queueItem(dir, t.id).state, "shipped");
+});

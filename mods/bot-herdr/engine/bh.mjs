@@ -3200,7 +3200,7 @@ async function main(argv) {
       if (sub === "list") return out(flags, SHIP.readShipQueue(root), (l) => l.map(shipLine).join("\n") || "The ship queue is empty.");
       if (sub === "status") {
         const auto = SHIP.readAutoShip(root);
-        const regrets = MX.recentShipRegrets(root, { limit: 10, windowDays: 14, acknowledgedHashes: auto.acknowledgedRegrets });
+        const regrets = MX.recentShipRegrets(SHIP.shipRoot(root), { limit: 10, windowDays: 14, acknowledgedHashes: auto.acknowledgedRegrets });
         const queue = SHIP.readShipQueue(root);
         return out(flags, { auto, regrets, queue }, shipStatusText);
       }
