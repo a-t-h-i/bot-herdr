@@ -399,3 +399,22 @@ test("defaultInstall forwards HERDR_APP_HOME from BH_APP_HOME and leaves $HOME/.
     }
   }
 });
+
+test("bh ship refuses a branch containing a commit with a Co-authored-by trailer", () => {
+  const dir = repo();
+  const task = JSON.parse(run(["task", "new", "Has trailer", "--worktree", "--json"], dir).out);
+  const wt = task.git.path;
+  writeFileSync(join(wt, "a.txt"), "three\n");
+  assert.equal(git(wt, "commit", "-qam", "Change a\n\nCo-Authored-By: Someone <s@example.com>").status, 0);
+  const head = gitOut(wt, "rev-parse", "HEAD");
+  const mainBefore = gitOut(dir, "rev-parse", "main");
+  T.updateTask(dir, task.id, (t) => T.setStatus(t, "resolved"));
+  writeFileSync(join(dir, ".bot-herdr", "tasks", task.id, "resolution.json"), JSON.stringify({ thread: task.id, head, branch: task.git.branch, noGit: false }));
+  SHIP.enqueueShip(dir, { thread: task.id });
+
+  const r = SHIP.shipThread(dir, task.id, { hc: fakeHc().hc, runCheck: green, push: false });
+  assert.equal(r.ok, false);
+  assert.equal(r.state, "failed");
+  assert.match(r.reason, /Co-authored-by/i);
+  assert.equal(gitOut(dir, "rev-parse", "main"), mainBefore, "main must stay untouched");
+});

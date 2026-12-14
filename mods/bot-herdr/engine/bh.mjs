@@ -8,8 +8,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
+import { isAbsolute, join, resolve } from "node:path";
+import { argvOf, effortsOf, findAgent, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
@@ -137,7 +137,7 @@ GitHub issues (autonomous intake, triage/decline, bundling, screenshot proof & P
 Knowledge (one file per agent)
   bh knowledge [<agent>]          bh knowledge list       bh knowledge search "<words>"
   bh knowledge ask "<question>"   ask Scout about the project's knowledge and code
-  bh knowledge add <agent> "<fact>" [--section Facts|Standards|Decisions|History]
+  bh knowledge add <agent> "<fact>" [--section Facts|Standards|Decisions|History] [--source <src>]
   bh knowledge note <agent> "<entry words>" "<note>"      bh knowledge write <agent> --file F
   bh knowledge inbox [--task T]   the Knowledge Proposals bullets of a task's reports that are not recorded yet
 
@@ -1399,9 +1399,23 @@ function stageThread(cwd) {
   return git(cwd, ["diff", "--cached", "--name-only", "-z"]).out.split("\0").filter(Boolean);
 }
 
+const CO_AUTHORED_BY = /^\s*co-authored-by\s*:/im;
+
+function resolveKnowledgeAgent(from) {
+  const raw = String(from ?? "").trim();
+  if (!raw) return "dev";
+  const prefix = raw.split("-")[0] || raw;
+  const agents = team.team().agents;
+  const match = findAgent(agents, raw) ?? findAgent(agents, prefix);
+  return match ? team.knowledgeName(match) : slug(prefix) || "dev";
+}
+
 /** `bh task commit <id> -m "<message>"`: the staged thread changes, inside its write scopes, committed with a Thread trailer. */
 function commitThread(root, id, flags) {
   const msg = need(typeof flags.message === "string" ? flags.message.trim() : "", 'bh task commit <id> -m "<message>" [--allow-outside <file>]…');
+  if (CO_AUTHORED_BY.test(msg)) {
+    throw new Error("Commit refused: Co-authored-by trailers are disallowed by project Decision. Remove the Co-authored-by line and commit again.");
+  }
   const task = T.loadTask(root, id);
   const cwd = W.taskCwd(task, root);
   const branch = threadBranch(task, cwd);
@@ -1909,6 +1923,11 @@ async function main(argv) {
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      try {
+        const reportPath = isAbsolute(file) ? file : join(root, file);
+        const md = readText(reportPath);
+        if (md) K.recordSourcedFacts(root, resolveKnowledgeAgent(from), md);
+      } catch {}
       if (!lateStopped) completeNonWorktreeChild(root, id, from);
       const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
@@ -2283,14 +2302,24 @@ async function main(argv) {
           ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file).map((e) => e.file),
           ...(task.gates ?? []).map((g) => g.file).filter(Boolean),
         ])];
-        const known = new Set(K.list(root).flatMap((k) => K.read(root, k.agent).split("\n").filter((l) => /^-\s/.test(l)).map((l) => l.replace(/^-\s+/, "").trim())));
-        const items = files.flatMap((file) => proposals(readText(join(root, file))).filter((text) => !known.has(text)).map((text) => ({ text, file })));
+        const knownBullets = K.list(root).flatMap((k) => K.read(root, k.agent).split("\n").filter((l) => /^-\s/.test(l)).map((l) => l.replace(/^-\s+/, "").trim()));
+        const known = new Set(knownBullets);
+        const knownNorm = new Set(knownBullets.map((b) => K.normalizeEntryText(b)).filter(Boolean));
+        const isKnown = (text) => {
+          if (known.has(text)) return true;
+          const norm = K.normalizeEntryText(text);
+          if (norm && knownNorm.has(norm)) return true;
+          const parsedNorm = K.normalizeEntryText(K.parseKnowledgeProposal(text).text);
+          return Boolean(parsedNorm && knownNorm.has(parsedNorm));
+        };
+        const items = files.flatMap((file) => proposals(readText(isAbsolute(file) ? file : join(root, file))).filter((text) => !isKnown(text)).map((text) => ({ text, file })));
         return out(flags, items, (l) => l.map((x) => `- ${x.text} — ${x.file}`).join("\n") || "No new proposals.");
       }
       if (sub === "add") {
         const agent = need(args[0], 'bh knowledge add <agent> "<fact>"');
         const fact = need(args.slice(1).join(" ") || bodyText(flags, []), 'bh knowledge add <agent> "<fact>"');
-        const r = K.add(root, agent, fact, flags.section ?? "Facts");
+        const source = [flags.source ?? []].flat().find((s) => typeof s === "string") ?? null;
+        const r = K.add(root, agent, fact, flags.section ?? "Facts", { source });
         return out(flags, r, () => (r.added ? `Recorded for ${agent}.` : "Already there.") + (r.chars > K.LIMIT ? ` The file is over ${K.LIMIT} characters: rewrite it shorter with bh knowledge write.` : ""));
       }
       if (sub === "note") {

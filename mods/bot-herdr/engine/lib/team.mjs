@@ -198,9 +198,10 @@ export function brief(agent, { mode = "child", parent = null, task = null, plan 
     `You work in your own git worktree ${worktree.path} on branch ${worktree.branch}. Do not commit; the Orchestrator merges your work with \`bh merge ${name ?? slug(agent.name)} --task ${task}\`. Run \`bh check\` there: it checks your change against your base.`,
   ].join("\n\n"));
 
-  const known = knowledge.forBrief(root, knowledgeName(agent));
+  const kName = knowledgeName(agent);
+  const known = knowledge.forBrief(root, kName);
   if (known) parts.push(`## What you know about this project\n\n${known}`);
-  else parts.push(`## What you know about this project\n\nNothing recorded yet${lead ? "" : ". Propose what is worth keeping in your report"}.`);
+  else parts.push(`## What you know about this project\n\nNothing recorded yet${lead ? "" : ". Propose what is worth keeping in your report"}. For project facts and standards, run \`bh knowledge search <words>\` or \`bh knowledge ${kName}\`.`);
   const own = String(agent.instructions ?? "").trim();
   if (own) parts.push(`## The user's instructions for you\n\n${own}`);
   parts.push("[end of brief]");

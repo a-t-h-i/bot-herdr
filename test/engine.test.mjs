@@ -108,12 +108,17 @@ test("questions: numbered, seats, options with meanings, a recommendation and mo
   assert.equal(q.questions[1].options[1].meaning, "client only");
 });
 
-test("knowledge: added once, kept per agent, in the brief", async () => {
+test("knowledge: added once, kept per agent, brief keeps Decisions and pointer only", async () => {
   const K = await lib("lib/knowledge.mjs");
   const root = mkdtempSync(join(tmp, "p-"));
-  assert.equal(K.add(root, "dev", "Tests run with node --test", "Facts").added, true);
-  assert.equal(K.add(root, "dev", "Tests run with node --test", "Facts").added, false);
-  assert.match(K.forBrief(root, "dev"), /node --test/);
+  assert.equal(K.add(root, "dev", "Tests run with node --test", "Facts", { source: "package.json" }).added, true);
+  assert.equal(K.add(root, "dev", "Tests run with node --test", "Facts", { source: "package.json" }).added, false);
+  assert.equal(K.add(root, "dev", "No Co-authored-by trailers", "Decisions").added, true);
+  const brief = K.forBrief(root, "dev");
+  assert.doesNotMatch(brief, /node --test/);
+  assert.match(brief, /## Decisions\n- No Co-authored-by trailers/);
+  assert.match(brief, /bh knowledge search <words>/);
+  assert.match(brief, /bh knowledge dev/);
   assert.equal(K.forBrief(root, "design"), "");
 });
 

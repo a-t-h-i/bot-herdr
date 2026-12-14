@@ -219,3 +219,46 @@ test("bh report from an already-stopped child or closed task saves to board with
   assert.equal(doneOut.notifiedParent, false);
   assert.equal(T.board(dir, doneTask.id, { kinds: ["done"] }).some((e) => e.text === "late on done task"), true);
 });
+
+test("bh report auto-records sourced+dated Fact proposals and leaves Standards, Decisions, and incomplete Facts for inbox", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const K = await lib("lib/knowledge.mjs");
+  const { dir, runIn } = repoProject();
+  const task = T.newTask(dir, { request: "Auto-record facts", steps: ["One"] });
+  const relFile = `.bot-herdr/tasks/${task.id}/reports/dev-api.md`;
+  mkdirSync(join(dir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(dir, relFile), [
+    "## Summary",
+    "Added endpoints.",
+    "",
+    "## Knowledge Proposals",
+    "- Endpoint rate limit is 60/min (source: src/api.mjs) [2026-12-14]",
+    "- Facts: Webhook timeout is 10s (source: src/hooks.mjs) [2026-12-14]",
+    "- Standards: Always validate webhook signatures (source: src/hooks.mjs) [2026-12-14]",
+    "- Decisions: Use HMAC-SHA256 for webhooks (source: src/hooks.mjs) [2026-12-14]",
+    "- Unsourced fact with date [2026-12-14]",
+    "- Undated fact with source (source: src/api.mjs)",
+    "",
+  ].join("\n"));
+
+  const r = runIn(["report", task.id, "--step", "1", "--file", relFile, "done: added endpoints"], { BH_AGENT: "dev-api" });
+  assert.equal(r.code, 0, r.err);
+
+  const devKnowledge = K.read(dir, "dev");
+  assert.match(devKnowledge, /Endpoint rate limit is 60\/min \(source: src\/api\.mjs\) \[2026-12-14\]/);
+  assert.match(devKnowledge, /Webhook timeout is 10s \(source: src\/hooks\.mjs\) \[2026-12-14\]/);
+  assert.doesNotMatch(devKnowledge, /Always validate webhook signatures/);
+  assert.doesNotMatch(devKnowledge, /Use HMAC-SHA256 for webhooks/);
+  assert.doesNotMatch(devKnowledge, /Unsourced fact with date/);
+  assert.doesNotMatch(devKnowledge, /Undated fact with source/);
+
+  // Remaining non-Fact / incomplete proposals stay visible in `bh knowledge inbox`, while auto-recorded ones do not.
+  const inbox = runIn(["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inbox.code, 0, inbox.err);
+  assert.doesNotMatch(inbox.out, /Endpoint rate limit is 60\/min/);
+  assert.doesNotMatch(inbox.out, /Webhook timeout is 10s/);
+  assert.match(inbox.out, /Standards: Always validate webhook signatures/);
+  assert.match(inbox.out, /Decisions: Use HMAC-SHA256 for webhooks/);
+  assert.match(inbox.out, /Unsourced fact with date/);
+  assert.match(inbox.out, /Undated fact with source/);
+});
