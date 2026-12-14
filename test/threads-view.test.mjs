@@ -194,3 +194,48 @@ test("collectNewFlagToasts marks goal threads as kind goal even with t- id and t
     { key: "t-plain:2", taskId: "t-plain", kind: "task", text: "Flag on Plain task: Check lint" },
   ]);
 });
+
+test("eventImages and conversationEntry normalize paired before/after screenshot records and filter blanks", () => {
+  assert.deepEqual(
+    TV.eventImages({
+      images: [
+        { image: "shots/before.png", file: "/abs/before.png", label: "Before" },
+        { path: "shots/after.png", label: "After" },
+        "shots/extra.png",
+        { image: "   ", file: "" },
+        null,
+        "",
+      ],
+    }),
+    [
+      { image: "shots/before.png", file: "/abs/before.png", label: "Before" },
+      { image: "shots/after.png", file: "shots/after.png", label: "After" },
+      { image: "shots/extra.png", file: "shots/extra.png", label: "" },
+    ],
+  );
+  assert.deepEqual(TV.eventImages(null), []);
+  assert.deepEqual(TV.eventImages({}), []);
+
+  const entry = TV.conversationEntry({
+    kind: "board",
+    boardKind: "done",
+    from: "Design",
+    text: "Header tightened.",
+    images: [
+      { path: "mods/bot-herdr/preview.png", label: "Before" },
+      { path: "mods/bot-herdr/preview.png", label: "After" },
+    ],
+  }, 0);
+  assert.equal(entry.images.length, 2);
+  assert.deepEqual(entry.images.map((x) => x.label), ["Before", "After"]);
+
+  const imageOnly = TV.conversationEntry({
+    kind: "board",
+    boardKind: "note",
+    from: "Design",
+    text: "",
+    images: ["mods/bot-herdr/preview.png"],
+  }, 1);
+  assert.equal(imageOnly.images.length, 1);
+  assert.equal(imageOnly.images[0].image, "mods/bot-herdr/preview.png");
+});

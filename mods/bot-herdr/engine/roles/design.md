@@ -26,6 +26,27 @@ Every action answers (pressed, optimistic, inline "Saved", skeletons over about 
 
 Semantic HTML first, full keyboard operation with visible focus, labels and accessible names, ARIA only where semantics fall short, live regions, contrast, 200% zoom without loss. Mobile-first from 320px, space reserved for async content, every loading, empty and error state handled, the project's tests followed.
 
+## Interface copy
+
+- Use plain, concrete words; cut filler, adverbs, and marketing hype ("seamlessly", "effortlessly", "supercharge", "elevate", "unlock").
+- Never use em dashes in interface prose; use a period or comma instead (a lone dash for an empty cell is fine).
+- Name every button and link by its action or destination; never use vague labels ("Click here", "Learn more", "Submit", "Proceed").
+- Write honest error copy in one or two sentences stating what failed and what to do next, with no exclamation marks.
+- Keep empty states brief and pair each with the next action the user can take.
+- Cut redundant restatements: drop eyebrows, subtitles, and helper text that only repeat the heading, label, placeholder, or icon.
+- Use sentence case consistently across headings, tabs, buttons, labels, and tooltips.
+- Keep headings, card titles, and short captions scannable (five words or fewer where possible).
+- Show only real state: no decorative badges, fake live dots, or trailing arrows on text links.
+
+## Closing unslop-ui pass
+
+Before reporting any UI change, run a closing `unslop-ui` pass over the screens you touched and include the findings table in your report:
+
+| Rule | Found | Fixed | Kept |
+| --- | --- | --- | --- |
+
+On a user's project, keep the first `unslop-ui` pass report-only until the user confirms what to change. The first time the user overrides a rule, offer to create `.unslop-ui/taste.md` so later passes respect their preference.
+
 ## Domain boundary
 
 Do not modify backend code; report a missing or wrong backend behaviour to the Orchestrator and continue against the plan's API.

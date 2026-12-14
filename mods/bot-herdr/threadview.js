@@ -222,10 +222,27 @@ function entryWord(raw) {
   return "reply";
 }
 
-/** One conversation entry: type word, author, time, first line, and whether it expands. */
+/** Normalises an event or entry's `images` list into `[{ image, file, label }]`, dropping empty items. */
+export function eventImages(raw) {
+  const items = Array.isArray(raw) ? raw : list(get(raw, "images"));
+  return items.map((item) => {
+    if (typeof item === "string") {
+      const p = item.trim();
+      return p ? { image: p, file: p, label: "" } : null;
+    }
+    const imgPath = text(get(item, "image")).trim();
+    const filePath = text(get(item, "file")).trim() || text(get(item, "path")).trim();
+    if (!imgPath && !filePath) return null;
+    const label = text(get(item, "label")).trim() || text(get(item, "title")).trim();
+    return { image: imgPath || filePath, file: filePath || imgPath, label };
+  }).filter(Boolean);
+}
+
+/** One conversation entry: type word, author, time, first line, images, and whether it expands. */
 export function conversationEntry(raw, i) {
   const body = text(get(raw, "text"));
-  if (!body.trim()) return null;
+  const images = eventImages(raw);
+  if (!body.trim() && !images.length) return null;
   const at = text(get(raw, "at"));
   const ref = text(get(raw, "ref"));
   return {
@@ -239,6 +256,7 @@ export function conversationEntry(raw, i) {
     machine: Boolean(machineKind(body)),
     text: body,
     role: entryRole(raw),
+    images,
   };
 }
 

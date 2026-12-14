@@ -379,8 +379,8 @@ export class Knowledge {
           cx.notify();
         }))
         .when(changed, (x) => x.child(actionButton(c, "bh-know-save", "Save", (_e, cx) => this.saveKnowledge(cx), { tone: "primary" }))))
-      .child(keepPress(div().h(bodyH).p(SPACE[3]).rounded(SIZE.control).bg(c.ground).border_1().border_color(c.edge).overflow_y_scroll()
-        .child(this.editor.render(c, this.cx, "bh-know-md"))));
+      .child(div().h(bodyH).p(SPACE[3]).rounded(SIZE.control).bg(c.ground).border_1().border_color(c.edge).overflow_y_scroll()
+        .child(this.editor.render(c, this.cx, "bh-know-md")));
   }
 
   knowledgeView(c, width) {
@@ -411,9 +411,9 @@ export class Knowledge {
   /** Search, one chip per agent (a filter only while one is on), and New note. */
   toolbar(c, agents, filter) {
     return h_flex().gap(SPACE[3]).items_center()
-      .child(keepPress(div().flex_1().min_w(180).max_w(320).h(CONTROL).px(SPACE[3]).flex().items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.edge)
+      .child(div().flex_1().min_w(180).max_w(320).h(CONTROL).px(SPACE[3]).flex().items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.edge)
         .accessibility_label("Search notes")
-        .child(Input.new(this.knowSearch).w_full().h_full().text_size(TYPE.md).text_color(c.ink))))
+        .child(Input.new(this.knowSearch).w_full().h_full().text_size(TYPE.md).text_color(c.ink)))
       .child(h_flex().flex_1().gap(SPACE[3]).flex_wrap().items_center().children(agents.map((a) => this.agentChip(c, a, agents, filter))))
       .child(actionButton(c, "bh-know-new-open", "New note", () => openNoteForm({
         agents,

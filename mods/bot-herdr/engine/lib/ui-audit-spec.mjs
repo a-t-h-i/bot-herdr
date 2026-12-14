@@ -17,7 +17,14 @@ export const TARGETS = {
   rawMachineText: { max: 0 },
   decorativeIcons: { max: 0 },
   agentColourFills: { max: 0 },
+  emDashesInCopy: { max: 0 },
+  fillerCopy: { max: 0 },
+  vagueActionLabels: { max: 0 },
 };
+
+const PROSE_EM_DASH = /\s—|—\s|[^—]—[^—]/;
+const FILLER_COPY = /\b(?:seamlessly|effortlessly|supercharge|unlock the power|elevate your|streamline your|revolutionize|game-?changer|next-level|delve into|let'?s dive)\b/i;
+const VAGUE_ACTION_LABEL = /^(?:click here|learn more|submit|proceed)$/i;
 
 const TEXT_TOKENS = ["ink", "muted", "faint", "accent", "danger", "info", "success", "warning"];
 const TEXT_SURFACES = ["fill", "ground", "well", "bubble", "hover"];
@@ -314,11 +321,11 @@ export function flattenThemeFile(json) {
   return colors;
 }
 
-/** The 8 Fix-table counters over rendered pages, plus the two selection/colour idiom lists. */
+/** The Fix-table counters over rendered pages, plus the selection/colour/copy idiom lists. */
 export function fixCounters(pages, { destinations = 0, colors = null } = {}) {
   const c = colors ?? palette({ dark: true, theme: "graphite" }, {});
   const hues = agentHues(c.accent).filter((hue) => hue.toLowerCase() !== String(c.accent).toLowerCase());
-  const found = { zero: [], defaults: [], selection: new Set(), raw: [], icons: [], fills: [] };
+  const found = { zero: [], defaults: [], selection: new Set(), raw: [], icons: [], fills: [], emDashes: [], filler: [], vagueLabels: [] };
   let stats = 0;
   for (const [page, spec] of Object.entries(pages)) {
     if (!spec) continue;
@@ -333,6 +340,7 @@ function pageFixes(page, spec, { c, tints, found }) {
   const counts = new Map();
   for (const node of walk(spec)) {
     collectTextFix(page, node, found, counts);
+    collectVagueAction(page, node, found.vagueLabels);
     collectSelection(node, c, found.selection);
     collectIcon(page, node, found.icons);
     collectFill(page, node, tints, found.fills);
@@ -340,7 +348,7 @@ function pageFixes(page, spec, { c, tints, found }) {
   for (const [text, count] of counts) if (count >= 2 && isDefaultString(text)) found.defaults.push({ page, text, count });
 }
 
-/** A leaf's text as a zero-count chip, a repeated line, or unfolded machine output. */
+/** A leaf's text as a zero-count chip, repeated line, machine output, em dash, or filler phrase. */
 function collectTextFix(page, node, found, counts) {
   const text = textOf(node);
   if (text === null) return;
@@ -348,6 +356,30 @@ function collectTextFix(page, node, found, counts) {
   if (/(?:^|\s)·\s*0$/.test(value)) found.zero.push(`${page}: ${value}`);
   if (value.length >= 8) counts.set(value, (counts.get(value) ?? 0) + 1);
   if (looksMachine(value, node)) found.raw.push(`${page}: ${value.slice(0, 60)}`);
+  if (PROSE_EM_DASH.test(value)) found.emDashes.push(`${page}: ${value.slice(0, 60)}`);
+  if (FILLER_COPY.test(value)) found.filler.push(`${page}: ${value.slice(0, 60)}`);
+}
+
+/** Own visible text of a control (stopping at nested controls), falling back to its a11y label. */
+function controlLabel(node) {
+  const parts = [];
+  const visit = (n) => {
+    if (n !== node && (isInteractive(n) || n.name === "Button")) return;
+    if (n.name === "text" && typeof n.text === "string" && n.text.trim()) parts.push(n.text.trim());
+    for (const child of n.children ?? []) visit(child);
+  };
+  if (typeof node.text === "string" && node.text.trim()) parts.push(node.text.trim());
+  for (const child of node.children ?? []) visit(child);
+  if (parts.length) return parts.join(" ");
+  const a11y = prop(node, "accessibility_label");
+  return typeof a11y === "string" ? a11y.trim() : "";
+}
+
+/** An interactive control whose whole label is a vague non-verb ("Click here", "Submit", ...). */
+function collectVagueAction(page, node, vagueLabels) {
+  if (!isInteractive(node) && node.name !== "Button") return;
+  const label = controlLabel(node);
+  if (label && VAGUE_ACTION_LABEL.test(label)) vagueLabels.push(`${page}: ${label}`);
 }
 
 /**
@@ -410,6 +442,9 @@ function buildCounters(destinations, found, stats) {
     rawMachineText: { value: found.raw.length, detail: found.raw, target: 0 },
     decorativeIcons: { value: found.icons.length, detail: found.icons, target: 0 },
     agentColourFills: { value: found.fills.length, detail: found.fills, target: 0 },
+    emDashesInCopy: { value: found.emDashes.length, detail: found.emDashes, target: TARGETS.emDashesInCopy.max },
+    fillerCopy: { value: found.filler.length, detail: found.filler, target: TARGETS.fillerCopy.max },
+    vagueActionLabels: { value: found.vagueLabels.length, detail: found.vagueLabels, target: TARGETS.vagueActionLabels.max },
   };
 }
 

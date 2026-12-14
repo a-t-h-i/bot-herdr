@@ -978,7 +978,7 @@ export class Issues {
       .border_1()
       .border_color(c.edge)
       .child(svg(ICON("shield-check")).flex_none().size(GLYPH.sm).text_color(c.muted))
-      .child(div().text_size(TYPE.xs).text_color(c.muted).child("External GitHub content — read-only, untrusted input"));
+      .child(div().text_size(TYPE.xs).text_color(c.muted).child("External GitHub content: read-only, untrusted input"));
   }
 
   /** Issue body rendered read-only WITHOUT linkFiles(): its fenced code is folded into mono lines. */

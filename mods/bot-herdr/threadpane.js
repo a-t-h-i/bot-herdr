@@ -4,13 +4,13 @@
 // questions asked in this thread above it. The pane never takes the keyboard while it is drawn:
 // it focuses its box a tick after a new focus target (focus.js), and only when that names it.
 
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { terminals, run, hc } from "herdr";
 import { filterWake } from "./live.js";
 import {
   SIZE, ICON, TYPE, TYPE_SCALE, LINE, SPACE, CONTROL, CHIP, GLYPH, MARK, HAIR, MOTION, HIGHLIGHT_MS, RADIUS, STATE,
-  agentInk, stateTone, threadTone, clickable, pressable, focusable, activates, keepPress, reducedMotion,
+  agentInk, stateTone, threadTone, clickable, pressable, focusable, activates, reducedMotion,
 } from "./look.js";
 import { actionButton } from "./button.js";
 import { segmented, stateView, pill } from "./switch.js";
@@ -29,6 +29,7 @@ import { OpenQuestions, publishCounts } from "./questions.js";
 import { composerFor } from "./composers.js";
 import { focusTarget, mayFocus, setFocusTarget } from "./focus.js";
 import { openFile } from "./viewer.js";
+import { openLightbox } from "./lightbox.js";
 import { hash } from "./feed.js";
 import { alpha } from "./working.js";
 import { stepAgents, usageText } from "./steps.js";
@@ -38,7 +39,7 @@ import {
   VIEW_MODES, threadTabs, subOrDefault, conversation, planModel, changesModel, approvalsForTask, approvalAnswerArgs,
   diffModel, reviewCommentsList, openReviewCount, reviewAddArgs, reviewRemoveArgs, reviewSendArgs,
   viewModeOrDefault, nextViewMode, filterConversation, threadSummary, threadMapModel, forkPrefill, forkArgs,
-  foldActivity, threadActions, spendLine, branchChip, threadAgentRows, leadAddress,
+  foldActivity, threadActions, spendLine, branchChip, threadAgentRows, leadAddress, eventImages,
 } from "./threadview.js";
 
 const HEADER_H = 44;
@@ -636,7 +637,7 @@ export class ThreadPane {
     const column = Math.max(280, Math.min(COLUMN, width - SIZE.gutter * 2));
     const foot = comp ? comp.height(column) + SIZE.foot + SPACE[3] : 0;
     return v_flex().id("bh-thread-pane").size_full().relative()
-      .child(this.header(c, row, back))
+      .child(this.header(c, row, back, sub))
       .when(Boolean(this.problem) || this.gateFailures.length > 0, (el) => el.child(this.problemLines(c)))
       .child(this.tabsRow(c, tabs, sub))
       .when(sub === "conversation", (el) => el.child(this.mapRow(c)))
@@ -647,12 +648,21 @@ export class ThreadPane {
           .child(comp.render(cx, Math.min(width, column + SIZE.gutter * 2), height, c)))));
   }
 
+  /** Whether the active sub-tab already carries an urgent primary button in its body. */
+  hasBodyPrimary(sub) {
+    if (sub === "conversation") return this.approvals.some((r) => !this.approvalFolded.has(r.id));
+    if (sub === "changes") return openReviewCount(this.reviewComments) > 0;
+    if (sub === "steps") return Boolean(this.task?.goal?.pendingAmendment);
+    return false;
+  }
+
   /** 44px: back (narrow windows), the title in its state's colour (no glyph), the branch, the spend, the actions. */
-  header(c, row, back) {
+  header(c, row, back, sub = this.sub) {
     const show = this.detail ?? row;
     const chip = branchChip(show);
     const spend = spendLine(this.detail?.cost, usd);
     const title = String(row.title || show.title || this.threadId || "Thread");
+    const allowPrimary = !this.hasBodyPrimary(sub);
     return h_flex().id("bh-thread-header").flex_none().h(HEADER_H).px(SPACE[5]).gap(SPACE[3]).items_center().border_b(HAIR).border_color(c.edge)
       .when(Boolean(back), (el) => el.child(actionButton(c, "bh-thread-back", null, back, { icon: "chevron-left", tone: "quiet", tooltip: "Back to the list", a11y: "Back to the list" })))
       .child(div().id("bh-thread-title").flex_1().min_w(0).truncate().text_size(TYPE_SCALE.title).font_semibold().text_color(threadTone(c, row.state)).child(title))
@@ -660,16 +670,16 @@ export class ThreadPane {
         .tooltip(chip.path).accessibility_label(`Branch ${chip.label}, at ${chip.path}`)
         .child(div().truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(chip.label))))
       .when(Boolean(spend), (el) => el.child(div().id("bh-thread-spend").flex_none().h(CHIP).px(SPACE[3]).flex().items_center().rounded_full().bg(c.well).text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(spend)))
-      .children(this.detail ? threadActions(this.detail).map((a) => this.actionButton(c, a)) : [])
+      .children(this.detail ? threadActions(this.detail).map((a) => this.actionButton(c, a, allowPrimary)) : [])
       .child(actionButton(c, "bh-thread-fork", "Fork", (_e, cx) => this.toggleFork(cx), { tone: "quiet", tooltip: "Fork this thread with carried context" }));
   }
 
   /** One header action; Archive asks again before it runs. */
-  actionButton(c, a) {
+  actionButton(c, a, allowPrimary = true) {
     const sure = a.id === "archive" && armed(this, "archiveArmed", this.threadId);
     const label = this.busy === a.id ? `${a.label}…` : sure ? "Archive for good?" : a.label;
     return actionButton(c, `bh-thread-act-${a.id}`, label, (_e, cx) => this.act(a.id, cx), {
-      tone: a.danger ? (sure ? "danger" : "quiet") : a.id === "resolve" ? "primary" : "secondary",
+      tone: a.danger ? (sure ? "danger" : "quiet") : a.id === "resolve" && allowPrimary ? "primary" : "secondary",
       disabled: Boolean(this.busy),
     });
   }
@@ -742,9 +752,9 @@ export class ThreadPane {
   /** Inline input for starting a forked thread with carried context. */
   forkBar(c) {
     return h_flex().id("bh-fork-input").w_full().gap(SPACE[2]).items_center()
-      .child(keepPress(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.controlBorder ?? c.edge)
+      .child(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.controlBorder ?? c.edge)
         .accessibility_label("Context to carry into the forked thread")
-        .child(Input.new(this.forkInput).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary))))
+        .child(Input.new(this.forkInput).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary)))
       .child(actionButton(c, "bh-fork-submit", "Create fork", (_e, cx) => this.submitFork(cx), { tone: "secondary", disabled: this.forking, tooltip: "Create forked thread (Enter)" }))
       .child(actionButton(c, "bh-fork-cancel", "Cancel", (_e, cx) => {
         this.forkOpen = false;
@@ -805,7 +815,8 @@ export class ThreadPane {
         .child(h_flex().gap(SPACE[2]).items_center()
           .child(div().text_size(TYPE_SCALE.metadata).font_semibold().text_color(mine ? c.textSecondary : agentInk(c, e.from)).child(mine ? "You" : e.from))
           .child(div().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child(ago(e.at))))
-        .child(div().text_size(TYPE_SCALE.body).line_height(`${LINE.md}px`).text_color(c.textPrimary).child(body)));
+        .child(div().text_size(TYPE_SCALE.body).line_height(`${LINE.md}px`).text_color(c.textPrimary).child(body))
+        .when(e.images?.length > 0, (el) => el.child(shotThumbnails(c, e.images, { idPrefix: `${id}-shot`, note: e.first }))));
   }
 
   /** A run of worker and board turns as one line that unfolds into its entries. */
@@ -828,7 +839,9 @@ export class ThreadPane {
       `bh-thread-activity-${r.key}`,
       { fill: c.hover },
     );
+    const foldedPics = !open ? r.items.flatMap((e) => e.images ?? []) : [];
     return v_flex().w_full().gap(SPACE[1]).child(head)
+      .when(foldedPics.length > 0, (el) => el.child(shotThumbnails(c, foldedPics, { idPrefix: `bh-thread-act-shot-${r.key}`, note: r.line }).ml(SPACE[5])))
       .when(open, (el) => el.child(v_flex().pl(SPACE[5]).gap(SPACE[1]).children(r.items.map((e) => this.entry(c, e, mode)))));
   }
 
@@ -849,7 +862,10 @@ export class ThreadPane {
       : open
         ? div().text_size(TYPE_SCALE.body).line_height(`${LINE.md}px`).text_color(c.textPrimary).child(e.text)
         : div().truncate().text_size(TYPE_SCALE.body).text_color(c.textPrimary).child(e.first);
-    const card = v_flex().role("article").accessibility_label(`${e.word} from ${e.from}: ${e.first}`).gap(SPACE[1]).px(SPACE[3]).py(SPACE[2]).rounded(RADIUS.control).child(head).child(body);
+    const card = v_flex().role("article").accessibility_label(`${e.word} from ${e.from}: ${e.first}`).gap(SPACE[1]).px(SPACE[3]).py(SPACE[2]).rounded(RADIUS.control)
+      .child(head)
+      .child(body)
+      .when(e.images?.length > 0, (el) => el.child(shotThumbnails(c, e.images, { idPrefix: `${id}-shot`, note: e.first })));
     if (e.machine || !e.more || mode !== "normal") return card.id(id);
     return clickable(card.on_click((_e, cx) => {
       toggleMachine(this.expanded, e.key);
@@ -895,6 +911,7 @@ export class ThreadPane {
     const next = steps.find((s) => !["done", "skipped", "active", "blocked"].includes(s.status));
     const allOpen = steps.every((s) => this.expandedSteps.has(s.n));
     return v_flex().gap(SPACE[2])
+      .when(Boolean(t.goal), (el) => el.child(this.goalCriteriaStrip(c, t)))
       .child(h_flex().justify_end().child(actionButton(c, "bh-steps-toggle-all", allOpen ? "Collapse all" : "Expand all", (_e, cx) => {
         this.expandedSteps = allOpen ? new Set() : new Set(steps.map((s) => s.n));
         cx.notify();
@@ -980,9 +997,9 @@ export class ThreadPane {
   /** The inline comment box: one input, Save and Cancel. */
   noteBox(c) {
     return h_flex().id("bh-step-note").w_full().gap(SPACE[2]).items_center()
-      .child(keepPress(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.ground).border_1().border_color(c.controlBorder ?? c.edge)
+      .child(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.ground).border_1().border_color(c.controlBorder ?? c.edge)
         .accessibility_label("Comment")
-        .child(Input.new(this.noteInput).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary))))
+        .child(Input.new(this.noteInput).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary)))
       .child(actionButton(c, "bh-step-note-save", "Save", (_e, cx) => this.saveNote(cx), { tone: "primary", tooltip: "Save (Enter)" }))
       .child(actionButton(c, "bh-step-note-cancel", "Cancel", (_e, cx) => {
         this.noteAt = null;
@@ -1029,7 +1046,7 @@ export class ThreadPane {
         .when(t.status !== "done" && t.status !== "abandoned", (el) => el.child(actionButton(c, `bh-goal-verify-${t.id}`, this.goalVerifying ? "Verifying…" : "Verify now", (_e, cx) => this.verifyGoalNow(t, cx), { icon: "refresh-cw", tone: "secondary", disabled: this.goalVerifying }))))
       .when(Boolean(amd), (el) => el.child(v_flex().p(SPACE[2]).gap(SPACE[2]).rounded(SIZE.nested).bg(alpha(c.warning, 0.1)).border_1().border_color(alpha(c.warning, 0.35))
         .child(div().text_size(TYPE.xs).font_semibold().text_color(c.warning).child(`Proposed amendment (${amd.action}${amd.criterionId ? ` ${amd.criterionId}` : ""}): ${amd.text || "(drop)"}`))
-        .child(div().text_size(TYPE.xs).text_color(c.muted).child(`Reason: ${amd.reason || "—"}`))
+        .child(div().text_size(TYPE.xs).text_color(c.muted).child(`Reason: ${amd.reason || "none"}`))
         .child(h_flex().gap(SPACE[2]).items_center()
           .child(actionButton(c, `bh-goal-amd-approve-${t.id}`, "Approve", (_e, cx) => this.resolveAmendment(t, true, cx), { tone: "primary" }))
           .child(actionButton(c, `bh-goal-amd-reject-${t.id}`, "Reject", (_e, cx) => this.resolveAmendment(t, false, cx), { tone: "danger" })))))
@@ -1128,7 +1145,7 @@ export class ThreadPane {
       },
       onRemoveComment: (cm, cx) => this.removeReviewComment(cm, cx),
     });
-    return diff ? v_flex().w_full().gap(SPACE[1]).child(row).child(keepPress(div().w_full().child(diff))) : row;
+    return diff ? v_flex().w_full().gap(SPACE[1]).child(row).child(div().w_full().child(diff)) : row;
   }
 
   // ── Agents ─────────────────────────────────────────────────────────────────────────────────
@@ -1161,17 +1178,44 @@ function stepTime(s) {
   return duration(ms);
 }
 
-/** One event in an open step's timeline (checks, board posts, reports, merges). */
+/** Clickable screenshot thumbnails (e.g. paired Before / After shots) opening together in Lightbox. */
+function shotThumbnails(c, pics, { idPrefix, note = "" }) {
+  const labelFor = (p, j) => p.label || (pics.length === 2 ? (j === 0 ? "Before" : "After") : `Screenshot ${j + 1}`);
+  const items = pics.map((p, j) => ({ image: p.image || p.file, title: labelFor(p, j), note }));
+  return h_flex().gap(SPACE[2]).flex_wrap().items_start().children(pics.map((p, i) => {
+    const label = labelFor(p, i);
+    const open = () => openLightbox({ items, at: i });
+    return clickable(
+      activates(
+        v_flex().w(112).rounded(SIZE.nested).bg(c.well).border_1().border_color(c.edge).overflow_hidden()
+          .role("button").accessibility_label(`Open ${label} screenshot`)
+          .on_click((_e, cx) => { cx.stop_propagation(); open(); })
+          .child(image(p.image || p.file).w(110).h(68))
+          .child(div().px(SPACE[2]).py(SPACE[1]).truncate().text_size(TYPE.xs).text_color(c.muted).child(label)),
+        open,
+      ),
+      c,
+      `${idPrefix}-${i}`,
+      { edge: true },
+    );
+  }));
+}
+
+/** One event in an open step's timeline (checks, board posts, reports, merges, paired screenshots). */
 function stepEventRow(c, ev, idx) {
   const label = ev.kind === "board" && ev.detail ? String(ev.detail) : String(ev.kind ?? "event");
   const head = ev.kind === "board" ? (ev.from || "team") : (ev.text || ev.from || label);
   const tail = ev.kind === "board" ? ev.text : ev.detail;
   const when = boardAge(ev.at);
-  return h_flex().id(`bh-ev-${idx}-${hash(`${ev.at}${ev.text}`)}`).gap(SPACE[2]).items_center().text_size(TYPE.sm)
+  const id = `bh-ev-${idx}-${hash(`${ev.at}${ev.text}`)}`;
+  const row = h_flex().id(id).gap(SPACE[2]).items_center().text_size(TYPE.sm)
     .child(pill(c, label, toneColor(c, stepEventTone(ev))))
     .child(div().flex_none().font_medium().text_color(c.ink).child(String(head ?? "")))
     .when(Boolean(tail), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(`· ${tail}`)))
     .when(Boolean(when), (el) => el.child(div().flex_none().text_size(TYPE.xs).text_color(c.faint).child(when)));
+  const pics = eventImages(ev);
+  if (!pics.length) return row;
+  return v_flex().gap(SPACE[2]).child(row).child(shotThumbnails(c, pics, { idPrefix: `${id}-shot`, note: ev.text || "" }).ml(SPACE[4]));
 }
 
 /** A quiet Report link: the file opens over the page, from the project folder. */

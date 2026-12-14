@@ -557,7 +557,7 @@ export class Chat {
             this.add({ kind: "note", space, text: `${wait.name} is waiting for you in its terminal.`, address }, cx);
             // A toast only when the window is unfocused: when it is, an open window on the note
             // alone would miss it entirely.
-            if (herdrWindow()?.active === false) this.composer.say(`${wait.name} needs you — open its terminal.`, cx, "warning");
+            if (herdrWindow()?.active === false) this.composer.say(`${wait.name} needs you. Open its terminal.`, cx, "warning");
           }
           if (what === "silent") {
             clearWait(this.waits, address);
@@ -847,6 +847,9 @@ export class Chat {
           .justify_end()
           .items_center()
           .on_click((_e, cx) => this.foldBox(cx)), "Conversation")
+          .on_key_down((e, cx) => {
+            if (String(e?.key ?? "").toLowerCase() === "escape") this.foldBox(cx);
+          })
           .on_scroll_wheel((e, cx) => this.scroll(e, view.total, cx))
           .when(view.total === 0, (el) => el.child(this.empty(c, width, team)))
           .when(view.total > 0, (el) =>

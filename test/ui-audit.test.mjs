@@ -180,6 +180,47 @@ test("the Fix table fires on today's clutter and scores zero on a quiet page", (
   assert.equal(quiet.rawMachineText.value, 0);
   assert.equal(quiet.decorativeIcons.value, 0);
   assert.equal(quiet.agentColourFills.value, 0);
+  assert.equal(quiet.emDashesInCopy.value, 0);
+  assert.equal(quiet.fillerCopy.value, 0);
+  assert.equal(quiet.vagueActionLabels.value, 0);
+});
+
+test("copy counters flag prose em dashes, filler phrases and vague button labels while allowing clean copy", () => {
+  const dirty = spec(
+    'div :id[Str("bh-dirty")]',
+    '  text "Ship faster — no setup needed"',
+    '  text "Start as goal—Standard"',
+    '  text "Seamlessly streamline your workflow today"',
+    '  text "Let\'s dive into this game-changer"',
+    '  div :on_click(fn) .cursor_pointer :tab_index[Number(0.0)]',
+    '    text "Click here"',
+    '  div :on_click(fn) .cursor_pointer :tab_index[Number(0.0)]',
+    '    text "Learn more"',
+    '  Button :id[Str("b-sub")]',
+    '    text "Submit"',
+    '  div :on_click(fn) .cursor_pointer :tab_index[Number(0.0)] :accessibility_label[Str("Proceed")]',
+  );
+  const bad = fixCounters({ dirty }, { colors: graphite });
+  assert.equal(bad.emDashesInCopy.value, 2);
+  assert.equal(bad.fillerCopy.value, 2);
+  assert.equal(bad.vagueActionLabels.value, 4);
+
+  const clean = spec(
+    'div :id[Str("bh-clean")]',
+    '  text "—"',
+    '  text "Cost / task"',
+    '  text "Save changes to your workspace."',
+    '  div :on_click(fn) .cursor_pointer :tab_index[Number(0.0)]',
+    '    text "Save API key"',
+    '  div :on_click(fn) .cursor_pointer :tab_index[Number(0.0)]',
+    '    text "Open plan"',
+    '  div',
+    '    text "Submit"',
+  );
+  const ok = fixCounters({ clean }, { colors: graphite });
+  assert.equal(ok.emDashesInCopy.value, 0, "standalone empty-cell dash is allowed");
+  assert.equal(ok.fillerCopy.value, 0);
+  assert.equal(ok.vagueActionLabels.value, 0, "non-interactive text and specific verb buttons pass");
 });
 
 test("a truncated body-size JSON line is raw machine text; a folded machineLine is not", () => {
