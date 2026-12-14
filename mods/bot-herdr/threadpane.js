@@ -1170,7 +1170,7 @@ function stepEventRow(c, ev, idx) {
   return h_flex().id(`bh-ev-${idx}-${hash(`${ev.at}${ev.text}`)}`).gap(SPACE[2]).items_center().text_size(TYPE.sm)
     .child(pill(c, label, toneColor(c, stepEventTone(ev))))
     .child(div().flex_none().font_medium().text_color(c.ink).child(String(head ?? "")))
-    .when(Boolean(tail), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(`— ${tail}`)))
+    .when(Boolean(tail), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(`· ${tail}`)))
     .when(Boolean(when), (el) => el.child(div().flex_none().text_size(TYPE.xs).text_color(c.faint).child(when)));
 }
 
