@@ -39,12 +39,56 @@ function skeleton(agent) {
   return `# ${agent}: what I know about this project\n\n${SECTIONS.map((s) => `## ${s}\n`).join("\n")}`;
 }
 
-/** Adds one entry under a section (made if missing). Skips an exact duplicate. */
-export function add(root, agent, text, section = "Facts") {
-  const entry = String(text).trim().replace(/^-\s+/, "");
-  if (!entry) throw new Error("Nothing to add.");
+const SOURCE_TAG = /\bsource\s*:\s*\S/i;
+const DATE_STAMP = /\b\d{4}-\d{2}-\d{2}\b/;
+
+/** Whether an entry cites a source (`source: ...`). */
+export const hasSource = (text) => SOURCE_TAG.test(String(text ?? ""));
+
+/** Whether an entry carries an ISO YYYY-MM-DD date. */
+export const hasDate = (text) => DATE_STAMP.test(String(text ?? ""));
+
+/** Normalized entry text with leading bullet and trailing stale/date/source tags stripped. */
+export function normalizeEntryText(text) {
+  let s = String(text ?? "").trim().replace(/^-\s+/, "").trim();
+  let prev = "";
+  while (s !== prev) {
+    prev = s;
+    s = s
+      .replace(/\s*\[stale\s*>\s*\d+d\]/gi, "")
+      .replace(/\s*\[\d{4}-\d{2}-\d{2}\]\s*$/, "")
+      .replace(/\s*\(\s*source\s*:[^)]*\)\s*$/i, "")
+      .replace(/\s*\[\s*source\s*:[^\]]*\]\s*$/i, "")
+      .trim();
+  }
+  return s.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** Validates a Fact's source and stamps its ISO date. */
+export function stampFact(text, { source = null, nowDate = null } = {}) {
+  let entry = String(text ?? "").trim().replace(/^-\s+/, "").trim();
+  const src = source == null ? "" : String(source).trim();
+  if (src && !hasSource(entry)) entry = `${entry} (source: ${src})`;
+  if (!hasSource(entry)) {
+    throw new Error("Facts require a source (pass --source <src> or include '(source: ...)' in the entry).");
+  }
+  if (!hasDate(entry)) entry = `${entry} [${nowDate ?? now().slice(0, 10)}]`;
+  return entry;
+}
+
+/** Adds one entry under a section (made if missing). Skips duplicates; Facts require a source and date stamp. */
+export function add(root, agent, text, section = "Facts", { source = null, nowDate = null } = {}) {
+  const raw = String(text ?? "").trim().replace(/^-\s+/, "").trim();
+  if (!raw) throw new Error("Nothing to add.");
+  const isFacts = String(section).toLowerCase() === "facts";
+  const entry = isFacts ? stampFact(raw, { source, nowDate }) : raw;
   let md = read(root, agent) || skeleton(agent);
-  if (md.split("\n").some((l) => l.replace(/^-\s+/, "").trim() === entry)) return { added: false, chars: md.length };
+  const norm = isFacts ? normalizeEntryText(entry) : "";
+  const duplicate = md.split("\n").some((l) => {
+    const clean = l.replace(/^-\s+/, "").trim();
+    return clean === entry || (isFacts && /^-\s+/.test(l) && norm && normalizeEntryText(clean) === norm);
+  });
+  if (duplicate) return { added: false, chars: md.length };
   const head = new RegExp(`^##\\s+${section}\\s*$`, "im");
   if (!head.test(md)) md = `${md.trimEnd()}\n\n## ${section}\n`;
   const lines = md.split("\n");
@@ -56,6 +100,51 @@ export function add(root, agent, text, section = "Facts") {
   md = lines.join("\n").replace(/\n{3,}/g, "\n\n");
   write(root, agent, md);
   return { added: true, chars: md.length };
+}
+
+const PROPOSAL_RULES = [
+  ["Standards", /^(?:standards?\s*:\s*|\[standards?\]\s*)/i, /\s*\(\s*section\s*:\s*standards?\s*\)\s*/i],
+  ["Decisions", /^(?:decisions?\s*:\s*|\[decisions?\]\s*)/i, /\s*\(\s*section\s*:\s*decisions?\s*\)\s*/i],
+  ["Facts", /^(?:facts?\s*:\s*|\[facts?\]\s*)/i, /\s*\(\s*section\s*:\s*facts?\s*\)\s*/i],
+];
+
+/** Parses an explicit section prefix/marker on a Knowledge Proposals bullet (defaults to Facts). */
+export function parseKnowledgeProposal(bullet) {
+  const text = String(bullet ?? "").trim().replace(/^-\s+/, "").trim();
+  for (const [section, prefixRe, markerRe] of PROPOSAL_RULES) {
+    if (prefixRe.test(text)) return { section, text: text.replace(prefixRe, "").trim() };
+    if (markerRe.test(text)) return { section, text: text.replace(markerRe, " ").replace(/\s+/g, " ").trim() };
+  }
+  return { section: "Facts", text };
+}
+
+function extractProposalBullets(md) {
+  const lines = String(md ?? "").split(/\r?\n/);
+  const start = lines.findIndex((l) => /^#{2,4}\s+Knowledge Proposals\s*$/i.test(l));
+  if (start < 0) return [];
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^#{2,4}\s/.test(l));
+  return (end < 0 ? rest : rest.slice(0, end))
+    .filter((l) => /^-\s+/.test(l))
+    .map((l) => l.replace(/^-\s+/, "").trim())
+    .filter(Boolean);
+}
+
+/** Auto-records sourced+dated Fact proposals from a report; skips Standards, Decisions, and incomplete Facts. */
+export function recordSourcedFacts(root, agent, reportMarkdown) {
+  const recorded = [];
+  const skipped = [];
+  for (const bullet of extractProposalBullets(reportMarkdown)) {
+    const { section, text } = parseKnowledgeProposal(bullet);
+    if (!text || section !== "Facts" || !hasSource(text) || !hasDate(text)) {
+      skipped.push(bullet);
+      continue;
+    }
+    const r = add(root, agent, text, "Facts");
+    if (r.added) recorded.push(text);
+    else skipped.push(bullet);
+  }
+  return { recorded, skipped };
 }
 
 /** Replaces the whole file; the version before goes to archive/. */
@@ -222,16 +311,51 @@ function pruneStaleSection(root, section, isNoted, archivedScripts, hasGit) {
   return { section: joinUnits(head, kept), dropped: units.length - kept.length };
 }
 
+const ISO_DATE_GLOBAL = /\b(\d{4}-\d{2}-\d{2})\b/g;
+const TRAILING_DATE_STAMP = /\[(\d{4}-\d{2}-\d{2})\]\s*$/;
+const STALE_FACT_TAG = /\[stale\s*>\s*\d+d\]/i;
+
+function bulletDateMs(unit) {
+  const txt = unitText(unit);
+  const stamped = TRAILING_DATE_STAMP.exec(unit.lines[0]) ?? TRAILING_DATE_STAMP.exec(txt);
+  if (stamped) {
+    const ms = Date.parse(`${stamped[1]}T00:00:00Z`);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  const dates = [...txt.matchAll(ISO_DATE_GLOBAL)]
+    .map((m) => Date.parse(`${m[1]}T00:00:00Z`))
+    .filter((ms) => !Number.isNaN(ms));
+  return dates.length ? Math.max(...dates) : null;
+}
+
+/** Flags Facts bullets whose date is strictly older than `flagOlderThanDays` without deleting them. */
+function flagStaleFactsSection(section, flagOlderThanDays, nowMs) {
+  const [head, ...rest] = section.split("\n");
+  const units = unitsOf(rest);
+  const cutoffMs = flagOlderThanDays * 86400000;
+  let flagged = 0;
+  for (const unit of units) {
+    if (!unit.bullet || STALE_FACT_TAG.test(unitText(unit))) continue;
+    const dateMs = bulletDateMs(unit);
+    if (dateMs !== null && nowMs - dateMs > cutoffMs) {
+      unit.lines[0] = `${unit.lines[0].trimEnd()} [stale >${flagOlderThanDays}d]`;
+      flagged++;
+    }
+  }
+  return { section: joinUnits(head, units), flagged };
+}
+
 /**
  * Shortens one agent's knowledge to the caps: duplicate bullets and stale dead-path/superseded
  * bullets go first, then the oldest History entries (newest kept), and the oldest Facts only when
  * the file is still over its hard cap. A bullet a user noted is never dropped: their note is an
- * instruction, not a hint. The version before is archived by `write`. `dryRun` says what it would
- * do and changes nothing.
+ * instruction, not a hint. When `flagOlderThanDays > 0`, Facts older than that are tagged
+ * `[stale >Nd]` without deletion. The version before is archived by `write`. `dryRun` says what it
+ * would do and changes nothing.
  */
-export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD.briefTarget, dryRun = false, compactForBrief = false, pruneStale = true, extraArchivedScripts = [] } = {}) {
+export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD.briefTarget, dryRun = false, compactForBrief = false, pruneStale = true, extraArchivedScripts = [], flagOlderThanDays = 0, nowMs = Date.now() } = {}) {
   const before = read(root, agent);
-  if (!before.trim()) return { agent, beforeChars: before.length, afterChars: before.length, removedEntries: 0, prunedStale: 0, archived: false, changed: false };
+  if (!before.trim()) return { agent, beforeChars: before.length, afterChars: before.length, removedEntries: 0, prunedStale: 0, flaggedStaleFacts: 0, archived: false, changed: false };
   const noted = notes(root, agent).map((n) => String(n.entry ?? "")).filter(Boolean);
   const isNoted = (line) => noted.some((entry) => line.includes(entry));
   const [head, raw] = sectionsOf(before);
@@ -240,6 +364,7 @@ export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD
   const hasGit = existsSync(join(root, ".git"));
   let removedEntries = 0;
   let prunedStale = 0;
+  let flaggedStaleFacts = 0;
   const sections = raw.map((section) => {
     const folded = dedupeSection(section);
     removedEntries += folded.dropped;
@@ -250,7 +375,7 @@ export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD
     return pruned.section;
   });
   const doc = () => [head, ...sections].filter((part) => part.trim()).join("\n").trimEnd() + "\n";
-  const at = (name) => sections.findIndex((section) => sectionName(section) === name);
+  const at = (name) => sections.findIndex((section) => sectionName(section).toLowerCase() === name.toLowerCase());
   const cut = (index, budget) => {
     const trimmed = trimSection(sections[index], budget, isNoted);
     if (!trimmed.dropped) return;
@@ -270,9 +395,18 @@ export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD
     cut(facts, Math.max(0, size - (doc().length - maxChars)));
     if (sections[facts].length === size) break;
   }
-  const next = removedEntries ? doc() : before;
-  if (removedEntries && !dryRun) write(root, agent, next);
-  return { agent, beforeChars: before.length, afterChars: next.length, removedEntries, prunedStale, archived: Boolean(removedEntries && !dryRun && before.trim()), changed: next !== before };
+  if (flagOlderThanDays > 0) {
+    const facts = at("Facts");
+    if (facts >= 0) {
+      const flagged = flagStaleFactsSection(sections[facts], flagOlderThanDays, nowMs);
+      sections[facts] = flagged.section;
+      flaggedStaleFacts += flagged.flagged;
+    }
+  }
+  const mutated = removedEntries > 0 || flaggedStaleFacts > 0;
+  const next = mutated ? doc() : before;
+  if (mutated && !dryRun) write(root, agent, next);
+  return { agent, beforeChars: before.length, afterChars: next.length, removedEntries, prunedStale, flaggedStaleFacts, archived: Boolean(mutated && !dryRun && before.trim()), changed: next !== before };
 }
 
 /** Strips references to newly archived scripts across all agent knowledge files (preserving user notes). */
@@ -296,37 +430,31 @@ function sectionsOf(md) {
 
 const sectionName = (section) => section.split("\n")[0].replace(/^##\s+/, "").trim();
 
-/** The section cut to the last whole `- ` entry that fits in `budget` characters (its heading always stays). */
+/** The section cut to the last whole `- ` entry (with any indented note lines) that fits in `budget` characters. */
 function entriesThatFit(section, budget) {
-  const lines = section.split("\n");
-  let end = 1;
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i].startsWith("- ") && lines.slice(0, i + 1).join("\n").length <= budget) end = i + 1;
+  const [head, ...rest] = section.split("\n");
+  const kept = [head];
+  for (const unit of unitsOf(rest)) {
+    const candidate = [...kept, ...unit.lines].join("\n");
+    if (candidate.length > budget) break;
+    kept.push(...unit.lines);
   }
-  return lines.slice(0, end).join("\n");
+  return kept.join("\n").trimEnd();
 }
 
-/** What goes in a brief: the file with notes, whole sections up to `max` characters, and the names of those left out. */
+/** What goes in a brief: only `## Decisions` (with notes, capped to `max`) plus a pointer to search/read Facts & Standards. */
 export function forBrief(root, agent, max = 8000) {
   const md = withNotes(root, agent).trim();
-  if (!md || md.length <= max) return md;
-  const [head, sections] = sectionsOf(md);
-  if (!sections.length) return `${md.slice(0, max)}\n\n[… cut: the whole file is in \`bh knowledge ${agent}\`]`;
-  const kept = [head];
-  let size = head.length + 1; // the newline between the head and the first section
-  let at = sections.length;
-  for (const [i, section] of sections.entries()) {
-    if (size + section.length > max) {
-      at = i;
-      break;
-    }
-    kept.push(section);
-    size += section.length;
-  }
-  if (at === 0 && sections[0].length > max - size) kept.push(entriesThatFit(sections[0], max - size));
-  const left = sections.slice(at).map(sectionName).join(", ");
-  const cut = left ? `[… cut: ${left}; the whole file is in \`bh knowledge ${agent}\`]` : "";
-  return `${kept.join("\n").trim()}${cut ? `\n\n${cut}` : ""}`;
+  if (!md) return "";
+  const pointer = `For project facts and standards, run \`bh knowledge search <words>\` or \`bh knowledge ${agent}\`.`;
+  const [, sections] = sectionsOf(md);
+  const decisions = sections.find((s) => /^decisions$/i.test(sectionName(s)))?.trim() ?? "";
+  if (!decisions || !/^-\s+/m.test(decisions)) return pointer;
+  const full = `${decisions}\n\n${pointer}`;
+  if (full.length <= max) return full;
+  const cut = `[… cut: Decisions; the whole file is in \`bh knowledge ${agent}\`]`;
+  const budget = Math.max(0, max - `\n\n${cut}\n\n${pointer}`.length);
+  return `${entriesThatFit(decisions, budget)}\n\n${cut}\n\n${pointer}`;
 }
 
 export { join };

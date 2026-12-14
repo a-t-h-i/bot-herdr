@@ -219,3 +219,139 @@ test("bh report from an already-stopped child or closed task saves to board with
   assert.equal(doneOut.notifiedParent, false);
   assert.equal(T.board(dir, doneTask.id, { kinds: ["done"] }).some((e) => e.text === "late on done task"), true);
 });
+
+test("bh report auto-records sourced+dated Fact proposals and leaves Standards, Decisions, and incomplete Facts for inbox", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const K = await lib("lib/knowledge.mjs");
+  const { dir, runIn } = repoProject();
+  const task = T.newTask(dir, { request: "Auto-record facts", steps: ["One"] });
+  const relFile = `.bot-herdr/tasks/${task.id}/reports/dev-api.md`;
+  mkdirSync(join(dir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(dir, relFile), [
+    "## Summary",
+    "Added endpoints.",
+    "",
+    "## Knowledge Proposals",
+    "- Endpoint rate limit is 60/min (source: src/api.mjs) [2026-12-14]",
+    "- Facts: Webhook timeout is 10s (source: src/hooks.mjs) [2026-12-14]",
+    "- Standards: Always validate webhook signatures (source: src/hooks.mjs) [2026-12-14]",
+    "- Decisions: Use HMAC-SHA256 for webhooks (source: src/hooks.mjs) [2026-12-14]",
+    "- Unsourced fact with date [2026-12-14]",
+    "- Undated fact with source (source: src/api.mjs)",
+    "",
+  ].join("\n"));
+
+  const r = runIn(["report", task.id, "--step", "1", "--file", relFile, "done: added endpoints"], { BH_AGENT: "dev-api" });
+  assert.equal(r.code, 0, r.err);
+
+  const devKnowledge = K.read(dir, "dev");
+  assert.match(devKnowledge, /Endpoint rate limit is 60\/min \(source: src\/api\.mjs\) \[2026-12-14\]/);
+  assert.match(devKnowledge, /Webhook timeout is 10s \(source: src\/hooks\.mjs\) \[2026-12-14\]/);
+  assert.doesNotMatch(devKnowledge, /Always validate webhook signatures/);
+  assert.doesNotMatch(devKnowledge, /Use HMAC-SHA256 for webhooks/);
+  assert.doesNotMatch(devKnowledge, /Unsourced fact with date/);
+  assert.doesNotMatch(devKnowledge, /Undated fact with source/);
+
+  // Remaining non-Fact / incomplete proposals stay visible in `bh knowledge inbox`, while auto-recorded ones do not.
+  const inbox = runIn(["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inbox.code, 0, inbox.err);
+  assert.doesNotMatch(inbox.out, /Endpoint rate limit is 60\/min/);
+  assert.doesNotMatch(inbox.out, /Webhook timeout is 10s/);
+  assert.match(inbox.out, /Standards: Always validate webhook signatures/);
+  assert.match(inbox.out, /Decisions: Use HMAC-SHA256 for webhooks/);
+  assert.match(inbox.out, /Unsourced fact with date/);
+  assert.match(inbox.out, /Undated fact with source/);
+});
+
+test("bh report and bh knowledge inbox read reports across main checkout and task git worktree", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const K = await lib("lib/knowledge.mjs");
+  const { dir } = repoProject();
+  const task = T.newTask(dir, { request: "Worktree reports", steps: ["Main report", "Worktree report"] });
+  const wtDir = join(dir, ".bot-herdr", "worktrees", task.id);
+  mkdirSync(join(dir, ".bot-herdr", "worktrees"), { recursive: true });
+  gitIn(dir, "worktree", "add", "-q", "-b", `wt-${task.id}`, wtDir);
+  T.updateTask(dir, task.id, (rec) => {
+    rec.git = { mode: "worktree", branch: `wt-${task.id}`, path: wtDir };
+  });
+  const runAt = (cwd, args, env = {}) => {
+    const r = spawnSync(process.execPath, [BH, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_LEAD: "", BH_ROLE: "", BH_STEP: "", ...env },
+    });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+
+  // Case A: report saved in main checkout, bh report + bh knowledge inbox invoked from worktree.
+  const mainReport = `.bot-herdr/tasks/${task.id}/reports/dev-main.md`;
+  mkdirSync(join(dir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(dir, mainReport), [
+    "## Summary",
+    "Finished step 1.",
+    "",
+    "## Knowledge Proposals",
+    "- Main report fact auto-records from worktree (source: core.mjs) [2026-12-14]",
+    "- Unsourced main report proposal stays in inbox",
+    "",
+  ].join("\n"));
+  const repA = runAt(wtDir, ["report", task.id, "--step", "1", "--file", mainReport, "done: step 1"], { BH_AGENT: "dev-wt" });
+  assert.equal(repA.code, 0, repA.err);
+  const devMdA = K.read(dir, "dev");
+  assert.match(devMdA, /Main report fact auto-records from worktree \(source: core\.mjs\) \[2026-12-14\]/);
+  assert.doesNotMatch(devMdA, /Unsourced main report proposal stays in inbox/);
+  const inboxFromWt = runAt(wtDir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxFromWt.code, 0, inboxFromWt.err);
+  assert.match(inboxFromWt.out, /Unsourced main report proposal stays in inbox/);
+  assert.doesNotMatch(inboxFromWt.out, /Main report fact auto-records from worktree/);
+
+  // Case B: report saved inside worktree, bh knowledge inbox invoked from main checkout.
+  const wtReport = `.bot-herdr/tasks/${task.id}/reports/dev-wt-only.md`;
+  mkdirSync(join(wtDir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(wtDir, wtReport), [
+    "## Summary",
+    "Finished step 2.",
+    "",
+    "## Knowledge Proposals",
+    "- Worktree report fact auto-records too (source: tasks.mjs) [2026-12-14]",
+    "- Unsourced worktree proposal is readable from main",
+    "",
+  ].join("\n"));
+  const repB = runAt(wtDir, ["report", task.id, "--step", "2", "--file", wtReport, "done: step 2"], { BH_AGENT: "dev-wt" });
+  assert.equal(repB.code, 0, repB.err);
+  const devMdB = K.read(dir, "dev");
+  assert.match(devMdB, /Worktree report fact auto-records too \(source: tasks\.mjs\) \[2026-12-14\]/);
+  const inboxFromMain = runAt(dir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxFromMain.code, 0, inboxFromMain.err);
+  assert.match(inboxFromMain.out, /Unsourced worktree proposal is readable from main/);
+  assert.doesNotMatch(inboxFromMain.out, /Worktree report fact auto-records too/);
+});
+
+test("bh report pairs task.uiShots beforeShot with --after-image and accepts repeatable --image", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const M = await lib("lib/media.mjs");
+  const pngA = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const pngB = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==", "base64");
+  const beforePath = join(PROJECT, "rep-before.png");
+  const afterPath = join(PROJECT, "rep-after.png");
+  writeFileSync(beforePath, pngA);
+  writeFileSync(afterPath, pngB);
+
+  const t1 = T.newTask(PROJECT, { request: "Pair shots", steps: ["Style"] });
+  const prev = M.preview(beforePath);
+  T.updateTask(PROJECT, t1.id, (rec) => {
+    rec.uiShots = { "design-pair": { file: beforePath, image: prev.image, at: new Date().toISOString() } };
+  });
+  const r1 = run(["report", t1.id, "--step", "1", "--file", "r-pair.md", "--after-image", "rep-after.png", "styled it"], { BH_AGENT: "design-pair" });
+  assert.equal(r1.code, 0, r1.err);
+  const note1 = T.board(PROJECT, t1.id, { kinds: ["note"] }).at(-1);
+  assert.ok(note1);
+  assert.deepEqual(note1.images.map((x) => x.label), ["Before", "After"]);
+
+  const t2 = T.newTask(PROJECT, { request: "Direct images", steps: ["Draw"] });
+  const r2 = run(["report", t2.id, "--step", "1", "--file", "r-img.md", "--image", "rep-before.png", "--image", "rep-after.png", "drew it"], { BH_AGENT: "design-direct" });
+  assert.equal(r2.code, 0, r2.err);
+  const note2 = T.board(PROJECT, t2.id, { kinds: ["note"] }).at(-1);
+  assert.ok(note2);
+  assert.deepEqual(note2.images.map((x) => x.label), ["Before", "After"]);
+});

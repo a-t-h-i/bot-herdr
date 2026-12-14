@@ -510,7 +510,7 @@ export function conversation(root, task, agents, { since = 0 } = {}) {
   const entries = [
     ...(turnEntries(root, task.id, since) ?? replyEntries(agents, since, task.id)),
     ...asList(task.comments).map((c) => ({ at: c.at ?? null, kind: "comment", from: "You", text: String(c.text ?? ""), ref: c.id })),
-    ...boardEntries(root, task.id).map((e) => ({ at: e.at ?? null, kind: "board", boardKind: e.kind ?? null, from: e.from ?? null, to: e.to ?? null, text: String(e.text ?? ""), ref: `#${e.n}` })),
+    ...boardEntries(root, task.id).map((e) => ({ at: e.at ?? null, kind: "board", boardKind: e.kind ?? null, from: e.from ?? null, to: e.to ?? null, text: String(e.text ?? ""), ref: `#${e.n}`, ...(Array.isArray(e.images) && e.images.length ? { images: e.images } : {}) })),
   ].filter((e) => e.text);
   const sorted = entries.sort((a, b) => atMs(a.at) - atMs(b.at));
   return { total: sorted.length, entries: sorted.slice(-CONVERSATION_MAX).map((e) => ({ ...e, text: e.text.slice(0, TEXT_MAX) })) };

@@ -6,16 +6,16 @@ In a review (`bh spawn qa --review`), your rule set is `reviewer.md`, loaded bes
 
 ## Tests on a step
 
-- A step that asks for tests gets behaviour tests: what a caller, the user or the system can observe through the public interface — not the shape of the implementation.
+- A step that asks for tests gets behaviour tests: what a caller, the user or the system can observe through the public interface, not the shape of the implementation.
 - Name the bug each test would catch. One test of an important behaviour beats five of its mechanics; never test what the linter or type checker catches.
 - Unpredictable behaviour earns a test: concurrency, ordering, time, untrusted input, a failure path. A feature is proved by running it (a throwaway script is fine) unless an edge is genuinely uncertain.
 - Follow the project's test conventions and commands; add no framework without approval; keep the suite fast and isolated (no ports, no fixed paths, clean up what you make).
 - Pass a bash `timeout` to test and build commands; never start watch mode or a long-running server.
-- When a test you change breaks, decide whether it pinned contract behaviour (update it with the contract) or wording (delete or rewrite it) — never re-pin wording.
+- When a test you change breaks, decide whether it pinned contract behaviour (update it with the contract) or wording (delete or rewrite it); never re-pin wording.
 
 ## Before you report
 
-Run the tests you added or changed, and the nearest existing ones, with their own commands; put each result under `## Verification` in your report as `- command — result`. A claim you did not run is `[INFERENCE]`.
+Run the tests you added or changed, and the nearest existing ones, with their own commands; put each result under `## Verification` in your report as `- command: result`. A claim you did not run is `[INFERENCE]`.
 
 ## In a review
 

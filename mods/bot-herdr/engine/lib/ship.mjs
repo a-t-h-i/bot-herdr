@@ -196,10 +196,24 @@ function shipNoGit(root, task, hc) {
 /** The rollback ref a ship saves: the thread's, or `<id>-m<n>` for a Goal milestone. */
 const shipRef = (ship) => rollbackRef(ship.milestone == null ? ship.id : `${ship.id}-m${ship.milestone}`);
 
+const CO_AUTHORED_BY = /^\s*co-authored-by\s*:/im;
+
+function checkNoCoAuthoredBy(root, main, branch) {
+  if (!branch) return "";
+  const r = git(root, ["log", "--format=%B", `${main}..${branch}`]);
+  if (r.code !== 0) return "";
+  if (CO_AUTHORED_BY.test(r.out)) {
+    return `Ship refused: branch ${branch} contains a commit with a Co-authored-by trailer, which is disallowed by project Decision. Remove the Co-authored-by trailer and resolve again.`;
+  }
+  return "";
+}
+
 function shipGit(root, task, resolution, { hc, runCheck, push, runInstall, install, ship }) {
   const main = mainBranchOf(root, task);
   const stale = staleResolution(root, task, resolution);
   if (stale) return failed(root, ship, stale);
+  const trailerErr = checkNoCoAuthoredBy(root, main, task.git.branch);
+  if (trailerErr) return failed(root, ship, trailerErr);
   const remote = (push ?? accessOf().shipPush) ? remoteOf(root) : null;
   const diverged = remote ? remoteDivergence(root, remote, main) : "";
   if (diverged) return failed(root, ship, diverged);

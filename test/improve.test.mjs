@@ -738,6 +738,115 @@ test("bh improve resume is refused headless and works for the user", () => {
   assert.equal(IM.readState(dir).paused, false);
 });
 
+test("analyze detects mistakes recurring across >= 2 distinct tasks and drafts runnable checks for project vs bot-herdr repos", () => {
+  // Single task repeating the same failure must not trigger repeated_mistakes.
+  const singleDir = repo();
+  const solo = T.newTask(singleDir, { request: "solo task", steps: ["one"] });
+  T.recordGate(singleDir, solo.id, { verdict: "CHANGES_REQUIRED", file: "r.md", summary: "raw SQL string interpolation in src/db/users.mjs:14" });
+  T.recordGate(singleDir, solo.id, { verdict: "CHANGES_REQUIRED", file: "r.md", summary: "raw SQL string interpolation in src/db/users.mjs:28" });
+  T.post(singleDir, solo.id, { kind: "blocker", text: "missing schema validation on payload", from: "dev" });
+  T.post(singleDir, solo.id, { kind: "blocker", text: "missing schema validation on payload", from: "dev" });
+  const singleRes = IM.analyze(singleDir, { window: 10 });
+  assert.equal(singleRes.findings.some((f) => f.kind === "repeated_mistakes"), false, "single task must not trigger repeated_mistakes");
+
+  // User project: recurring QA gate failure and blocker across 2 distinct tasks.
+  const projDir = repo();
+  assert.equal(IM.isBotHerdrRepo(projDir), false);
+  const t1 = T.newTask(projDir, { request: "users api", steps: ["one"] });
+  T.recordGate(projDir, t1.id, { verdict: "CHANGES_REQUIRED", file: "r.md", summary: `raw SQL interpolation in src/db/users.mjs:42 (${t1.id}, commit a1b2c3d)` });
+  T.post(projDir, t1.id, { kind: "blocker", text: "missing env secret in src/config.mjs:10", from: "dev" });
+  const t2 = T.newTask(projDir, { request: "orders api", steps: ["one"] });
+  T.recordGate(projDir, t2.id, { verdict: "CHANGES_REQUIRED", file: "r.md", summary: `raw SQL interpolation in src/db/orders.mjs:19 (${t2.id}, commit 9f8e7d6)` });
+  T.post(projDir, t2.id, { kind: "blocker", text: "missing env secret in src/worker.mjs:55", from: "dev" });
+
+  const projRes = IM.analyze(projDir, { window: 10 });
+  const rep = projRes.findings.find((f) => f.kind === "repeated_mistakes");
+  assert.ok(rep, "expected repeated_mistakes finding");
+  assert.ok(rep.draftedCheck, "expected primary draftedCheck");
+  assert.ok(Array.isArray(rep.draftedChecks) && rep.draftedChecks.length >= 2, "expected draftedChecks for both recurring mistakes");
+  assert.equal(rep.draftedCheck.target, "project");
+  assert.match(rep.draftedCheck.filename, /^\.bot-herdr\/checks\/[a-z0-9_]+\.mjs$/);
+  assert.match(rep.draftedCheck.message, /recurred across 2 tasks/i);
+  assert.match(rep.draftedCheck.message, /Instead:/);
+  assert.ok(rep.draftedCheck.code.includes(JSON.stringify(rep.draftedCheck.whyWrong)));
+  assert.ok(rep.draftedCheck.code.includes(JSON.stringify(rep.draftedCheck.fixInstead)));
+  assert.equal(rep.draftedCheck.code.includes("\u2014"), false, "drafted check code must not contain em dashes");
+
+  // Drafted check saves cleanly and is valid runnable ESM JS.
+  const saved = IM.saveProjectCheck(projDir, rep.draftedCheck);
+  assert.ok(existsSync(saved));
+  const syntax = spawnSync(process.execPath, ["--check", saved], { encoding: "utf8" });
+  assert.equal(syntax.status, 0, syntax.stderr);
+
+  // CLI text output includes the drafted check path, target, why wrong and what to do instead.
+  const cliText = cli(["improve", "analyze", "--window", "10"], projDir);
+  assert.equal(cliText.code, 0, cliText.err);
+  assert.match(cliText.out, /Draft check \[project\]: \.bot-herdr\/checks\//);
+  assert.match(cliText.out, /Why wrong:/);
+  assert.match(cliText.out, /Instead:/);
+
+  // bot-herdr repo: target switches to "bot-herdr" and filename points to engine/checks.
+  const bhDir = repo({ "mods/bot-herdr/engine/bh.mjs": "// bh\n" });
+  assert.equal(IM.isBotHerdrRepo(bhDir), true);
+  const b1 = T.newTask(bhDir, { request: "first harness fix", steps: ["one"] });
+  T.recordCheck(bhDir, b1.id, { at: at(), exit: 1, command: "bh check", integrityFindings: [{ rule: "test_sleep_added", detail: "sleep or timer added" }] });
+  const b2 = T.newTask(bhDir, { request: "second harness fix", steps: ["one"] });
+  T.recordCheck(bhDir, b2.id, { at: at(), exit: 1, command: "bh check", integrityFindings: [{ rule: "test_sleep_added", detail: "sleep or timer added" }] });
+
+  const bhRes = IM.analyze(bhDir, { window: 10 });
+  const bhRep = bhRes.findings.find((f) => f.kind === "repeated_mistakes");
+  assert.ok(bhRep, "expected repeated_mistakes finding for bot-herdr repo");
+  assert.equal(bhRep.draftedCheck.target, "bot-herdr");
+  assert.match(bhRep.draftedCheck.filename, /^mods\/bot-herdr\/engine\/checks\/[a-z0-9_]+\.mjs$/);
+  const bhCheckTmp = join(bhDir, ".bot-herdr", "checks", "syntax_probe.mjs");
+  write(bhDir, ".bot-herdr/checks/syntax_probe.mjs", bhRep.draftedCheck.code);
+  const bhSyntax = spawnSync(process.execPath, ["--check", bhCheckTmp], { encoding: "utf8" });
+  assert.equal(bhSyntax.status, 0, bhSyntax.stderr);
+  assert.equal(bhRep.draftedCheck.code.includes("\u2014"), false, "bot-herdr drafted check code must not contain em dashes");
+});
+
+test("draftCheckForMistake emits no em dashes and inspects committed HEAD changes when tree is clean", () => {
+  const drafted = IM.draftCheckForMistake({
+    name: "no_bad_token",
+    pattern: "FORBIDDEN_PATTERN_XYZ",
+    whyWrong: "FORBIDDEN_PATTERN_XYZ breaks invariants.",
+    fixInstead: "Use SAFE_PATTERN instead.",
+  });
+  assert.equal(drafted.code.includes("\u2014"), false);
+
+  // Single-commit repo with clean tree exits 0 cleanly without stderr noise.
+  const single = repo();
+  const singleSaved = IM.saveProjectCheck(single, drafted);
+  git(single, "add", "-A");
+  assert.equal(git(single, "commit", "-q", "--amend", "-m", "init with check").status, 0);
+  const singleRun = spawnSync(process.execPath, [singleSaved], { cwd: single, encoding: "utf8" });
+  assert.equal(singleRun.status, 0, singleRun.stderr);
+
+  // Multi-commit repo: clean committed HEAD catches offending file in HEAD~1..HEAD.
+  const dir = repo();
+  const baseSha = gitOut(dir, "rev-parse", "HEAD");
+  const saved = IM.saveProjectCheck(dir, drafted);
+  write(dir, "src/offending.mjs", "export const bad = 'FORBIDDEN_PATTERN_XYZ';\n");
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "commit offending code").status, 0);
+
+  const cleanHeadRun = spawnSync(process.execPath, [saved], { cwd: dir, encoding: "utf8" });
+  assert.equal(cleanHeadRun.status, 1, "clean HEAD commit with offending code must fail drafted check");
+  assert.match(cleanHeadRun.stderr, /src\/offending\.mjs/);
+  assert.match(cleanHeadRun.stderr, /FORBIDDEN_PATTERN_XYZ breaks invariants/);
+  assert.match(cleanHeadRun.stderr, /Use SAFE_PATTERN instead/);
+
+  // A follow-up clean commit passes default HEAD~1..HEAD, while --base <baseSha> still catches it.
+  write(dir, "src/clean.mjs", "export const ok = true;\n");
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "clean follow-up").status, 0);
+  const followUpRun = spawnSync(process.execPath, [saved], { cwd: dir, encoding: "utf8" });
+  assert.equal(followUpRun.status, 0, followUpRun.stderr);
+  const baseRun = spawnSync(process.execPath, [saved, "--base", baseSha], { cwd: dir, encoding: "utf8" });
+  assert.equal(baseRun.status, 1, "--base <ref> must inspect <ref>..HEAD");
+  assert.match(baseRun.stderr, /src\/offending\.mjs/);
+});
+
 test("cleanup", () => {
   rmSync(tmp, { recursive: true, force: true });
 });

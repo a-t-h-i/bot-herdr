@@ -10,8 +10,8 @@ export const STATUS_CHIPS = ["active", "blocked", "done", "archived"];
 export const BOARD_KINDS = ["all", "contract", "decision", "blocker", "question", "done", "note"];
 export const SETTINGS_GRID_BREAKPOINT = 860;
 export const GOAL_START_PRESETS = [
-  { id: "standard", label: "Start as goal — Standard", hint: "$15 spend cap · relentless verify", maxSpendUsd: 15 },
-  { id: "deep", label: "Start as goal — Deep", hint: "$40 spend cap · extended research", maxSpendUsd: 40 },
+  { id: "standard", label: "Start as goal · Standard", hint: "$15 spend cap · relentless verify", maxSpendUsd: 15 },
+  { id: "deep", label: "Start as goal · Deep", hint: "$40 spend cap · extended research", maxSpendUsd: 40 },
 ];
 
 /** Responsive column count for Settings → General and Settings → Resilience card grids. */
@@ -409,7 +409,7 @@ export function stepEventTone(ev) {
 }
 
 /** The friendly line for a stale `--if-updated` write (an engine `Conflict:` payload says it exactly). */
-const STALE_WRITE = "Task changed elsewhere. Refreshed — please try again.";
+const STALE_WRITE = "Task changed elsewhere. Refreshed; try again.";
 
 /** A JSON payload the failed `bh` call printed (stdout first, then stderr), or null. */
 function jsonPayload(result) {

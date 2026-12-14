@@ -9,7 +9,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { terminals, settings, shared, setShared } from "herdr";
 import { filterWake } from "./live.js";
-import { SIZE, TYPE_SCALE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, HAIR, stateTone, threadTone, clickable, keepPress, reducedMotion } from "./look.js";
+import { SIZE, TYPE_SCALE, SPACE, CONTROL, RADIUS, STATE, MOTION, HIGHLIGHT_MS, HAIR, stateTone, threadTone, clickable, reducedMotion } from "./look.js";
 import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
 import { stateView } from "./switch.js";
@@ -342,9 +342,9 @@ export class WorkPage {
   listColumn(c, narrow) {
     return v_flex().id(`bh-${this.view}-list`).flex_none().when(narrow, (el) => el.flex_1()).when(!narrow, (el) => el.w(LIST_W).border_r(HAIR).border_color(c.edge)).h_full()
       .child(h_flex().flex_none().px(SPACE[4]).pt(SPACE[4]).pb(SPACE[3]).gap(SPACE[2]).items_center()
-        .child(keepPress(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.controlBorder ?? c.edge)
+        .child(h_flex().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).items_center().rounded(SIZE.control).bg(c.fill).border_1().border_color(c.controlBorder ?? c.edge)
           .accessibility_label(this.view === "goals" ? "Search goals" : "Search tasks")
-          .child(Input.new(this.search).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary))))
+          .child(Input.new(this.search).flex_1().min_w(0).h_full().text_size(TYPE_SCALE.body).text_color(c.textPrimary)))
         .child(actionButton(c, `bh-${this.view}-new`, "+", () => this.startNew(), {
           tone: "secondary",
           tooltip: this.view === "goals" ? "New goal: type it in Chat after /goal" : "New task: type it in Chat after /task",
@@ -390,7 +390,7 @@ export class WorkPage {
         .on_click((_e, cx) => this.select(t.id, cx))
         .when(Boolean(hl), (el) => el.child(div().id(`bh-thread-hl-${t.id}`).absolute().inset_0().rounded(RADIUS.control).bg(stateTone(c, "done")).opacity(hl === "on" ? 0.14 : 0).transition("opacity", MOTION.highlight)))
         .child(div().id(`bh-thread-title-${t.id}`).truncate().text_size(TYPE_SCALE.body).font_medium().text_color(threadTone(c, t.state)).opacity(pulsing ? 0.35 : 1).transition("opacity", MOTION.arrive).child(t.title))
-        .child(div().id(`bh-row-meta-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t))),
+        .child(div().id(`bh-row-summary-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t))),
       c,
       `bh-thread-row-${t.id}`,
       { fill: c.hover },

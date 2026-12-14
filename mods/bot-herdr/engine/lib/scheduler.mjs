@@ -5,11 +5,12 @@
 // Goals wait for (git-push, issue-new; bh check and bh ship write test-fail) and prunes them after
 // seven days. A Windows-safe lock (DATA/wake.lock) keeps a second instance from starting.
 
-import { readdirSync, rmSync } from "node:fs";
+import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { BH, DATA, exists, now, readJson, sh, store, withLock, writeJson } from "./core.mjs";
 import * as Q from "./ask.mjs";
 import * as GH from "./github.mjs";
+import * as K from "./knowledge.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { liveTerminals, parseHcAddress, probeTerminals } from "./thread.mjs";
@@ -20,6 +21,9 @@ import * as WT from "./workthread.mjs";
 export const WAKE_LOCK_STALE_MS = 120000;
 export const TICK_MS = 30000;
 export const EVENT_RETENTION_MS = 7 * 86400000;
+export const WEEKLY_MAINTENANCE_MS = 7 * 86400000;
+export const STALE_FACT_DAYS = 90;
+export const DATA_PRUNE_DAYS = 30;
 export const GIT_PUSH_EVERY_MS = 10 * 60000;
 export const ISSUES_EVERY_MS = 15 * 60000;
 export const WAKE_NAME = "bh-wake";
@@ -132,6 +136,49 @@ export function pruneEvents(root, { nowMs = Date.now() } = {}) {
 
 const readPollState = (root) => readJson(stateFile(root), {}) ?? {};
 const savePollState = (root, patch) => withLock(stateFile(root), () => writeJson(stateFile(root), { ...readPollState(root), ...patch }));
+
+function pruneOldFiles(dir, cutoffMs) {
+  if (!exists(dir)) return [];
+  const pruned = [];
+  let entries = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const file = join(dir, entry.name);
+    try {
+      if (statSync(file).mtimeMs < cutoffMs) {
+        rmSync(file, { force: true });
+        pruned.push(file);
+      }
+    } catch {}
+  }
+  return pruned;
+}
+
+/** Weekly maintenance: fold knowledge + flag >90d Facts, and prune >30d regular files in DATA/briefs and DATA/sessions. */
+export function runWeeklyMaintenance(root, { nowMs = Date.now(), dataDir = DATA, intervalMs = WEEKLY_MAINTENANCE_MS, staleFactDays = STALE_FACT_DAYS, pruneDays = DATA_PRUNE_DAYS } = {}) {
+  const st = readPollState(root);
+  if (st.weeklyMaintenanceAt && nowMs - st.weeklyMaintenanceAt < intervalMs) {
+    return { skipped: true, folded: [], flaggedStaleFacts: 0, prunedFiles: [] };
+  }
+  const folded = K.foldAll(root, { flagOlderThanDays: staleFactDays, nowMs });
+  const cutoffMs = nowMs - pruneDays * 86400000;
+  const prunedFiles = [
+    ...pruneOldFiles(join(dataDir, "briefs"), cutoffMs),
+    ...pruneOldFiles(join(dataDir, "sessions"), cutoffMs),
+  ];
+  savePollState(root, { weeklyMaintenanceAt: nowMs });
+  return {
+    skipped: false,
+    folded,
+    flaggedStaleFacts: folded.reduce((n, r) => n + (r.flaggedStaleFacts ?? 0), 0),
+    prunedFiles,
+  };
+}
 
 function remoteOf(root, git) {
   const names = String(git(root, ["remote"]).out ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
@@ -305,6 +352,12 @@ async function tickProject(root, opts, report) {
   report.reaped.push(...reapDeadLeads(root, { hc: opts.hc, terminals: opts.terminals }));
   if (opts.polls) await pollEvents(root, opts, report);
   pruneEvents(root, { nowMs: opts.nowMs });
+  try {
+    const maint = runWeeklyMaintenance(root, { nowMs: opts.nowMs, dataDir: opts.dataDir ?? DATA });
+    if (!maint.skipped) report.maintenance.push({ root, ...maint });
+  } catch (e) {
+    report.errors.push({ root, error: `maintenance: ${e.message}` });
+  }
   const retries = fireDueQuotaRetries(root, { nowMs: opts.nowMs, hc: opts.hc, openQuestions: opts.questions });
   report.quotaRetries.push(...retries.fired);
   report.errors.push(...retries.errors);
@@ -325,14 +378,14 @@ async function tickProject(root, opts, report) {
  * `fetchIssues`, `detectRepo` and `openQuestions` stand in for the real ones in tests; `polls: false`
  * skips the git-push and issue pollers.
  */
-export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true } = {}) {
-  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], quotaRetries: [], events: [], errors: [] };
+export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true, dataDir = DATA } = {}) {
+  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], quotaRetries: [], events: [], maintenance: [], errors: [] };
   const probe = probeTerminals(hc);
   if (!probe.ok) {
     report.errors.push({ root: null, error: `hc ls failed (lead status unknown): ${probe.error}` });
     return report;
   }
-  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, terminals: probe.terminals, questions: openQuestions ?? Q.openQuestions() };
+  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, dataDir, terminals: probe.terminals, questions: openQuestions ?? Q.openQuestions() };
   for (const { root } of projects ?? WT.registeredProjects()) {
     if (!exists(store(root, "tasks"))) continue;
     try {

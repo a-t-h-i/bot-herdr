@@ -86,7 +86,28 @@ const TASK_DETAIL = {
   updated: TASK_ONE.updated,
   archived: false,
   steps: [
-    { n: 1, title: "Audit tooling (bh ui-audit)", agent: "dev-m1", status: "active", workedMs: 3120000, note: "", events: [] },
+    {
+      n: 1,
+      title: "Audit tooling (bh ui-audit)",
+      agent: "dev-m1",
+      status: "active",
+      workedMs: 3120000,
+      note: "",
+      events: [
+        { at: NOW, kind: "board", detail: "flag", from: "QA", text: "Check before/after contrast on narrow panes." },
+        {
+          at: NOW,
+          kind: "board",
+          detail: "done",
+          from: "Design",
+          text: "Header tightened.",
+          images: [
+            { image: "mods/bot-herdr/preview.png", label: "Before" },
+            { image: "mods/bot-herdr/preview.png", label: "After" },
+          ],
+        },
+      ],
+    },
     { n: 2, title: "Tokens and state language", agent: null, status: "todo", workedMs: 0, note: "", events: [] },
   ],
   triage: null,
@@ -110,6 +131,7 @@ const TASK_DETAIL = {
     { n: 1, at: NOW, kind: "contract", from: "Orchestrator", to: "dev-m1", step: 1, text: BOARD_CONTRACT },
     { n: 2, at: NOW, kind: "question", from: "Dev", to: "Orchestrator", step: 1, text: "Which selection style should the filter chips use?" },
     { n: 3, at: NOW, kind: "done", from: "Design", to: null, step: 1, text: "Token map agreed." },
+    { n: 4, at: NOW, kind: "flag", from: "QA", to: "Orchestrator", step: 1, text: "Check before/after contrast on narrow panes." },
   ],
   cwd: "/tmp/bot-herdr",
 };
@@ -199,7 +221,7 @@ const METRICS = {
   window: "today",
   from: "2026-11-20T22:00:00.000Z",
   to: NOW,
-  totals: { timeMs: 3600000, turns: 42, tokens: { input: 1200000, output: 400000, cacheRead: 8000000, cacheWrite: 120000 }, costUsd: 2.31, tasks: 2, steps: 3, estimated: { tokens: true, cost: false } },
+  totals: { timeMs: 3600000, turns: 42, tokens: { input: 1200000, output: 400000, cacheRead: 8000000, cacheWrite: 120000 }, costUsd: 2.31, tasks: 2, steps: 3, costPerCompletedTask: 1.15, cacheReadPerCompletedTask: 4000000, perCompletedTask: { completed: 2, costUsd: 1.15, cacheRead: 4000000 }, estimated: { tokens: true, cost: false } },
   agents: [
     { id: "orchestrator", name: "Orchestrator", role: "orchestrator", harness: "claude", models: ["claude-opus-5-5"], timeMs: 1800000, turns: 21, tokens: { input: 600000, output: 200000, cacheRead: 4000000, cacheWrite: 60000 }, costUsd: 1.31, tasks: 1, steps: 2, estimated: { tokens: true, cost: false }, daily: [{ day: "2026-11-21", timeMs: 1800000, turns: 21 }] },
     { id: "dev", name: "Dev", role: "dev", harness: "gemini", models: ["gemini-3-pro"], timeMs: 1200000, turns: 14, tokens: { input: 400000, output: 130000, cacheRead: 2600000, cacheWrite: 40000 }, costUsd: 0.71, tasks: 1, steps: 1, estimated: { tokens: true, cost: true }, daily: [{ day: "2026-11-21", timeMs: 1200000, turns: 14 }] },
@@ -276,11 +298,24 @@ const THREAD_SHOW = {
   plan: { id: PLAN.id, title: PLAN.title, status: "task", round: 2, task: TASK_ONE.id, markdown: PLAN.markdown },
   steps: { done: 2, total: 6, items: [{ n: 1, title: "Audit tooling (bh ui-audit)", status: "active", agent: "dev-m1", report: null }] },
   conversation: {
-    total: 3,
+    total: 5,
     entries: [
       { at: "2026-11-21T18:30:00.000Z", kind: "board", boardKind: "contract", from: "Orchestrator", to: "dev-m1", text: BOARD_CONTRACT, ref: "#1" },
       { at: "2026-11-21T19:00:00.000Z", kind: "comment", from: "You", text: "Keep the chips quiet: underline, no fill.", ref: "c3" },
       { at: "2026-11-21T19:40:00.000Z", kind: "reply", from: "dev-m1", text: "The audit renders every page now.\nNext: the Fix-table counters." },
+      { at: "2026-11-21T19:50:00.000Z", kind: "board", boardKind: "flag", from: "QA", to: "Orchestrator", text: "Check before/after contrast on narrow panes.", ref: "#4" },
+      {
+        at: "2026-11-21T19:55:00.000Z",
+        kind: "board",
+        boardKind: "done",
+        from: "Design",
+        text: "Header tightened.",
+        ref: "#5",
+        images: [
+          { image: "mods/bot-herdr/preview.png", label: "Before" },
+          { image: "mods/bot-herdr/preview.png", label: "After" },
+        ],
+      },
     ],
   },
   changes: {
@@ -449,44 +484,41 @@ const SEEDS = {
   page.failed = false;`,
   "thread-conversation": `page.data = DATA.threads;
   page.failed = false;
-  page.opened = DATA.threadShow.id;
-  page.sub = "conversation";
-  page.detail = DATA.threadShow;
-  page.detailId = DATA.threadShow.id;
-  page.progress = DATA.goalProgress;
-  page.work.taskDetail = DATA.detail;
-  page.work.taskDetailId = DATA.threadShow.id;
-  page.approvals = DATA.approvals.approvals.filter((a) => a.task === DATA.threadShow.id);`,
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "conversation";
+  page.pane.detail = DATA.threadShow;
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;
+  page.pane.approvals = DATA.approvals.approvals.filter((a) => a.task === DATA.threadShow.id);`,
   "thread-plan": `page.data = DATA.threads;
   page.failed = false;
-  page.opened = DATA.threadShow.id;
-  page.sub = "plan";
-  page.detail = DATA.threadShow;
-  page.detailId = DATA.threadShow.id;
-  page.progress = DATA.goalProgress;
-  page.work.taskDetail = DATA.detail;
-  page.work.taskDetailId = DATA.threadShow.id;`,
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "plan";
+  page.pane.detail = { ...DATA.threadShow, stage: "planning" };
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;`,
   "thread-steps": `page.data = DATA.threads;
   page.failed = false;
-  page.opened = DATA.threadShow.id;
-  page.sub = "steps";
-  page.detail = DATA.threadShow;
-  page.detailId = DATA.threadShow.id;
-  page.progress = DATA.goalProgress;
-  page.work.taskDetail = DATA.detail;
-  page.work.taskDetailId = DATA.threadShow.id;`,
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "steps";
+  page.pane.detail = DATA.threadShow;
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;
+  page.pane.expandedSteps = new Set([1]);`,
   "thread-changes": `page.data = DATA.threads;
   page.failed = false;
-  page.opened = DATA.threadShow.id;
-  page.sub = "changes";
-  page.detail = DATA.threadShow;
-  page.detailId = DATA.threadShow.id;
-  page.progress = DATA.goalProgress;
-  page.work.taskDetail = DATA.detail;
-  page.work.taskDetailId = DATA.threadShow.id;
-  page.reviewComments = DATA.reviewComments.comments;
-  page.expandedDiffs = new Set([Object.keys(DATA.reviewDiffs)[0]]);
-  page.diffs = new Map([[Object.keys(DATA.reviewDiffs)[0], diffModel(DATA.reviewDiffs[Object.keys(DATA.reviewDiffs)[0]])]]);`,
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "changes";
+  page.pane.detail = DATA.threadShow;
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;
+  page.pane.reviewComments = DATA.reviewComments.comments;
+  page.pane.expandedDiffs = new Set([Object.keys(DATA.reviewDiffs)[0]]);
+  page.pane.diffs = new Map([[Object.keys(DATA.reviewDiffs)[0], diffModel(DATA.reviewDiffs[Object.keys(DATA.reviewDiffs)[0]])]]);`,
   peek: `page.data = DATA.threads;
   page.failed = false;
   page.pick = 1;

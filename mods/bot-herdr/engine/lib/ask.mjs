@@ -18,8 +18,8 @@ const OPTION = /^\s*[-*]\s+(.+?)\s*$/;
 /**
  * Questions written the planner's way:
  *   1. [DEV] The question?
- *      - Short label — what choosing it means
- *      - Another (Recommended) — what it means
+ *      - Short label - what choosing it means
+ *      - Another (Recommended) - what it means
  *        ```mockup
  *        <style>…</style><div>…</div>
  *        ```
@@ -62,7 +62,7 @@ function addQuestion(s, qm) {
 
 function addOption(s, text) {
   const [label, ...meaning] = text.split(/\s+[—–-]{1,2}\s+/);
-  s.opt = { label: label.replace(/\s*\(Recommended\)\s*/i, "").trim(), meaning: meaning.join(" — ").trim(), recommended: /\(Recommended\)/i.test(label), mockup: null };
+  s.opt = { label: label.replace(/\s*\(Recommended\)\s*/i, "").trim(), meaning: meaning.join(" - ").trim(), recommended: /\(Recommended\)/i.test(label), mockup: null };
   s.q.options.push(s.opt);
 }
 
@@ -96,7 +96,7 @@ function writeMockup(id, qi, oi, o) {
 }
 
 export function ask({ title, intro = "", questions, from, fromName = null, cwd = null, plan = null, thread = null }) {
-  if (!questions.length) throw new Error("No questions found. Number each question (1. …) and list its options under it (- Label — meaning).");
+  if (!questions.length) throw new Error("No questions found. Number each question (1. …) and list its options under it (- Label - meaning).");
   const id = newId("q");
   questions.forEach((q, qi) => q.options.forEach((o, oi) => {
     if (o.mockup) writeMockup(id, qi, oi, o);
@@ -173,7 +173,7 @@ export function answersText(q) {
     const a = q.answers?.[i] ?? {};
     const picked = [...(a.picks ?? [])].join(", ");
     const typed = (a.text ?? "").trim();
-    const what = [picked, typed].filter(Boolean).join(" — ") || "(left for you to decide: pick the best option and say which)";
+    const what = [picked, typed].filter(Boolean).join(" - ") || "(left for you to decide: pick the best option and say which)";
     lines.push(`${i + 1}. ${x.seat ? `[${x.seat}] ` : ""}${x.text}\n   → ${what}`);
   });
   return lines.join("\n");

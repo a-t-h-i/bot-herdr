@@ -211,3 +211,22 @@ test("Section 2.9: git isolation defaults to a worktree; an explicit off, --no-g
     else writeFileSync(cfg, before);
   }
 });
+
+test("bh task commit refuses Co-authored-by trailers (case-insensitive) without committing", () => {
+  const dir = repo();
+  const task = JSON.parse(run(["task", "new", "Trailer guard", "--worktree", "--json"], dir, { BH_ROLE: "", BH_THREAD: "", BH_TASK: "" }).out);
+  const wt = task.git.path;
+  const beforeHead = rev(wt);
+  writeFileSync(join(wt, "src", "a.mjs"), "export const a = 42;\n");
+
+  for (const trailer of ["Co-authored-by: Bot <bot@example.com>", "co-authored-by: Bot <bot@example.com>", "CO-AUTHORED-BY: Bot <bot@example.com>"]) {
+    const r = run(
+      ["task", "commit", task.id, "-m", `Update a\n\n${trailer}`],
+      wt,
+      { BH_ROLE: "sub", BH_THREAD: task.id }
+    );
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /Co-authored-by trailers are disallowed/);
+    assert.equal(rev(wt), beforeHead, "HEAD must not move when commit is refused");
+  }
+});

@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ writeFileSync(join(DATA, "config.json"), JSON.stringify({ agents: { access: "sta
 const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.url));
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const SCH = await lib("lib/scheduler.mjs");
+const K = await lib("lib/knowledge.mjs");
 const QR = await lib("lib/quota-retry.mjs");
 const SHIP = await lib("lib/ship.mjs");
 const T = await lib("lib/tasks.mjs");
@@ -367,4 +368,66 @@ test("quota-reset auto-retry via scheduler.tick: fires once from handover, delet
   const second = await tick(dir, afterHc.hc, T0 + 6 * MIN + 30_000, { openQuestions: [{ id: "q1", thread: breakerGoal.id }] });
   assert.equal(second.quotaRetries.length, 0);
   assert.equal(afterHc.runs().length, 0);
+});
+
+test("runWeeklyMaintenance: folds & flags >90d Facts, prunes >30d briefs/sessions keeping fresh files, and throttles to 7 days", () => {
+  const dir = project();
+  const dataDir = mkdtempSync(join(tmp, "maint-data-"));
+  const briefsDir = join(dataDir, "briefs");
+  const sessionsDir = join(dataDir, "sessions");
+  const subDir = join(sessionsDir, "compact-pending");
+  mkdirSync(briefsDir, { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+
+  const oldBrief = join(briefsDir, "old.txt");
+  const freshBrief = join(briefsDir, "fresh.txt");
+  const oldSession = join(sessionsDir, "old.json");
+  const freshSession = join(sessionsDir, "fresh.json");
+  const nestedFile = join(subDir, "marker.json");
+  for (const f of [oldBrief, freshBrief, oldSession, freshSession, nestedFile]) writeFileSync(f, "x");
+
+  const nowMs = Date.parse("2026-12-14T00:00:00Z");
+  const oldDate = new Date(nowMs - 31 * 86400000);
+  const freshDate = new Date(nowMs - 5 * 86400000);
+  utimesSync(oldBrief, oldDate, oldDate);
+  utimesSync(oldSession, oldDate, oldDate);
+  utimesSync(nestedFile, oldDate, oldDate);
+  utimesSync(freshBrief, freshDate, freshDate);
+  utimesSync(freshSession, freshDate, freshDate);
+
+  K.write(dir, "dev", [
+    "# dev: what I know",
+    "",
+    "## Facts",
+    "- Duplicate entry (source: a.mjs) [2026-12-01]",
+    "- Duplicate entry (source: a.mjs) [2026-12-01]",
+    "- Ancient fact (source: b.mjs) [2026-01-01]",
+    "- Recent fact (source: c.mjs) [2026-12-01]",
+    "",
+  ].join("\n"));
+
+  const first = SCH.runWeeklyMaintenance(dir, { nowMs, dataDir });
+  assert.equal(first.skipped, false);
+  assert.equal(first.flaggedStaleFacts, 1);
+  assert.deepEqual(first.prunedFiles.sort(), [oldBrief, oldSession].sort());
+  assert.equal(existsSync(oldBrief), false);
+  assert.equal(existsSync(oldSession), false);
+  assert.equal(existsSync(freshBrief), true);
+  assert.equal(existsSync(freshSession), true);
+  assert.equal(existsSync(nestedFile), true, "subdirectories are never pruned");
+
+  const md = K.read(dir, "dev");
+  assert.equal((md.match(/Duplicate entry/g) ?? []).length, 1);
+  assert.match(md, /Ancient fact \(source: b\.mjs\) \[2026-01-01\] \[stale >90d\]/);
+  assert.match(md, /Recent fact \(source: c\.mjs\) \[2026-12-01\]$/m);
+
+  // Within 7 days: throttled / skipped.
+  const withinWeek = SCH.runWeeklyMaintenance(dir, { nowMs: nowMs + 6 * 86400000, dataDir });
+  assert.equal(withinWeek.skipped, true);
+  assert.equal(withinWeek.flaggedStaleFacts, 0);
+  assert.deepEqual(withinWeek.prunedFiles, []);
+
+  // After 7 days: runs again.
+  const nextWeek = SCH.runWeeklyMaintenance(dir, { nowMs: nowMs + 7 * 86400000, dataDir });
+  assert.equal(nextWeek.skipped, false);
 });

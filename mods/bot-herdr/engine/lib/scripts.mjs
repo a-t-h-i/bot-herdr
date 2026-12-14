@@ -6,10 +6,11 @@
 // Each script's first lines say what it is for and how to run it:
 //   // purpose: …        (or # purpose: …)
 //   // usage: …
+//   // sample: …
 
 import { spawnSync } from "node:child_process";
-import { rmSync, statSync } from "node:fs";
-import { basename, extname, join, relative, sep } from "node:path";
+import { existsSync, rmSync, statSync } from "node:fs";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { ENGINE, appendJsonl, listDir, now, readJsonl, readText, store, withLock, writeText } from "./core.mjs";
 import { PROTECTED_BUILTIN_SCRIPTS } from "./resilience.mjs";
 
@@ -19,7 +20,23 @@ export const RUNNERS = { ".mjs": ["node"], ".js": ["node"], ".cjs": ["node"], ".
 function header(path) {
   const head = readText(path).split("\n").slice(0, 12).join("\n");
   const field = (k) => new RegExp(`^\\s*(?://|#)\\s*${k}:\\s*(.+)$`, "im").exec(head)?.[1]?.trim() ?? "";
-  return { purpose: field("purpose"), usage: field("usage") };
+  return { purpose: field("purpose"), usage: field("usage"), sample: field("sample") };
+}
+
+/** Splits a whitespace-delimited `sample:` header string into argv tokens, honoring simple quotes. */
+export function splitSampleArgs(sample) {
+  const text = String(sample ?? "").trim();
+  if (!text) return [];
+  const tokens = text.match(/(?:[^\s"']+|"(?:\\.|[^"])*"|'[^']*')+/g) ?? [];
+  return tokens.map((t) => t.replace(/"((?:\\.|[^"])*)"|'([^']*)'/g, (_, d, s) => (d !== undefined ? d.replace(/\\(["\\])/g, "$1") : s)));
+}
+
+function resolveRunner(ext) {
+  const base = RUNNERS[ext];
+  if (!base) throw new Error(`Scripts can be: ${Object.keys(RUNNERS).join(" ")}.`);
+  const runner = [...base];
+  if (process.platform === "win32" && runner[0] === "python3") runner[0] = "python";
+  return runner;
 }
 
 const nameOf = (file) => basename(file, extname(file));
@@ -64,8 +81,7 @@ export function scriptUsage(root) {
 /** Runs a script in the project. Returns the exit code, or `{ code, out, err }` when `capture` is asked. */
 export function run(root, name, args = [], { capture = false, task = null } = {}) {
   const s = find(root, name);
-  const runner = [...RUNNERS[extname(s.file)]];
-  if (process.platform === "win32" && runner[0] === "python3") runner[0] = "python";
+  const runner = resolveRunner(extname(s.file));
   const started = Date.now();
   if (capture) {
     const r = spawnSync(runner[0], [...runner.slice(1), s.file, ...args], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -79,15 +95,38 @@ export function run(root, name, args = [], { capture = false, task = null } = {}
   return code;
 }
 
+/** Runs a candidate script once on its `sample:` args (or `--help`) before saving; throws on crash, non-zero exit, or timeout. */
+export function smokeTestScript(root, from, ext, { sample = "", timeoutMs = 15000 } = {}) {
+  const runner = resolveRunner(ext);
+  const argv = sample && sample.trim() ? splitSampleArgs(sample) : ["--help"];
+  const scriptPath = existsSync(from) ? resolve(from) : resolve(root, from);
+  const r = spawnSync(runner[0], [...runner.slice(1), scriptPath, ...argv], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (r.error || r.signal || r.status !== 0) {
+    const combined = `${r.stderr ?? ""}\n${r.stdout ?? ""}`.trim();
+    const detail = (combined || r.error?.message || "").slice(-400);
+    const status = r.signal ? `signal ${r.signal}` : `exit ${r.status ?? 1}`;
+    throw new Error(`Script smoke test failed (${argv.join(" ")}, ${status}): ${detail || "script exited non-zero"}. Fix the script before saving.`);
+  }
+  return { ok: true, args: argv, out: r.stdout ?? "", err: r.stderr ?? "" };
+}
+
 /** Saves a script into the project (snake_case name, its language's extension). The one before goes to archive/. */
 export function save(root, from, name = null) {
   const ext = extname(from);
   if (!RUNNERS[ext]) throw new Error(`Scripts can be: ${Object.keys(RUNNERS).join(" ")}.`);
   const base = (name ? nameOf(name) : nameOf(from)).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
   if (PROTECTED_BUILTIN_SCRIPTS.has(base)) throw new Error(`${base} is a built-in check script: a project script may not replace it. Give this one another name.`);
+  const meta = header(from);
+  if (!meta.purpose) throw new Error(`Start the script with a "purpose:" comment line (and "usage:") so the others know what it does.`);
+  smokeTestScript(root, from, ext, { sample: meta.sample });
   const target = join(store(root, "scripts"), `${base}${ext}`);
   const text = readText(from);
-  if (!header(from).purpose) throw new Error(`Start the script with a "purpose:" comment line (and "usage:") so the others know what it does.`);
   const before = readText(target, null);
   if (before !== null && before !== text) writeText(join(store(root, "scripts"), "archive", `${base}-${now().replace(/[:.]/g, "-")}${ext}`), before);
   writeText(target, text);

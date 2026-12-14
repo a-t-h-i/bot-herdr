@@ -32,7 +32,7 @@ stdin so no file lands in the worktree:
     ## Objective
     One or two sentences: the outcome of this step.
     ## Context refs
-    - path/to/file.mjs:120 — the function to change
+    - path/to/file.mjs:120 - the function to change
     ## Write scope
     - path/to/file.mjs
     - test/file.test.mjs

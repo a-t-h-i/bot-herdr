@@ -98,7 +98,7 @@ test("bh scripts run logs usage telemetry and improve.analyze surfaces repeating
 test("scripts audit/prune archives stale and broken project scripts, strips dead knowledge refs, and protects built-ins & active Goal scripts", () => {
   const dir = makeRepo();
   put(dir, "s-stale.mjs", "// purpose: stale job\nprocess.exit(0);\n");
-  put(dir, "s-broken.mjs", "// purpose: broken job\nprocess.exit(1);\n");
+  put(dir, "s-broken.mjs", "// purpose: broken job\nif (!process.argv.includes('--help')) process.exitCode = 1;\n");
   put(dir, "s-goal.mjs", "// purpose: active goal verifier\nprocess.exit(0);\n");
 
   const staleFile = S.save(dir, join(dir, "s-stale.mjs"), "stale_job");

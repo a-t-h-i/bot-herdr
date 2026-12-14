@@ -8,8 +8,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { argvOf, effortsOf, roleOf, roster, slug, withPrompt } from "../roster.js";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { argvOf, effortsOf, findAgent, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
 import * as P from "./lib/plans.mjs";
@@ -19,6 +19,7 @@ import * as Q from "./lib/ask.mjs";
 import * as L from "./lib/learn.mjs";
 import * as team from "./lib/team.mjs";
 import * as MX from "./lib/metrics.mjs";
+import * as M from "./lib/media.mjs";
 import { listHarnesses, listTools } from "./lib/tools.mjs";
 import * as W from "./lib/workspace.mjs";
 import * as RZ from "./lib/resilience.mjs";
@@ -61,9 +62,9 @@ Tasks
                                   with ## What changed and ## How it was checked, a clean tree; then queued for bh ship
   bh task new … [--lead|--no-lead] [--since-turn N]   start the task's own lead (Sub-Orchestrator) from a kickoff handover
   bh task wake <id> [--message "<text>"]   (also bh goal wake, bh thread wake) message the thread's lead, or restart it from a handover
-  bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B]
+  bh board post <task> contract|decision|blocker|question|done|note|rejected "<text>" [--from A] [--to B] [--image <path>]… [--image-label <text>]…
   bh board read <task> [--kinds a,b] [--since N]
-  bh report <task> [--step N] --file <path> "<summary>"   record a report on the task (the board entry is the record)
+  bh report <task> [--step N] --file <path> [--image <path>]… [--after-image <path>] "<summary>"   record a report on the task (the board entry is the record)
   bh gate <task> --verdict PASS|CHANGES_REQUIRED [--round N] [--milestone <n>] --file <report> "<summary>"   record the QA gate's verdict
   bh inbox [--task T] [--peek]    reports addressed to me that I have not seen yet
   bh usage [--task T] [--since ISO date]   tokens, cost and minutes per agent and model
@@ -137,7 +138,7 @@ GitHub issues (autonomous intake, triage/decline, bundling, screenshot proof & P
 Knowledge (one file per agent)
   bh knowledge [<agent>]          bh knowledge list       bh knowledge search "<words>"
   bh knowledge ask "<question>"   ask Scout about the project's knowledge and code
-  bh knowledge add <agent> "<fact>" [--section Facts|Standards|Decisions|History]
+  bh knowledge add <agent> "<fact>" [--section Facts|Standards|Decisions|History] [--source <src>]
   bh knowledge note <agent> "<entry words>" "<note>"      bh knowledge write <agent> --file F
   bh knowledge inbox [--task T]   the Knowledge Proposals bullets of a task's reports that are not recorded yet
 
@@ -274,6 +275,12 @@ function analyzeText(a) {
   for (const f of a.findings) {
     lines.push(`\n[${f.severity}] ${f.kind} (${f.count}): ${f.summary}`, `  → ${f.recommendation}`);
     for (const line of f.evidence) lines.push(`  · ${line}`);
+    const drafted = Array.isArray(f.draftedChecks) && f.draftedChecks.length ? f.draftedChecks : f.draftedCheck ? [f.draftedCheck] : [];
+    for (const dc of drafted) {
+      lines.push(`  ✎ Draft check [${dc.target}]: ${dc.filename}`);
+      lines.push(`    Why wrong: ${dc.whyWrong}`);
+      lines.push(`    Instead: ${dc.fixInstead}`);
+    }
   }
   return lines.join("\n");
 }
@@ -1015,9 +1022,47 @@ function timed(run) {
   return [value, Date.now() - t0];
 }
 
+/** Runs project-specific checks in `<cwd>/.bot-herdr/checks/` without leaking outside `cwd`. */
+function runProjectChecks(cwd, { timeoutMs = 60000 } = {}) {
+  const t0 = Date.now();
+  const dir = join(cwd, ".bot-herdr", "checks");
+  const files = listDir(dir)
+    .filter((d) => d.isFile() && S.RUNNERS[extname(d.name)])
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const env = testEnv(process.env, { FORCE_COLOR: "0" });
+  const checks = files.map((d) => {
+    const ext = extname(d.name);
+    const runner = [...S.RUNNERS[ext]];
+    if (process.platform === "win32" && runner[0] === "python3") runner[0] = "python";
+    const exe = runner[0] === "node" ? process.execPath : runner[0];
+    const fullPath = join(dir, d.name);
+    const start = Date.now();
+    const r = spawnSync(exe, [...runner.slice(1), fullPath], { cwd, encoding: "utf8", timeout: timeoutMs, windowsHide: true, env });
+    const timedOut = Boolean(r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM" || r.signal === "SIGKILL");
+    const exit = timedOut ? 124 : r.error ? 1 : (r.status ?? 1);
+    const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error && !timedOut ? `\n${r.error.message}` : ""}`.trim();
+    return { name: d.name.slice(0, -ext.length), file: `.bot-herdr/checks/${d.name}`, exit, timedOut, ms: Date.now() - start, out };
+  });
+  const failed = checks.filter((c) => c.exit !== 0).length;
+  const timedOut = checks.some((c) => c.timedOut);
+  return { checks, ran: checks.length, failed, timedOut, timeoutSec: timedOut ? Math.round(timeoutMs / 1000) : null, totalMs: Date.now() - t0 };
+}
+
+/** Human-readable report for `.bot-herdr/checks/` results. */
+function projectChecksReport(checks) {
+  if (!checks?.length) return "";
+  const lines = ["## Project checks (.bot-herdr/checks)"];
+  for (const c of checks) {
+    const state = c.timedOut ? "TIMEOUT" : c.exit === 0 ? "PASS" : `FAIL (exit ${c.exit})`;
+    lines.push(`- ${c.name} (${c.file}): ${state} (${c.ms}ms)`);
+    if (c.out) lines.push(c.out);
+  }
+  return lines.join("\n");
+}
+
 /** Which stage ran out of time, if any: { timedOut, timeoutSec }. */
-function timeoutOf(lint, targeted, full, command) {
-  const hit = [lint, command ? null : targeted, full].find((part) => part?.timedOut);
+function timeoutOf(lint, targeted, full, command, proj) {
+  const hit = [lint, command ? null : targeted, full, proj].find((part) => part?.timedOut);
   return { timedOut: Boolean(hit), timeoutSec: hit ? (hit.timeoutSec ?? null) : null };
 }
 
@@ -1034,15 +1079,16 @@ function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefin
   const [targeted, targetedMs] = command ? [planned, 0] : timed(() => scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--timeout", String(targetedSec)], { capture: true })));
   const suiteMs = suiteTimeoutMs ?? (wantFull ? FULL_SUITE_TIMEOUT_MS : undefined);
   const [full, fullMs] = command ? timed(() => runSuite(cwd, command, { timeoutMs: suiteMs })) : [null, 0];
+  const proj = runProjectChecks(cwd, suiteTimeoutMs ? { timeoutMs: Math.min(60000, suiteTimeoutMs) } : undefined);
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
-  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0) };
-  const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran);
-  const codes = [lint.code, full?.code, command ? undefined : targeted.code].filter((code) => code !== undefined);
-  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command);
+  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0), ...(proj.ran > 0 ? { projectChecks: proj.ran } : {}) };
+  const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran) || proj.ran > 0;
+  const codes = [lint.code, full?.code, command ? undefined : targeted.code, ...proj.checks.map((c) => c.exit)].filter((code) => code !== undefined);
+  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command, proj);
   const exit = timedOut ? 124 : !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0;
-  const durations = { lintMs, targetedMs, fullMs, integrityMs: 0, totalMs: Date.now() - t0 };
+  const durations = { lintMs, targetedMs, fullMs, projectChecksMs: proj.totalMs, integrityMs: 0, totalMs: Date.now() - t0 };
   const outcome = timedOut ? "unknown" : exit === 0 ? "pass" : "fail";
-  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
+  return { cwd, lint, targeted, full, projectChecks: proj.checks, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
 }
 
 /** The lint and targeted-test reports, printed whole when the check is not red. */
@@ -1077,15 +1123,19 @@ function ratchetOf(earlier, receipt) {
 }
 
 /** What ran, in one line before the verdict. */
-const ranLine = (ran, full) => `Ran: ${ran.lint} lint, ${ran.typecheck} typecheck, ${ran.tests} tests (${full ? "full suite" : "targeted"})`;
+const ranLine = (ran, full) => `Ran: ${ran.lint} lint, ${ran.typecheck} typecheck, ${ran.tests} tests (${full ? "full suite" : "targeted"})${ran.projectChecks ? `, ${ran.projectChecks} project check${ran.projectChecks === 1 ? "" : "s"}` : ""}`;
 
 /** The verdict in its own words: what ran, how many passed, failed and skipped, and what is set up. */
-function verdictLine(exit, ran, counts, lint) {
+function verdictLine(exit, ran, counts, lint, projectChecks = []) {
   const parts = [`${counts.pass} tests pass`];
   if (counts.fail) parts.push(`${counts.fail} failed`);
   if (counts.skipped) parts.push(`${counts.skipped} skipped`);
   const kinds = [ran.lint ? "lint" : "", ran.typecheck ? "typecheck" : ""].filter(Boolean);
   if (kinds.length) parts.push(`${kinds.join(" and ")} ${lint.code === 0 ? (kinds.length > 1 ? "pass" : "passes") : kinds.length > 1 ? "fail" : "fails"}`);
+  if (projectChecks.length) {
+    const bad = projectChecks.filter((c) => c.exit !== 0).length;
+    parts.push(bad ? `${bad}/${projectChecks.length} project checks fail` : `${projectChecks.length} project check${projectChecks.length === 1 ? "" : "s"} pass`);
+  }
   return `${exit === 0 ? "PASS" : "FAIL"}: ${parts.join(", ")}${kinds.length ? "" : "; no lint or typecheck is set up"}`;
 }
 
@@ -1399,9 +1449,23 @@ function stageThread(cwd) {
   return git(cwd, ["diff", "--cached", "--name-only", "-z"]).out.split("\0").filter(Boolean);
 }
 
+const CO_AUTHORED_BY = /^\s*co-authored-by\s*:/im;
+
+function resolveKnowledgeAgent(from) {
+  const raw = String(from ?? "").trim();
+  if (!raw) return "dev";
+  const prefix = raw.split("-")[0] || raw;
+  const agents = team.team().agents;
+  const match = findAgent(agents, raw) ?? findAgent(agents, prefix);
+  return match ? team.knowledgeName(match) : slug(prefix) || "dev";
+}
+
 /** `bh task commit <id> -m "<message>"`: the staged thread changes, inside its write scopes, committed with a Thread trailer. */
 function commitThread(root, id, flags) {
   const msg = need(typeof flags.message === "string" ? flags.message.trim() : "", 'bh task commit <id> -m "<message>" [--allow-outside <file>]…');
+  if (CO_AUTHORED_BY.test(msg)) {
+    throw new Error("Commit refused: Co-authored-by trailers are disallowed by project Decision. Remove the Co-authored-by line and commit again.");
+  }
   const task = T.loadTask(root, id);
   const cwd = W.taskCwd(task, root);
   const branch = threadBranch(task, cwd);
@@ -1697,13 +1761,107 @@ function assertGoalGatePass(root, task, cwd, from, { milestone = null } = {}) {
   if (hasGoalContract(task) && !isIntermediateMilestone(task, milestone)) assertGoalContractPass(root, task, cwd);
 }
 
+/** Flattens repeatable `--image` values, splitting commas only when the exact path doesn't exist. */
+function splitImagePaths(rawPaths, cwd) {
+  const out = [];
+  for (const item of [rawPaths ?? []].flat()) {
+    if (item === undefined || item === null || item === false) continue;
+    if (typeof item !== "string" || !item.trim()) throw new UsageError("bh board post --image takes a file path.");
+    const raw = item.trim();
+    const parts = raw.includes(",") && !exists(resolve(cwd, raw)) ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [raw];
+    out.push(...parts);
+  }
+  return out;
+}
+
+/** Validates and previews board image paths, applying explicit labels or Before/After for pairs. */
+function prepareBoardImages(rawPaths, rawLabels = [], cwd = process.cwd()) {
+  const paths = splitImagePaths(rawPaths, cwd);
+  if (!paths.length) return [];
+  const labels = [rawLabels ?? []].flat().map((x) => (typeof x === "string" ? x.trim() : ""));
+  const pairDefault = paths.length === 2 && !labels.some(Boolean);
+  return paths.map((p, i) => {
+    const resolvedPath = resolve(cwd, p);
+    const prev = M.preview(resolvedPath);
+    if (prev.error) throw new Error(`Image "${p}": ${prev.error}`);
+    const label = labels[i] || (pairDefault ? (i === 0 ? "Before" : "After") : basename(resolvedPath));
+    return { image: prev.image, file: resolvedPath, label };
+  });
+}
+
+/** Path where a UI child's before/after screenshot is stored under the task. */
+const designShotFile = (root, taskId, name, kind) => store(root, "tasks", taskId, "shots", `${slug(name)}-${kind}.png`);
+
+/** Resolves an optional image/HTML path against `cwd`, falling back to `fallbackCwd` when needed. */
+function resolveShotFile(raw, cwd, fallbackCwd = null) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const primary = resolve(cwd, raw.trim());
+  if (exists(primary) || !fallbackCwd) return primary;
+  const alt = resolve(fallbackCwd, raw.trim());
+  return exists(alt) ? alt : primary;
+}
+
+/** Captures a UI screenshot from explicit options or `BH_SHOT_*` env; degrades gracefully without throwing. */
+function captureUiShot(cwd, outFile, { url = null, html = null, file = null } = {}) {
+  const shotFile = resolveShotFile(file, cwd);
+  const shotUrl = typeof url === "string" && url.trim() ? url.trim() : null;
+  const shotHtml = resolveShotFile(html, cwd);
+  const envFile = !shotFile && !shotUrl && !shotHtml ? resolveShotFile(process.env.BH_SHOT_FILE, cwd) : null;
+  const envUrl = !shotFile && !shotUrl && !shotHtml && process.env.BH_SHOT_URL ? process.env.BH_SHOT_URL.trim() : null;
+  const envHtml = !shotFile && !shotUrl && !shotHtml ? resolveShotFile(process.env.BH_SHOT_HTML, cwd) : null;
+  const target = { file: shotFile ?? envFile, url: shotUrl ?? envUrl, htmlFile: shotHtml ?? envHtml, outFile };
+  if (!target.file && !target.url && !target.htmlFile) return { ok: false, degraded: true, error: "No UI screenshot target configured." };
+  try {
+    return M.captureScreenshot(target);
+  } catch (err) {
+    return { ok: false, degraded: true, error: err?.message ?? String(err) };
+  }
+}
+
+/** Best-effort before-shot capture for a Design child; never throws or blocks spawn. */
+function captureBeforeShot(root, taskId, task, name, flags) {
+  const baseCwd = task?.git?.path ?? root;
+  const rawBefore = typeof flags["before-image"] === "string" ? flags["before-image"] : (process.env.BH_BEFORE_IMAGE || null);
+  const beforeFile = resolveShotFile(rawBefore, process.cwd(), baseCwd);
+  const shotUrl = typeof flags["shot-url"] === "string" && flags["shot-url"].trim() ? flags["shot-url"].trim() : null;
+  const cap = captureUiShot(baseCwd, designShotFile(root, taskId, name, "before"), { file: beforeFile, url: shotUrl });
+  if (!cap.ok) return null;
+  return { file: cap.file, image: cap.image, at: now(), ...(shotUrl ? { url: shotUrl } : {}) };
+}
+
+/** Normalizes a stored `beforeShot` entry, computing its preview when only `file` was recorded. */
+function normalizeBeforeShot(root, shot) {
+  if (!shot || typeof shot !== "object") return null;
+  if (shot.image) return { image: shot.image, file: shot.file ?? null, label: "Before" };
+  if (!shot.file) return null;
+  const prev = M.preview(resolve(root, shot.file));
+  return prev.error ? null : { image: prev.image, file: prev.file, label: "Before" };
+}
+
+/** Builds paired Before/After screenshots and/or explicit `--image` entries for `bh report`. */
+function collectReportImages(root, id, from, flags, explicit = []) {
+  const task = T.loadTask(root, id);
+  const before = task.uiShots?.[from] ?? (task.children ?? []).findLast((c) => c.name === from && c.beforeShot)?.beforeShot ?? null;
+  const rawAfter = typeof flags["after-image"] === "string" ? flags["after-image"] : (process.env.BH_AFTER_IMAGE || null);
+  const shotUrl = typeof flags["shot-url"] === "string" && flags["shot-url"].trim() ? flags["shot-url"].trim() : (before?.url ?? null);
+  if (!before && !rawAfter) return explicit;
+  const cwd = W.taskCwd(task, root);
+  const afterFile = resolveShotFile(rawAfter, process.cwd(), cwd);
+  const after = captureUiShot(cwd, designShotFile(root, id, from || "design", "after"), { file: afterFile, url: shotUrl });
+  if (!after.ok) return explicit;
+  const afterEntry = { image: after.image, file: after.file, label: "After" };
+  const beforeEntry = normalizeBeforeShot(root, before);
+  const paired = beforeEntry ? [beforeEntry, afterEntry] : [afterEntry];
+  return [...paired, ...explicit];
+}
+
 async function main(argv) {
   const [cmd = "help", sub, ...more] = argv;
   const root = projectRoot();
   const c = C.makeClassifier();
   const { flags, rest } = parseArgs(
     argv.slice(1),
-    ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone"],
+    ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone", "image", "image-label"],
     [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
       // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
       .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
@@ -1860,8 +2018,10 @@ async function main(argv) {
       if (sub === "post") {
         refuseWrongThread(id, "bh board post");
         const [kind, ...words] = args.slice(1);
-        const entry = T.post(root, id, { kind, text: need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"'), from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null });
-        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}.`);
+        const text = need(words.join(" ") || bodyText(flags, []), 'bh board post <task> <kind> "<text>"');
+        const images = prepareBoardImages(flags.image, flags["image-label"], process.cwd());
+        const entry = T.post(root, id, { kind, text, from: flags.from ?? actor(), to: flags.to ?? null, step: flags.step ? Number(flags.step) : null, code: typeof flags.code === "string" ? flags.code : null, images });
+        return out(flags, entry, (e) => `Posted ${e.kind} #${e.n}${e.code ? ` (${e.code})` : ""}${e.images?.length ? ` (${e.images.length} image${e.images.length === 1 ? "" : "s"})` : ""}.`);
       }
       const kinds = flags.kinds ? String(flags.kinds).split(",") : null;
       return out(flags, T.board(root, id, { kinds, since: Number(flags.since ?? 0) }), (l) => l.map(T.boardLine).join("\n") || "The board is empty.");
@@ -1904,15 +2064,28 @@ async function main(argv) {
       const step = flags.step === undefined ? null : Number(flags.step);
       const status = typeof flags.status === "string" ? flags.status.toLowerCase() : "done";
       if (!T.REPORT_STATUSES.includes(status)) throw new UsageError(`--status is one of: ${T.REPORT_STATUSES.join(", ")}.`);
+      const explicitImages = prepareBoardImages(flags.image, flags["image-label"], process.cwd());
       const from = flags.from ?? actor();
       const lateStopped = isLateStoppedReport(root, id, from);
       const { latest, diff } = reportReceipt(root, id, step, from);
       const beforeCount = T.board(root, id).length;
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
+      const isNewReport = T.board(root, id).length > beforeCount;
+      try {
+        let task = null;
+        try { task = T.loadTask(root, id); } catch {}
+        const md = T.readTaskFile(root, task, file) || readText(isAbsolute(file) ? file : join(root, file));
+        if (md) K.recordSourcedFacts(root, resolveKnowledgeAgent(from), md);
+      } catch {}
       if (!lateStopped) completeNonWorktreeChild(root, id, from);
-      const reason = status === "done" && T.board(root, id).length > beforeCount ? dishonestDone(latest, diff) : "";
+      const reason = status === "done" && isNewReport ? dishonestDone(latest, diff) : "";
       if (reason) T.post(root, id, { kind: "flag", text: `Report says done without a passing check receipt on this tree (${reason})`, from, step });
-      const payload = lateStopped ? { ...entry, lateStopped: true, notifiedParent: false } : entry;
+      const reportImages = isNewReport ? collectReportImages(root, id, from, flags, explicitImages) : [];
+      if (reportImages.length) {
+        const paired = reportImages.some((x) => x.label === "Before") && reportImages.some((x) => x.label === "After");
+        T.post(root, id, { kind: "note", text: paired ? "Before and after screenshots" : `Screenshots (${reportImages.length})`, from, step, images: reportImages });
+      }
+      const payload = { ...entry, ...(lateStopped ? { lateStopped: true, notifiedParent: false } : {}), ...(reportImages.length ? { images: reportImages } : {}) };
       return out(flags, payload, (e) => `${e.step ? `Reported step ${e.step}` : "Reported"}: ${e.text}${e.lateStopped ? " (saved to board; child already stopped)" : ""}`);
     }
 
@@ -2283,14 +2456,24 @@ async function main(argv) {
           ...T.board(root, task.id, { kinds: ["done"] }).filter((e) => e.file).map((e) => e.file),
           ...(task.gates ?? []).map((g) => g.file).filter(Boolean),
         ])];
-        const known = new Set(K.list(root).flatMap((k) => K.read(root, k.agent).split("\n").filter((l) => /^-\s/.test(l)).map((l) => l.replace(/^-\s+/, "").trim())));
-        const items = files.flatMap((file) => proposals(readText(join(root, file))).filter((text) => !known.has(text)).map((text) => ({ text, file })));
+        const knownBullets = K.list(root).flatMap((k) => K.read(root, k.agent).split("\n").filter((l) => /^-\s/.test(l)).map((l) => l.replace(/^-\s+/, "").trim()));
+        const known = new Set(knownBullets);
+        const knownNorm = new Set(knownBullets.map((b) => K.normalizeEntryText(b)).filter(Boolean));
+        const isKnown = (text) => {
+          if (known.has(text)) return true;
+          const norm = K.normalizeEntryText(text);
+          if (norm && knownNorm.has(norm)) return true;
+          const parsedNorm = K.normalizeEntryText(K.parseKnowledgeProposal(text).text);
+          return Boolean(parsedNorm && knownNorm.has(parsedNorm));
+        };
+        const items = files.flatMap((file) => proposals(T.readTaskFile(root, task, file)).filter((text) => !isKnown(text)).map((text) => ({ text, file })));
         return out(flags, items, (l) => l.map((x) => `- ${x.text} — ${x.file}`).join("\n") || "No new proposals.");
       }
       if (sub === "add") {
         const agent = need(args[0], 'bh knowledge add <agent> "<fact>"');
         const fact = need(args.slice(1).join(" ") || bodyText(flags, []), 'bh knowledge add <agent> "<fact>"');
-        const r = K.add(root, agent, fact, flags.section ?? "Facts");
+        const source = [flags.source ?? []].flat().find((s) => typeof s === "string") ?? null;
+        const r = K.add(root, agent, fact, flags.section ?? "Facts", { source });
         return out(flags, r, () => (r.added ? `Recorded for ${agent}.` : "Already there.") + (r.chars > K.LIMIT ? ` The file is over ${K.LIMIT} characters: rewrite it shorter with bh knowledge write.` : ""));
       }
       if (sub === "note") {
@@ -2392,8 +2575,9 @@ async function main(argv) {
       let exitCode = 0;
       try {
         const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
-        const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
+        const { lint, targeted, full, projectChecks, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
         const receipt = { at: now(), from: agent, step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
+        if (projectChecks.length > 0) receipt.projectChecks = projectChecks;
         const t0 = Date.now();
         const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
         durations.integrityMs = Date.now() - t0;
@@ -2402,7 +2586,8 @@ async function main(argv) {
         const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
         if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
         const exit = receipt.exit;
-        const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
+        const projOut = projectChecksReport(projectChecks);
+        const rawOut = [lint.report, targeted.report, full?.out, projOut].filter(Boolean).join("\n");
         receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
         if (task) T.recordCheck(root, task.id, receipt);
         if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
@@ -2412,16 +2597,23 @@ async function main(argv) {
           exitCode = exit;
         } else {
           const red = exit !== 0 && !timedOut;
-          if (!red) printCheckReports(lint, targeted);
+          if (!red) {
+            printCheckReports(lint, targeted);
+            if (projOut) console.log(`\n${projOut}`);
+          }
           if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
-          if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+          if (red) {
+            console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+            const failedProj = projectChecks.filter((c) => c.exit !== 0 && !c.timedOut);
+            if (failedProj.length) console.log(`\n${projectChecksReport(failedProj)}`);
+          }
           if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
           if (!anything) {
             console.log("\nNO CHECKS: nothing could verify these files");
             exitCode = 0;
           } else {
             console.log(`\n${ranLine(ran, full)}`);
-            console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
+            console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint, projectChecks));
             if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
             if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
             exitCode = exit;
@@ -2598,6 +2790,7 @@ async function main(argv) {
           ? ["## Suggested scripts", ...pickedScripts.slice(0, 3).map(scriptLine)].join("\n")
           : "";
         const first = [text, order ? WO.renderOrder(order) : "", `(${about})`, review, suggested].filter(Boolean).join("\n\n");
+        const beforeShot = a.role === "design" && task ? captureBeforeShot(root, task, current, name, flags) : null;
         let r;
         if (team.runsHeadless(agent)) {
           // The agent terminal: it runs the harness headless, writes its own brief, and reports
@@ -2625,13 +2818,17 @@ async function main(argv) {
           state: "open",
           ...(worktree ? { branch: worktree.branch, path: worktree.path, base: worktree.base } : {}),
           ...(address ? { address } : {}),
+          ...(beforeShot ? { beforeShot } : {}),
         });
         promoted = true;
+        if (task && beforeShot) T.updateTask(root, task, (t) => {
+          t.uiShots = { ...(t.uiShots ?? {}), [name]: beforeShot };
+        });
         if (task && flags.step) T.updateTask(root, task, (t) => {
           const step = T.moveStep(t, flags.step, "start", { agent: name });
           step.skills = { pinned: [...(a.skills ?? [])], picked: entry?.picked ?? [], added: entry?.added ?? [], fallback: !Array.isArray(entry?.picked) };
         });
-        return out(flags, { name, agent: a.name, effort, routed, isolation, hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
+        return out(flags, { name, agent: a.name, effort, routed, isolation, ...(beforeShot ? { beforeShot } : {}), hc: r.out.trim() }, (x) => `Started ${x.name} (${x.agent}${x.effort ? `, effort ${x.effort}` : ""}${x.routed ? `; routed: ${x.routed}` : ""}). Wait with hc wait --children any.${x.isolation ? `\n${x.isolation}` : ""}`);
       } catch (err) {
         if (!promoted) {
           try {
@@ -2783,12 +2980,21 @@ async function main(argv) {
         return out(flags, result, (r) => `Rolled back ${r.id}: commit ${r.rollbackCommit}; ${r.installed ? "the mod is installed from the rolled-back tree" : "install did not run"}. Self-improvement is paused until the user runs bh improve resume.`);
       }
       if (sub === "history") return out(flags, IM.listExperiments(root, { limit: Number(flags.limit ?? 20) || 20 }), (list) => list.map(experimentLine).join("\n") || "No self-improvement experiments yet.");
+      if (sub === "save-check") {
+        const analysis = IM.analyze(root, { window });
+        const finding = analysis.findings.find((f) => f.kind === "repeated_mistakes");
+        const list = finding?.draftedChecks ?? (finding?.draftedCheck ? [finding.draftedCheck] : []);
+        const pick = flags.name ? list.find((c) => c.name === String(flags.name)) : list[Number(flags.index ?? 0) || 0];
+        if (!pick) throw new UsageError("No drafted repeated-mistake check matched to save.");
+        const file = IM.saveProjectCheck(root, pick);
+        return out(flags, { saved: file, check: pick }, (r) => `Saved project check ${r.check.name} → ${r.saved}`);
+      }
       if (sub === "resume") {
         personOnly("Self-improvement resume");
         const state = IM.setPaused(root, false, null, null);
         return out(flags, { ok: true, ...state }, "Self-improvement resumed: bh improve apply runs again.");
       }
-      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|resume]");
+      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|save-check|resume]");
     }
 
     case "classify": {
@@ -2916,7 +3122,6 @@ async function main(argv) {
     case "mockup": {
       // The chat's pictures: a mockup drawn by a headless browser (`bh mockup <file.html>`, or
       // its HTML with --data), shown as an image.
-      const M = await import("./lib/media.mjs");
       const r = typeof flags.data === "string" ? M.drawHtml(bodyText(flags, [])) : M.drawMockup(need(sub, "bh mockup <file.html>  or  bh mockup --data <html>"), { force: Boolean(flags.force) });
       if (r.error && !flags.json) throw new Error(r.error);
       return out(flags, r, (x) => x.png);
@@ -2924,14 +3129,12 @@ async function main(argv) {
 
     case "clip": {
       // A paste that held no text: the clipboard's image (saved as a PNG) or copied files.
-      const M = await import("./lib/media.mjs");
       const { files } = M.clipboard();
       return out(flags, files.map((file) => ({ file, ...M.preview(file) })), (l) => l.map((x) => x.file).join("\n") || "The clipboard holds no image or files.");
     }
 
     case "preview": {
       // Image files as herdr can show them (it reads images from its own folder only).
-      const M = await import("./lib/media.mjs");
       const files = [sub, ...args].filter(Boolean);
       need(files.length || "", "bh preview <image file>…");
       return out(flags, files.map((file) => ({ file, ...M.preview(file) })), (l) => l.map((x) => x.image ?? `${x.file}: ${x.error}`).join("\n"));

@@ -185,12 +185,14 @@ async function askDoctor(role, fresh) {
 const leadsSignature = (list) => JSON.stringify(list.filter((a) => LEAD_ROLES.includes(a.role)).map((a) => [a.role, a.harness, a.model, a.inherit]));
 
 const labelRow = (c, text, right = null) =>
-  h_flex().h(CHIP).items_center().justify_between().text_size(TYPE.xs).font_medium().text_color(c.muted)
-    .child(div().child(text))
-    .when(right !== null, (el) => el.child(div().text_color(c.ink).child(right)));
+  right === null
+    ? div().h(CHIP).flex().items_center().text_size(TYPE.xs).font_medium().text_color(c.muted).child(text)
+    : h_flex().h(CHIP).items_center().justify_between().text_size(TYPE.xs).font_medium().text_color(c.muted)
+      .child(div().child(text))
+      .child(div().text_color(c.ink).child(right));
 
-const textField = (c, state) =>
-  div().flex_1().min_w(0).h(CONTROL).px(SPACE[3]).flex().items_center().rounded(SIZE.control).bg(c.ground).border_1().border_color(c.edge)
+const textField = (c, state, w = null) =>
+  div().when(w !== null, (el) => el.w(w)).when(w === null, (el) => el.flex_1().min_w(0)).h(CONTROL).px(SPACE[3]).flex().items_center().rounded(SIZE.control).bg(c.ground).border_1().border_color(c.edge)
     .child(Input.new(state).w_full().h_full().text_size(TYPE.md).text_color(c.ink));
 
 const textArea = (c, state) =>
@@ -823,14 +825,14 @@ export class Settings {
     const rows = [];
     for (let i = 0; i < list.length; i += cols) rows.push(list.slice(i, i + cols));
     // herdr's own settings: one button at the end of the same row, so there is one Settings to look in.
-    const tabs = h_flex().flex_1().min_w(0).flex_wrap().items_center().gap(SPACE[3])
+    const tabs = h_flex().w_full().min_w(0).flex_wrap().items_center().gap(SPACE[3])
       .child(this.tabs(c, section))
       .child(div().flex_1())
       .child(actionButton(c, "bh-settings-app", "Herdr settings", () => run("app.settings"), { icon: "page-settings", lead: true, tone: "quiet", tooltip: "herdr's own settings: look, machines, alerts, updates, privacy" }));
     // Usage is the Metrics view: a page of its own under the tabs, not a card in the column.
     const body = section === "usage"
       ? v_flex().size_full().items_center()
-        .child(v_flex().flex_none().w(content).pt(SPACE[5]).pb(SPACE[4]).child(h_flex().w_full().items_center().child(tabs)))
+        .child(v_flex().flex_none().w(content).pt(SPACE[5]).pb(SPACE[4]).child(tabs))
         .child(div().id("bh-settings-usage").relative().flex_1().w_full().min_h(0).child(this.usage(cx)))
       : v_flex()
         .id("bh-settings-scroll")
@@ -845,7 +847,7 @@ export class Settings {
             .py(SPACE[5])
             .gap(GAP)
             // One section at a time, picked from the tabs.
-            .child(h_flex().w_full().items_center().child(tabs))
+            .child(tabs)
             .when(Boolean(this.problem), (el) => el.child(div().text_size(TYPE.sm).text_color(c.danger).child(this.problem)))
             .when(!this.problem && Date.now() - (this.saved ?? 0) < SAVED_MS, (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child("Saved")))
             .when(section === "agents", (el) => el
@@ -940,6 +942,11 @@ export class Settings {
    */
   group(c, { id, title, right = null, rows = [] }) {
     const shown = rows.filter(Boolean);
+    const head = right
+      ? h_flex().h(CONTROL + SPACE[4]).px(PAD).gap(SPACE[3]).items_center()
+        .child(div().flex_1().min_w(0).text_size(TYPE.md).font_semibold().child(title))
+        .child(right)
+      : div().h(CONTROL + SPACE[4]).px(PAD).flex().items_center().text_size(TYPE.md).font_semibold().child(title);
     return v_flex()
       .id(id)
       .w_full()
@@ -949,9 +956,7 @@ export class Settings {
       .border_1()
       .border_color(c.edge)
       .overflow_hidden()
-      .child(h_flex().h(CONTROL + SPACE[4]).px(PAD).gap(SPACE[3]).items_center()
-        .child(div().flex_1().min_w(0).text_size(TYPE.md).font_semibold().child(title))
-        .when(Boolean(right), (el) => el.child(right)))
+      .child(head)
       .children(shown);
   }
 
@@ -1000,9 +1005,11 @@ export class Settings {
           .gap(SPACE[3])
           .items_center()
           .child(avatar(c, a.name, tone, 28))
-          .child(h_flex().flex_1().min_w(0).gap(SPACE[2]).items_center()
+          .child(a.lead
+            ? h_flex().flex_1().min_w(0).gap(SPACE[2]).items_center()
               .child(div().min_w(0).truncate().text_size(TYPE.lg).font_semibold().child(a.name))
-              .when(Boolean(a.lead), (el) => el.child(div().text_size(TYPE.xs).text_color(c.faint).child("Lead"))))
+              .child(div().text_size(TYPE.xs).text_color(c.faint).child("Lead"))
+            : div().flex_1().min_w(0).truncate().text_size(TYPE.lg).font_semibold().child(a.name))
           .when(!ok, (el) => el.child(pill(c, "Not installed", c.danger)))
 
       )
@@ -1044,8 +1051,8 @@ export class Settings {
       .when(Boolean(refused), (el) => el.child(div().text_size(TYPE.xs).text_color(c.danger).child(refused)));
   }
 
-  field(c, state) {
-    return textField(c, state);
+  field(c, state, w = null) {
+    return textField(c, state, w);
   }
 
   select(c, a, field, value, width) {
@@ -1247,15 +1254,13 @@ export class Settings {
           (v, cx) => this.setAccess({ headless: v === "headless" }, cx))),
         this.settingRow(c, "Permissions", this.choice(c, "bh-perm", [["standard", "Standard"], ["full", "Full"]], full ? "full" : "standard",
           (v, cx) => this.setAccess({ access: v }, cx)), full ? "Agents run any command without asking" : null),
-        !full && this.settingRow(c, "Also allow", div().w(240).child(this.field(c, this.allowInput)), "Commands, comma separated"),
+        !full && this.settingRow(c, "Also allow", this.field(c, this.allowInput, 240)),
         this.settingRow(c, "Git isolation", this.choice(c, "bh-git", GIT_ISOLATION_OPTIONS, gitIsolationOf(k),
           (v, cx) => this.setAccess({ git: v }, cx))),
-        this.settingRow(c, "Ship", this.toggle(c, "bh-ship-push", shipPushOf(k), (_e, cx) => this.setAccess({ shipPush: !shipPushOf(k) }, cx), "Push after merge"),
-          "Push after merge: bh ship pushes main to its remote."),
+        this.settingRow(c, "Push after merge", this.toggle(c, "bh-ship-push", shipPushOf(k), (_e, cx) => this.setAccess({ shipPush: !shipPushOf(k) }, cx), "Push after merge").tooltip("bh ship pushes main to its remote.")),
         this.settingRow(c, "Repo history", this.choice(c, "bh-repo-history", [["on", "Knowledge pushed"], ["off", "Local only"]], k.repoHistory === false ? "off" : "on",
           (v, cx) => this.setAccess({ repoHistory: v === "on" }, cx)), "Only .bot-herdr/knowledge/*.md is committed; tasks, threads and logs stay local."),
-        this.settingRow(c, "Reduce motion", this.toggle(c, "bh-reduce-motion", reduced, () => setShared(REDUCE_MOTION_KEY, !reduced), "Reduce motion"),
-          "Working animations hold their first glyph and fades are instant."),
+        this.settingRow(c, "Reduce motion", this.toggle(c, "bh-reduce-motion", reduced, () => setShared(REDUCE_MOTION_KEY, !reduced), "Reduce motion").tooltip("Working animations hold their first glyph and fades are instant.")),
       ],
     });
   }
@@ -1292,7 +1297,7 @@ export class Settings {
       "bh-cls-model",
       c, { edge: true },
     );
-    const field = (state, w = 240) => div().w(w).child(this.field(c, state));
+    const field = (state, w = 240) => this.field(c, state, w);
     return this.group(c, {
       id: "bh-classifier",
       title: "Classifier",
