@@ -421,7 +421,7 @@ export function mainItems(text, { since = 0, floor = null, launched = [] } = {})
     if (t.role !== "system" || (floor && String(t.at ?? "") < floor)) continue;
     const words = String(t.text ?? "").trim();
     const at = Date.parse(t.at) || Date.now();
-    if (words.startsWith("Shipped ")) items.push({ kind: "note", text: words, at });
+    if (words && (words.startsWith("Shipped ") || t.from === "ship")) items.push({ kind: "note", text: words, at });
     else if (t.from !== "ship" && THREAD_ID.test(String(t.ref ?? "")) && !seen.has(t.ref)) {
       seen.add(t.ref);
       items.push({ kind: "launch", thread: t.ref, text: words, at });

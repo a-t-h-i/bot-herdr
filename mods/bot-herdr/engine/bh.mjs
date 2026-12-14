@@ -155,9 +155,11 @@ Scripts
   bh scripts audit [--days N]     bh scripts prune [--days N] [--name X] [--dry-run]
   bh check [--base <ref>] [--no-task]   lint, typecheck and tests for what changed (--no-task: keep no receipt on a task)
 
-Shipping (Main only)
-  bh ship <thread> [--no-push]    merge a resolved thread into main in an integration worktree, check it, fast-forward main, push
-  bh ship list [--json]           the ship queue        bh ship reopen <thread> --reason "<why>"   send it back to its lead
+Shipping (automatic in code; \`bh ship resume\` is the user's)
+  bh ship <thread> [--no-push] [--no-install]   merge a resolved thread into main, check it, fast-forward main, push
+  bh ship drain [--no-push] [--no-install]      drain ready items in FIFO order (respects the regret circuit breaker)
+  bh ship list|status [--json]                  the ship queue, or auto-ship status and regret count
+  bh ship pause [--reason "<why>"]              bh ship resume [--no-auto-ship]    bh ship reopen <thread> --reason "<why>"
   bh doctor [--role R] [--fresh] [--json]   can each agent's harness run bh and hc headless (cached 7 days)
 
 Self-improvement (eval-gated; \`bh improve resume\` is the user's)
@@ -608,10 +610,10 @@ async function milestoneReady(root, id, n, flags) {
     process.exitCode = 1;
     return { resolved: false, milestone: n, failures: gates.failures };
   }
-  return recordMilestone(root, task, gates, n);
+  return recordMilestone(root, task, gates, n, { noAutoShip: Boolean(flags["no-auto-ship"]) });
 }
 
-const milestoneReadyText = (x) => (x.resolved ? `Milestone ${x.milestone} of ${x.resolution.thread} is shipping: queued for bh ship${x.notified.notified ? " and Main told" : "; Main sees it in the ship queue"}.` : `Not ready: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
+const milestoneReadyText = (x) => (x.resolved ? `Milestone ${x.milestone} of ${x.resolution.thread} is shipping: queued for automatic shipping.` : `Not ready: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
 
 /** `bh goal pause|resume <id>`: the Goal's state (and a legacy Goal's status) with the reason; resume clears the failure count. */
 function goalPauseResume(root, id, action, flags) {
@@ -1660,20 +1662,21 @@ function writeResolution(root, task, r, milestone = null) {
   return resolution;
 }
 
-/** All gates passed: resolution.json, the task resolved, a ready entry in the ship queue, and Main told. */
-function recordResolution(root, task, r) {
+/** All gates passed: resolution.json, the task resolved, a ready entry in the ship queue, and auto-ship triggered. */
+function recordResolution(root, task, r, { noAutoShip = false } = {}) {
   const resolution = writeResolution(root, task, r);
   T.updateTask(root, task.id, (t) => T.setStatus(t, "resolved"));
   cleanupThreadHandovers(root, task.id);
   cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: WT.isGoalThread(task) ? "goal" : "task" });
-  return { resolved: true, resolution, queued, notified: SHIP.notifyMain(root, task) };
+  const autoShip = noAutoShip ? { triggered: false, reason: "disabled" } : SHIP.triggerAutoShip(root);
+  return { resolved: true, resolution, queued, notified: { notified: false, address: null }, autoShip };
 }
 
-/** A Goal milestone passed its gates: resolution.json, the milestone and the Goal shipping, queued, and Main told. */
-function recordMilestone(root, task, r, n) {
+/** A Goal milestone passed its gates: resolution.json, the milestone and the Goal shipping, queued, and auto-ship triggered. */
+function recordMilestone(root, task, r, n, { noAutoShip = false } = {}) {
   const resolution = writeResolution(root, task, r, n);
-  const updated = T.updateTask(root, task.id, (t) => {
+  T.updateTask(root, task.id, (t) => {
     const m = ensureMilestones(t).find((x) => x.n === n);
     if (m) m.status = "shipping";
     t.goal.state = "shipping";
@@ -1682,11 +1685,11 @@ function recordMilestone(root, task, r, n) {
   });
   cancelQuotaRetry(root, task.id);
   const queued = SHIP.enqueueShip(root, { thread: task.id, kind: "goal", milestone: n });
-  const notified = SHIP.notifyMain(root, { ...updated, title: `${updated.title} — milestone ${n}` });
-  return { resolved: true, milestone: n, resolution, queued, notified };
+  const autoShip = noAutoShip ? { triggered: false, reason: "disabled" } : SHIP.triggerAutoShip(root);
+  return { resolved: true, milestone: n, resolution, queued, notified: { notified: false, address: null }, autoShip };
 }
 
-const resolvedText = (x) => (x.resolved ? `Resolved ${x.resolution.thread}: queued for bh ship${x.notified.notified ? " and Main told" : "; Main sees it in the ship queue"}.` : `Not resolved: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
+const resolvedText = (x) => (x.resolved ? `Resolved ${x.resolution.thread}: queued for automatic shipping.` : `Not resolved: ${x.failures.length} gate(s) failed:\n${x.failures.map((f) => `- ${f}`).join("\n")}`);
 
 const shipLine = (x) => `${x.thread}  ${String(x.state).padEnd(8)} ${x.kind}${x.milestone ? ` ${x.milestone}` : ""}  ${x.at}${x.note ? `  ${x.note.split("\n")[0]}` : ""}`;
 
@@ -1694,6 +1697,21 @@ function shipText(r) {
   if (r.ok && r.milestone != null) return `Shipped milestone ${r.milestone}: main is at ${short(r.head)} (${r.stat.files} files, +${r.stat.added} −${r.stat.removed}); rollback ref ${r.rollback}.${r.resolved ? " The Goal is resolved." : " The Goal keeps its worktree for the next milestone."}`;
   if (r.ok) return r.noGit ? "Shipped (no git: nothing to merge)." : `Shipped: main is at ${short(r.head)} (${r.stat.files} files, +${r.stat.added} −${r.stat.removed}); rollback ref ${r.rollback}.`;
   return `Not shipped${r.state ? ` (${r.state})` : ""}: ${r.reason}`;
+}
+
+function shipStatusText({ auto, regrets, queue }) {
+  const ready = queue.filter((x) => x.state === "ready").length;
+  return [
+    `Auto-ship: ${auto.paused ? `paused (${auto.reason || "paused"})` : "active"}`,
+    `Regrets (last ${regrets.ships}/${regrets.window} ships, 14d): ${regrets.regrets} unacknowledged (${regrets.totalRegrets} total)`,
+    `Queue: ${ready} ready, ${queue.length} total`,
+  ].join("\n");
+}
+
+function shipDrainText(r) {
+  if (r.paused) return r.reason || "Auto-ship is paused.";
+  if (r.busy) return "Another bh ship is running.";
+  return `Ship drain: ${r.shipped.length} shipped, ${r.reopened.length} reopened, ${r.failed.length} failed.`;
 }
 
 const doctorLine = (x) => `${x.ok ? "ok  " : "FAIL"} ${x.role} (${x.name}): ${x.harness}${x.model ? ` ${x.model}` : ""}, ${x.access} access${x.cached ? ", cached" : ""}${x.error ? ` — ${x.error}` : ""}${(x.warnings ?? []).map((w) => `\n     warning: ${w}`).join("")}`;
@@ -1862,7 +1880,7 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone", "image", "image-label"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "no-auto-ship", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
       // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
       .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
   );
@@ -1985,7 +2003,7 @@ async function main(argv) {
           process.exitCode = 1;
           return out(flags, { resolved: false, failures: gates.failures }, resolvedText);
         }
-        return out(flags, recordResolution(root, task, gates), resolvedText);
+        return out(flags, recordResolution(root, task, gates, { noAutoShip: Boolean(flags["no-auto-ship"]) }), resolvedText);
       }
       if (sub === "commit") {
         refuseFor(["child", "panel", "review"], "bh task commit");
@@ -3180,6 +3198,31 @@ async function main(argv) {
 
     case "ship": {
       if (sub === "list") return out(flags, SHIP.readShipQueue(root), (l) => l.map(shipLine).join("\n") || "The ship queue is empty.");
+      if (sub === "status") {
+        const auto = SHIP.readAutoShip(root);
+        const regrets = MX.recentShipRegrets(root, { limit: 10, windowDays: 14, acknowledgedHashes: auto.acknowledgedRegrets });
+        const queue = SHIP.readShipQueue(root);
+        return out(flags, { auto, regrets, queue }, shipStatusText);
+      }
+      if (sub === "resume") {
+        personOnly("bh ship resume");
+        const auto = SHIP.resumeAutoShip(root);
+        const ready = SHIP.readyShipItems(root).length;
+        const autoShip = ready > 0 && !flags["no-auto-ship"] ? SHIP.triggerAutoShip(root) : { triggered: false, reason: ready === 0 ? "empty" : "disabled" };
+        return out(flags, { resumed: true, auto, ready, autoShip }, () => `Auto-ship resumed.${ready > 0 ? (autoShip.triggered ? ` Draining ${ready} queued item(s).` : ` ${ready} item(s) ready in queue.`) : ""}`);
+      }
+      if (sub === "pause") {
+        refuseFor(["sub", "child", "panel", "review"], "bh ship pause");
+        const reason = typeof flags.reason === "string" && flags.reason.trim() ? flags.reason.trim() : "Paused manually";
+        const auto = SHIP.pauseAutoShip(root, reason);
+        return out(flags, { paused: true, auto }, () => `Auto-ship paused: ${auto.reason}`);
+      }
+      if (sub === "drain") {
+        refuseFor(["sub", "child", "panel", "review"], "bh ship drain");
+        const r = SHIP.drainShipQueue(root, { push: flags["no-push"] ? false : null, install: !flags["no-install"] });
+        if (!r.ok && !r.paused && !r.busy) process.exitCode = 1;
+        return out(flags, r, shipDrainText);
+      }
       refuseFor(["sub", "child", "panel", "review"], "bh ship");
       if (sub === "reopen") {
         const usage = 'bh ship reopen <thread> --reason "<why>"';
@@ -3189,8 +3232,8 @@ async function main(argv) {
         const milestone = resolution?.kind === "goal" && resolution.milestone != null ? Number(resolution.milestone) : undefined;
         return out(flags, SHIP.reopenShip(root, id, reason, { milestone }), (x) => `Reopened ${id}: ${reason}${x.woke?.error ? `\nIts lead was not woken: ${x.woke.error}` : ""}`);
       }
-      const id = need(sub, 'bh ship <thread> [--no-push]   bh ship list   bh ship reopen <thread> --reason "<why>"');
-      const shipped = SHIP.shipThread(root, id, { push: flags["no-push"] ? false : null });
+      const id = need(sub, 'bh ship <thread> [--no-push] [--no-install]   bh ship list|status|drain|pause|resume|reopen');
+      const shipped = SHIP.shipThread(root, id, { push: flags["no-push"] ? false : null, install: !flags["no-install"] });
       if (!shipped.ok) process.exitCode = 1;
       return out(flags, shipped, shipText);
     }

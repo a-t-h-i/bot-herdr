@@ -249,20 +249,22 @@ test("Main's system turns: one launch card per thread, deduped; Shipped turns ar
     turn(5, { from: "Questions", text: "Design asks: which colour?", ref: "q-20261208-zzzz" }),
     turn(6, { from: "ship", text: "Shipped Fix login: 3 files, +40 −2.", ref: "t-20261208-bbbb" }),
     turn(7, { text: "Started goal g-20261208-cccc: Faster builds.", ref: "g-20261208-cccc" }),
+    turn(8, { from: "ship", text: "Auto-ship paused: 2 of the last 3 ships needed a revert or repeat fix within 14 days (limit: 1 in 10). Run bh ship resume when ready to continue.", ref: null }),
     "not json",
   ].join("\n");
   const floor = "2026-12-08T00:00:00.000Z";
   const { items, n } = mainItems(convo, { since: 0, floor });
-  assert.equal(n, 7);
+  assert.equal(n, 8);
   assert.deepEqual(items.map((i) => [i.kind, i.thread ?? null, i.text]), [
     ["launch", "t-20261208-bbbb", "Started task t-20261208-bbbb: Fix login. Its lead takes it from here."],
     ["note", null, "Shipped Fix login: 3 files, +40 −2."],
     ["launch", "g-20261208-cccc", "Started goal g-20261208-cccc: Faster builds."],
+    ["note", null, "Auto-ship paused: 2 of the last 3 ships needed a revert or repeat fix within 14 days (limit: 1 in 10). Run bh ship resume when ready to continue."],
   ]);
   assert.ok(items.every((i) => Number.isFinite(i.at)));
   // Read again from the cursor: nothing new. A thread already in the feed gets no second card.
   assert.deepEqual(mainItems(convo, { since: n, floor }).items, []);
-  assert.deepEqual(mainItems(convo, { since: 2, floor, launched: ["t-20261208-bbbb"] }).items.map((i) => i.thread ?? i.kind), ["note", "g-20261208-cccc"]);
+  assert.deepEqual(mainItems(convo, { since: 2, floor, launched: ["t-20261208-bbbb"] }).items.map((i) => i.thread ?? i.kind), ["note", "g-20261208-cccc", "note"]);
   assert.deepEqual(mainItems("", { since: 3 }), { items: [], n: 3 });
   assert.equal(launchTitle("Started task t-20261208-bbbb: Fix login. Its lead takes it from here."), "Fix login");
   assert.equal(launchTitle("Started goal g-20261208-cccc: Faster builds."), "Faster builds");

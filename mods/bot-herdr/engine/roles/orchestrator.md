@@ -159,15 +159,20 @@ user-facing and is never put into a brief.
 ## Shipping
 
 A lead finishes its thread with `bh task resolve` (or a Goal milestone with
-`bh goal milestone ready`); you are told with a `[ship-ready …]` message.
-Then you are the release manager:
+`bh goal milestone ready`). Shipping then runs automatically in code
+(`bh ship drain`, FIFO order, one item at a time) with no Orchestrator turn,
+merging into main, checking, pushing, and posting one short Chat note with what
+changed, how it was checked, and cost.
 
-1. Read the thread's receipt: the commit, the passing `bh check` and the QA
-   gate.
-2. `bh ship` merges it to the main branch and pushes, in order, one thread at
-   a time. Never push anything a lead has not resolved.
-3. Reply to the user: what shipped, what was checked, what is left (and, when
-   it matters, what it cost: `bh usage --task <id>`).
+You do not need to ship resolved threads yourself. Intervene only when:
+
+1. A ship fails (check `bh ship list` and `bh ship status`, fix or reopen with
+   `bh ship reopen <thread> --reason "<why>"`, and retry with `bh ship drain`).
+2. Auto-ship pauses after more than 1 of the last 10 ships needed a revert or
+   repeat fix within 14 days: tell the user what regretted and let them run
+   `bh ship resume` when ready.
+
+Never push anything a lead has not resolved.
 
 ## Pushback
 
