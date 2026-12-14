@@ -16,6 +16,7 @@ import * as K from "./knowledge.mjs";
 import { computeRegretFreeRate, longGapTurnShare, regretFreeShipRate } from "./metrics.mjs";
 import * as S from "./scripts.mjs";
 import * as T from "./tasks.mjs";
+import { team } from "./team.mjs";
 import { TEST_SABOTAGE_RE } from "./test-integrity.mjs";
 import { formatEvalComparison, runImproveEval } from "./improve-eval.mjs";
 import { runGit } from "./workspace.mjs";
@@ -161,6 +162,33 @@ function knowledgeFinding(root) {
     summary: `${bloated.length} knowledge file${bloated.length === 1 ? "" : "s"} over 8k characters: the brief gets cut and the agent reads less`,
     recommendation: "Fold them (`bh improve fold`, or `bh improve fold <agent> --dry-run` first): it dedupes bullets, keeps user-noted entries, trims the oldest History and archives the version before.",
     evidence: bloated.map((k) => `${k.agent}: ${k.chars} characters, ${k.entries} entries${k.over ? " (over the 20k limit)" : ""}`),
+  };
+}
+
+/** Each seat's role, harness and model: what a prompt experiment was tuned against. */
+export function rosterSnapshot() {
+  return team().agents.map((a) => ({ role: a.role, harness: a.harness ?? null, model: a.model ?? null }));
+}
+
+const seatLabel = (seat) => `${seat?.harness ?? "none"}/${seat?.model ?? "none"}`;
+
+/** The seats whose harness or model moved since the last applied experiment's roster, or null. */
+export function seatModelFinding(root, current = rosterSnapshot()) {
+  const recorded = latestApplied(root)?.roster;
+  if (!Array.isArray(recorded)) return null;
+  const before = new Map(recorded.map((seat) => [seat.role, seat]));
+  const changed = current.filter((seat) => {
+    const old = before.get(seat.role);
+    return !old || old.harness !== seat.harness || old.model !== seat.model;
+  });
+  if (!changed.length) return null;
+  return {
+    kind: "seat_model_changed",
+    severity: "medium",
+    count: changed.length,
+    summary: `${changed.length} seat(s) changed harness or model since the last prompt experiment`,
+    recommendation: "Run a fresh prompt-trim audit for the changed seats: smaller models and non-Claude harnesses need their scaffolding (roles/scaffold.md).",
+    evidence: changed.map((seat) => `${seat.role}: ${seatLabel(before.get(seat.role))} -> ${seatLabel(seat)}`),
   };
 }
 
@@ -461,6 +489,7 @@ export function analyze(root, { window = 10 } = {}) {
     ...repeatedMistakeFindings(root, rows),
     costFinding(rows, metrics),
     knowledgeFinding(root),
+    seatModelFinding(root),
     scriptPromotionFinding(root, rows),
     staleScriptsFinding(root),
   ]
@@ -847,7 +876,7 @@ function readyBranch(root, branch, baseRef) {
   return { baseCommit, files };
 }
 
-function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
+function newExperiment({ branch, title, baseCommit, files, baselineMetrics, roster = rosterSnapshot() }) {
   return {
     id: newId("imp"),
     at: now(),
@@ -859,6 +888,7 @@ function newExperiment({ branch, title, baseCommit, files, baselineMetrics }) {
     rollbackRef: null,
     files,
     baselineMetrics,
+    roster,
     evals: { safety: null, tests: null, check: null, tsc: null, evalSet: null, install: null },
     verdict: "applied",
     reason: "",
@@ -1018,10 +1048,10 @@ function rollbackOrPause(root, experiment, reason, install, runInstall) {
  */
 export function applyExperiment(root, options = {}) {
   return exclusive(root, () => {
-    const { branch, title = "", baseRef = "HEAD", window = 10 } = options;
+    const { branch, title = "", baseRef = "HEAD", window = 10, roster } = options;
     assertUnpaused(root);
     const { baseCommit, files } = readyBranch(root, branch, baseRef);
-    const experiment = newExperiment({ branch, title, baseCommit, files, baselineMetrics: computeMetrics(root, { window }) });
+    const experiment = newExperiment({ branch, title, baseCommit, files, baselineMetrics: computeMetrics(root, { window }), roster });
     const worktree = join(store(root, "worktrees"), `improve-${experiment.id}`);
     try {
       addWorktree(root, worktree, branch);
