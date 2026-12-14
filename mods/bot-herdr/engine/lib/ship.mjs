@@ -3,7 +3,7 @@
 // integration worktree, checks it there, fast-forwards main, pushes, and cleans the thread up. A
 // conflict or a failing check reopens the thread and wakes its lead instead.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { BH, accessOf, exists, now, readJson, sh, store, withLock, writeJson } f
 import { canonicalProjectDir } from "./ask.mjs";
 import * as convo from "./convo.mjs";
 import { cleanupThreadHandovers } from "./handover.mjs";
+import { recentShipRegrets } from "./metrics.mjs";
 import { cancelQuotaRetry } from "./quota-retry.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
@@ -23,8 +24,15 @@ import { digestLog, saveCheckLog } from "../scripts/failure_digest.mjs";
 
 export const SHIP_STATES = ["ready", "shipping", "shipped", "reopened", "failed"];
 export const shipQueueFile = (root) => store(root, "ship", "queue.json");
+export const autoShipFile = (root) => store(root, "ship", "auto.json");
 const claimFile = (root) => store(root, "ship", "ship.lock");
 export const rollbackRef = (id) => `refs/bot-herdr/shipped/${id}`;
+
+/** The project checkout that owns `root`: a bot-herdr worktree maps to the folder before `/.bot-herdr/worktrees/`. */
+export function shipRoot(root) {
+  const inWorktree = /^(.*?)[\\/]\.bot-herdr[\\/]worktrees[\\/]/.exec(`${root}/`);
+  return inWorktree ? inWorktree[1] : root;
+}
 
 /** The events folder key for a project: 12 hex of its canonical folder (Phase 3's event triggers read it). */
 export const projectHash = (root) => createHash("sha1").update(canonicalProjectDir(root).replace(/\\/g, "/").toLowerCase()).digest("hex").slice(0, 12);
@@ -159,17 +167,22 @@ function exclusiveShip(root, fn) {
  * and `install` control the post-land install/smoke hook for bot-herdr repos.
  */
 export function shipThread(root, threadId, { hc = team.hc, runCheck = null, push = null, runInstall = null, install = true } = {}) {
+  root = shipRoot(root);
   return exclusiveShip(root, () => {
     const task = T.loadTask(root, threadId);
     const resolution = readJson(store(root, "tasks", task.id, "resolution.json"), null);
     if (!resolution) return { ok: false, state: null, reason: `${task.id} has no resolution.json: its lead runs bh task resolve first.` };
     const ms = milestoneOf(resolution);
     const ship = { id: task.id, milestone: ms ?? undefined };
+    if (isShipped(root, task.id, ms)) return { ok: false, state: "shipped", skipped: true, reason: `${task.id} already shipped` };
     updateShipItem(root, task.id, { state: "shipping", note: "" }, { milestone: ship.milestone });
-    if (!task.git || resolution.noGit) return ms == null ? shipNoGit(root, task, hc) : failed(root, ship, `${task.id} has no git isolation: a Goal milestone ships from its own branch.`);
+    if (!task.git || resolution.noGit) return ms == null ? shipNoGit(root, task, resolution, hc) : failed(root, ship, `${task.id} has no git isolation: a Goal milestone ships from its own branch.`);
     return shipGit(root, task, resolution, { hc, runCheck, push, runInstall, install, ship });
   });
 }
+
+/** Whether the queue already has this thread (or Goal milestone) shipped: a second drain leaves it alone. */
+const isShipped = (root, thread, milestone) => readShipQueue(root).findLast((x) => x.thread === thread && (x.milestone ?? null) === milestone)?.state === "shipped";
 
 /** The Goal milestone a resolution ships, or null for a whole thread. */
 const milestoneOf = (resolution) => (resolution?.kind === "goal" && resolution.milestone != null ? Number(resolution.milestone) : null);
@@ -187,9 +200,9 @@ function finish(root, task, text, ship = { id: task.id }) {
   convo.appendTurn(root, "main", { role: "system", from: "ship", text, tools: [], ref: task.id });
 }
 
-function shipNoGit(root, task, hc) {
+function shipNoGit(root, task, resolution, hc) {
   stopLead(task, hc);
-  finish(root, task, `Shipped ${task.title}.`);
+  finish(root, task, formatShipChatNote(root, task, { resolution, noGit: true }));
   return { ok: true, state: "shipped", noGit: true };
 }
 
@@ -231,9 +244,9 @@ function shipGit(root, task, resolution, { hc, runCheck, push, runInstall, insta
   }
   const installErr = maybeInstallAfterShip(root, task, beforeMain, merged, { hc, runInstall, install, ship });
   if (installErr) return installErr;
-  if (ship.milestone != null) return shippedMilestone(root, task, main, merged, { hc, ship });
+  if (ship.milestone != null) return shippedMilestone(root, task, main, merged, { hc, ship, resolution });
   dropThread(root, task);
-  return shipped(root, task, main, merged, hc);
+  return shipped(root, task, main, merged, hc, resolution);
 }
 
 function defaultInstall(root, beforeMain) {
@@ -388,10 +401,10 @@ function pushEvent(root, main, head, thread, milestone = null) {
   writeEvent(root, "git-push", { branch: main, head, thread, ...(milestone == null ? {} : { milestone }) });
 }
 
-function shipped(root, task, main, merged, hc) {
+function shipped(root, task, main, merged, hc, resolution = null) {
   const { head, stat } = merged;
   stopLead(task, hc);
-  finish(root, task, `Shipped ${task.title}: ${stat.files} files, +${stat.added} −${stat.removed}.`);
+  finish(root, task, formatShipChatNote(root, task, { stat, resolution }));
   pushEvent(root, main, head, task.id);
   return { ok: true, state: "shipped", head, stat, rollback: rollbackRef(task.id) };
 }
@@ -411,7 +424,7 @@ function goalGoesOn(task, n) {
  * back into its branch, the next milestone starts and the Goal sleeps (runs, when continuous). The
  * last milestone of a finite Goal resolves it: its lead stops and its worktree and branch go.
  */
-function shippedMilestone(root, task, main, merged, { hc, ship }) {
+function shippedMilestone(root, task, main, merged, { hc, ship, resolution = null }) {
   const n = ship.milestone;
   const last = !goalGoesOn(task, n);
   if (last) {
@@ -426,7 +439,8 @@ function shippedMilestone(root, task, main, merged, { hc, ship }) {
   T.updateTask(root, task.id, (t) => advanceGoal(t, n, last));
   updateShipItem(root, task.id, { state: "shipped", note: "" }, { milestone: n });
   const { stat, head } = merged;
-  convo.appendTurn(root, "main", { role: "system", from: "ship", text: `Shipped ${task.title} milestone ${n}: ${stat.files} files, +${stat.added} −${stat.removed}.${last ? " The Goal is resolved." : ""}`, tools: [], ref: task.id });
+  const text = formatShipChatNote(root, task, { stat, milestone: n, resolution, resolved: last });
+  convo.appendTurn(root, "main", { role: "system", from: "ship", text, tools: [], ref: task.id });
   pushEvent(root, main, head, task.id, n);
   return { ok: true, state: "shipped", milestone: n, resolved: last, head, stat, rollback: shipRef(ship) };
 }
@@ -515,4 +529,171 @@ export function reopenShip(root, threadId, reason, { hc = team.hc, milestone } =
     woke = { error: e.message };
   }
   return { ...item, woke };
+}
+
+// ── Auto-ship state, circuit breaker, note formatting, queue drain ───────────────────────
+
+const EM_DASH = /\u2014/g;
+const STRIP_AGENT_ENV = ["BH_AGENT", "BH_ROLE", "BH_THREAD", "BH_TASK", "BH_PARENT", "BH_STEP", "BH_SPAWN_DEPTH", "HC_TERMINAL_ID"];
+
+export function readAutoShip(root) {
+  return {
+    paused: false,
+    reason: "",
+    pausedAt: null,
+    resumedAt: null,
+    regrets: 0,
+    window: 10,
+    regrettedHashes: [],
+    acknowledgedRegrets: [],
+    ...(readJson(autoShipFile(root), {}) ?? {}),
+  };
+}
+
+export function pauseAutoShip(root, reason, { regrets = 0, window = 10, regrettedHashes = [] } = {}) {
+  const file = autoShipFile(root);
+  return withLock(file, () => {
+    const next = {
+      ...readAutoShip(root),
+      paused: true,
+      reason: String(reason ?? ""),
+      pausedAt: now(),
+      regrets,
+      window,
+      regrettedHashes: [...regrettedHashes],
+    };
+    writeJson(file, next);
+    return next;
+  });
+}
+
+export function resumeAutoShip(root, { commits = null, git = null, acknowledgedHashes = null } = {}) {
+  const file = autoShipFile(root);
+  return withLock(file, () => {
+    const cur = readAutoShip(root);
+    const hashes = acknowledgedHashes ?? recentShipRegrets(root, { limit: 10, windowDays: 14, commits, git }).regrettedHashes;
+    const acknowledgedRegrets = [...new Set([...(cur.acknowledgedRegrets ?? []), ...(hashes ?? [])].filter(Boolean))];
+    const next = { ...cur, paused: false, reason: "", resumedAt: now(), acknowledgedRegrets };
+    writeJson(file, next);
+    return next;
+  });
+}
+
+export function checkAutoShipGate(root, { commits = null, git = null } = {}) {
+  const auto = readAutoShip(root);
+  if (auto.paused) {
+    return { ok: false, paused: true, newlyPaused: false, reason: auto.reason || "Auto-ship is paused.", regrets: auto.regrets ?? 0, window: auto.window ?? 10 };
+  }
+  const r = recentShipRegrets(root, { limit: 10, windowDays: 14, commits, git, acknowledgedHashes: auto.acknowledgedRegrets });
+  if (r.exceeded) {
+    const reason = `Auto-ship paused: ${r.regrets} of the last ${r.ships} ships needed a revert or repeat fix within 14 days (limit: 1 in ${r.window}). Run bh ship resume when ready to continue.`;
+    pauseAutoShip(root, reason, { regrets: r.regrets, window: r.window, regrettedHashes: r.regrettedHashes });
+    convo.appendTurn(root, "main", { role: "system", from: "ship", text: reason, tools: [], ref: null });
+    return { ok: false, paused: true, newlyPaused: true, reason, regrets: r.regrets, window: r.window, regrettedHashes: r.regrettedHashes };
+  }
+  return { ok: true, paused: false, newlyPaused: false, regrets: r.regrets, window: r.window, ships: r.ships };
+}
+
+function cleanNoteLine(text, max = 120) {
+  const clean = String(text ?? "").replace(EM_DASH, "-").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > max ? `${clean.slice(0, max - 3).trimEnd()}...` : clean;
+}
+
+function sectionFirstLine(markdown, heading) {
+  const re = new RegExp(`^\\s*##\\s+${heading}\\b[^\\n]*\\n([\\s\\S]*?)(?=^\\s*##\\s+|$)`, "im");
+  const match = re.exec(String(markdown ?? ""));
+  if (!match) return "";
+  for (const raw of match[1].split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[-*]\s+/, "").trim();
+    if (line && !line.startsWith("#")) return cleanNoteLine(line, 120);
+  }
+  return "";
+}
+
+function checkedSummary(resolution, noGit) {
+  const parts = [];
+  const check = resolution?.check;
+  if (check) {
+    const pass = Number(check.counts?.pass);
+    const total = Number(check.counts?.total);
+    const ranTests = Number(check.ran?.tests);
+    if (Number.isFinite(pass) && Number.isFinite(total) && total > 0) parts.push(`${pass}/${total} tests pass`);
+    else if (Number.isFinite(ranTests) && ranTests > 0) parts.push(`${ranTests} test(s) pass`);
+    else parts.push("bh check pass");
+  }
+  if (resolution?.gate?.verdict) parts.push(`QA ${resolution.gate.verdict}`);
+  if (parts.length) return parts.join(", ");
+  const fromSummary = sectionFirstLine(resolution?.summary, "How it was checked");
+  return fromSummary || (noGit ? "" : "post-merge check pass");
+}
+
+const withPeriod = (s) => (/[.!?]$/.test(s) ? s : `${s}.`);
+
+export function formatShipChatNote(root, task, { stat = null, milestone = null, resolution = null, resolved = false, noGit = false } = {}) {
+  const title = cleanNoteLine(task?.title || task?.id || "task", 120);
+  const head = `Shipped ${title}${milestone != null ? ` milestone ${milestone}` : ""}${stat ? `: ${stat.files} files, +${stat.added} −${stat.removed}` : ""}${resolved ? ". The Goal is resolved" : ""}.`;
+  const changed = sectionFirstLine(resolution?.summary, "What changed");
+  const checked = checkedSummary(resolution, noGit);
+  const cost = `Cost: $${Number(T.totalsOf(root, task).spendUsd || 0).toFixed(2)}.`;
+  const parts = [head];
+  if (changed) parts.push(withPeriod(changed));
+  if (checked) parts.push(withPeriod(`Checked: ${checked}`));
+  parts.push(cost);
+  return parts.join(" ");
+}
+
+const shipKey = (item) => `${item.thread}#${item.milestone ?? ""}`;
+const oldestFirst = (a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0);
+
+function nextReadyShipItem(root, attempted) {
+  return readyShipItems(root).filter((item) => !attempted.has(shipKey(item))).sort(oldestFirst)[0] ?? null;
+}
+
+/** Ships one queue item; `{ busy: true }` when another `bh ship` holds the lock, a failure entry when it throws. */
+function shipOne(root, item, opts) {
+  try {
+    return shipThread(root, item.thread, opts);
+  } catch (e) {
+    const reason = e?.message ?? String(e);
+    return /Another bh ship is running/.test(reason) ? { busy: true } : { ok: false, state: "failed", reason };
+  }
+}
+
+export function drainShipQueue(root, { hc = team.hc, runCheck = null, push = null, runInstall = null, install = true, commits = null, git = null } = {}) {
+  root = shipRoot(root);
+  const attempted = new Set();
+  const out = { shipped: [], failed: [], reopened: [] };
+  for (let item = nextReadyShipItem(root, attempted); item; item = nextReadyShipItem(root, attempted)) {
+    const gate = checkAutoShipGate(root, { commits, git });
+    if (!gate.ok) return { ok: false, paused: true, newlyPaused: gate.newlyPaused, reason: gate.reason, regrets: gate.regrets, ...out, busy: false };
+    attempted.add(shipKey(item));
+    const res = shipOne(root, item, { hc, runCheck, push, runInstall, install });
+    if (res.busy) return { ok: true, busy: true, paused: false, ...out };
+    if (res.skipped) continue;
+    const entry = { thread: item.thread, milestone: item.milestone ?? null, ...res };
+    (res.ok ? out.shipped : res.state === "reopened" ? out.reopened : out.failed).push(entry);
+    // Main was merged locally but not pushed (or installed): later items must not stack on it.
+    if (res.installFailed || res.localMerged) break;
+  }
+  return { ok: out.failed.length === 0, paused: false, busy: false, ...out };
+}
+
+function cleanAutoShipEnv() {
+  const env = { ...process.env };
+  for (const key of STRIP_AGENT_ENV) delete env[key];
+  return env;
+}
+
+export function triggerAutoShip(root, { spawnFn = spawn, noPush = false, noInstall = false } = {}) {
+  if (process.env.BH_NO_AUTO_SHIP === "1") return { triggered: false, reason: "disabled" };
+  try {
+    const args = [BH, "ship", "drain", ...(noPush ? ["--no-push"] : []), ...(noInstall ? ["--no-install"] : [])];
+    const child = spawnFn(process.execPath, args, { cwd: shipRoot(root), detached: true, stdio: "ignore", env: cleanAutoShipEnv(), windowsHide: true });
+    child?.on?.("error", () => {});
+    child?.unref?.();
+    return { triggered: true, pid: child?.pid ?? null };
+  } catch (e) {
+    return { triggered: false, reason: e?.message ?? String(e) };
+  }
 }

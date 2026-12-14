@@ -14,7 +14,7 @@ import * as K from "./knowledge.mjs";
 import * as T from "./tasks.mjs";
 import * as team from "./team.mjs";
 import { liveTerminals, parseHcAddress, probeTerminals } from "./thread.mjs";
-import { projectHash } from "./ship.mjs";
+import { drainShipQueue, projectHash, readyShipItems } from "./ship.mjs";
 import { fireDueQuotaRetries } from "./quota-retry.mjs";
 import * as WT from "./workthread.mjs";
 
@@ -358,6 +358,13 @@ async function tickProject(root, opts, report) {
   } catch (e) {
     report.errors.push({ root, error: `maintenance: ${e.message}` });
   }
+  if (!opts.skipShip && readyShipItems(root).length > 0) {
+    try {
+      report.ship.push({ root, ...drainShipQueue(root, { hc: opts.hc, ...opts.shipOpts }) });
+    } catch (e) {
+      report.errors.push({ root, error: `ship: ${e.message}` });
+    }
+  }
   const retries = fireDueQuotaRetries(root, { nowMs: opts.nowMs, hc: opts.hc, openQuestions: opts.questions });
   report.quotaRetries.push(...retries.fired);
   report.errors.push(...retries.errors);
@@ -378,14 +385,14 @@ async function tickProject(root, opts, report) {
  * `fetchIssues`, `detectRepo` and `openQuestions` stand in for the real ones in tests; `polls: false`
  * skips the git-push and issue pollers.
  */
-export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true, dataDir = DATA } = {}) {
-  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], quotaRetries: [], events: [], maintenance: [], errors: [] };
+export async function tick({ nowMs = Date.now(), hc = team.hc, git = gitRun, fetchIssues = GH.fetchIssues, detectRepo = GH.detectRepo, openQuestions = null, projects = null, polls = true, dataDir = DATA, skipShip = false, shipOpts = {} } = {}) {
+  const report = { at: iso(nowMs), reaped: [], reset: [], tripped: [], woke: [], quotaRetries: [], events: [], maintenance: [], ship: [], errors: [] };
   const probe = probeTerminals(hc);
   if (!probe.ok) {
     report.errors.push({ root: null, error: `hc ls failed (lead status unknown): ${probe.error}` });
     return report;
   }
-  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, dataDir, terminals: probe.terminals, questions: openQuestions ?? Q.openQuestions() };
+  const opts = { nowMs, hc, git, fetchIssues, detectRepo, polls, dataDir, skipShip, shipOpts, terminals: probe.terminals, questions: openQuestions ?? Q.openQuestions() };
   for (const { root } of projects ?? WT.registeredProjects()) {
     if (!exists(store(root, "tasks"))) continue;
     try {

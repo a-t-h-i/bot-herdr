@@ -270,12 +270,22 @@ function isRegretCommit(ship, later) {
   return /\b(fix|hotfix)\b/i.test(later.subject) && filesOverlap(ship.files, later.files);
 }
 
+function normalizeCommits(commits) {
+  return (commits ?? [])
+    .map((c, seq) => ({
+      hash: String(c?.hash ?? ""),
+      t: Date.parse(c?.date),
+      subject: String(c?.subject ?? ""),
+      files: new Set((c?.files ?? []).filter(Boolean)),
+      seq,
+    }))
+    .filter((c) => Number.isFinite(c.t))
+    .sort((a, b) => a.t - b.t || a.seq - b.seq);
+}
+
 /** Share of `Ship` commits that saw no revert or overlapping fix/hotfix within `windowDays`. */
 export function computeRegretFreeRate(commits, { windowDays = 14 } = {}) {
-  const sorted = (commits ?? [])
-    .map((c) => ({ hash: String(c?.hash ?? ""), t: Date.parse(c?.date), subject: String(c?.subject ?? ""), files: new Set((c?.files ?? []).filter(Boolean)) }))
-    .filter((c) => Number.isFinite(c.t))
-    .sort((a, b) => a.t - b.t);
+  const sorted = normalizeCommits(commits);
   const spanMs = windowDays * 86_400_000;
   let ships = 0;
   let regrets = 0;
@@ -306,8 +316,8 @@ function parseGitLog(stdout) {
   return commits;
 }
 
-/** Regret-free ship rate computed from git history in `root`, or null when git is unavailable. */
-export function regretFreeShipRate(root, { windowDays = 14, git = null } = {}) {
+/** Reads recent first-parent git commits in chronological (oldest-first) order, or null when unavailable. */
+function readGitCommits(root, git = null) {
   if (!root) return null;
   const args = ["log", "-m", "--first-parent", "--format=%H%x1f%aI%x1f%s", "--name-only", "-n", "200"];
   let res;
@@ -318,9 +328,32 @@ export function regretFreeShipRate(root, { windowDays = 14, git = null } = {}) {
   } catch {
     return null;
   }
-  if (typeof res === "string") return computeRegretFreeRate(parseGitLog(res), { windowDays });
+  if (typeof res === "string") return parseGitLog(res).reverse();
   if (!res || res.error || (res.status ?? 1) !== 0) return null;
-  return computeRegretFreeRate(parseGitLog(res.stdout), { windowDays });
+  return parseGitLog(res.stdout).reverse();
+}
+
+/** Regret-free ship rate computed from git history in `root`, or null when git is unavailable. */
+export function regretFreeShipRate(root, { windowDays = 14, git = null } = {}) {
+  const commits = readGitCommits(root, git);
+  return commits ? computeRegretFreeRate(commits, { windowDays }) : null;
+}
+
+/** Regrets over the last `limit` `Ship` commits within `windowDays`, excluding `acknowledgedHashes`. */
+export function recentShipRegrets(root, { limit = 10, windowDays = 14, commits = null, git = null, acknowledgedHashes = [] } = {}) {
+  const raw = commits ?? readGitCommits(root, git);
+  if (!Array.isArray(raw)) return { ships: 0, totalRegrets: 0, regrets: 0, regrettedHashes: [], unacknowledgedHashes: [], window: limit, exceeded: false };
+  const sorted = normalizeCommits(raw);
+  const spanMs = windowDays * 86_400_000;
+  const ships = sorted.map((ship, idx) => ({ idx, ship })).filter(({ ship }) => /^Ship\b/i.test(ship.subject));
+  const recent = limit > 0 ? ships.slice(-limit) : [];
+  const regrettedHashes = recent
+    .filter(({ idx, ship }) => sorted.slice(idx + 1).some((later) => later.t >= ship.t && later.t <= ship.t + spanMs && isRegretCommit(ship, later)))
+    .map(({ ship }) => ship.hash);
+  const ack = new Set((acknowledgedHashes ?? []).filter(Boolean));
+  const unacknowledgedHashes = regrettedHashes.filter((h) => !ack.has(h));
+  const regrets = unacknowledgedHashes.length;
+  return { ships: recent.length, totalRegrets: regrettedHashes.length, regrets, regrettedHashes, unacknowledgedHashes, window: limit, exceeded: regrets > 1 };
 }
 
 /** Count of done tasks whose completion timestamp falls within `span`. */

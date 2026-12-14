@@ -477,6 +477,53 @@ test("apply refuses branches that are not bh/improve-* and unknown names", () =>
   assert.throws(() => IM.applyExperiment(dir, { branch: "bh/improve-nope", runTests: passing }), /No branch/);
 });
 
+// ── seat model drift: a changed harness or model asks for a fresh prompt-trim audit ─────────
+
+const SEATS = [
+  { role: "orchestrator", harness: "claude", model: "opus" },
+  { role: "dev", harness: "claude", model: "sonnet" },
+];
+
+/** A project whose last applied experiment recorded `roster` (left off when undefined). */
+function appliedWithRoster(roster) {
+  const dir = repo({ "src/a.mjs": "export const a = 1;\n" });
+  const branch = improvement(dir, "seats", { "src/a.mjs": "export const a = 2;\n" });
+  const result = IM.applyExperiment(dir, { branch, roster, runTests: passing, runCheck: passing, install: false });
+  assert.equal(result.ok, true);
+  return dir;
+}
+
+test("apply records the roster: the snapshot by default, the override when given", () => {
+  const dir = repo({ "src/a.mjs": "export const a = 1;\n" });
+  const branch = improvement(dir, "snap", { "src/a.mjs": "export const a = 2;\n" });
+  const result = IM.applyExperiment(dir, { branch, runTests: passing, runCheck: passing, install: false });
+  assert.deepEqual(result.experiment.roster, IM.rosterSnapshot());
+  assert.ok(result.experiment.roster.length > 0);
+  assert.deepEqual(IM.latestApplied(appliedWithRoster(SEATS)).roster, SEATS);
+});
+
+test("seatModelFinding is silent when the roster matches or none was recorded", () => {
+  assert.equal(IM.seatModelFinding(appliedWithRoster(SEATS), SEATS.map((s) => ({ ...s }))), null);
+  const noRoster = appliedWithRoster(SEATS);
+  const file = IM.experimentsFile(noRoster);
+  const lines = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  writeFileSync(file, `${lines.map(({ roster, ...rest }) => JSON.stringify(rest)).join("\n")}\n`);
+  assert.equal(IM.latestApplied(noRoster).roster, undefined);
+  assert.equal(IM.seatModelFinding(noRoster, SEATS), null);
+  assert.equal(IM.seatModelFinding(repo(), SEATS), null, "no experiment applied: no finding");
+});
+
+test("seatModelFinding names a seat whose model changed", () => {
+  const dir = appliedWithRoster(SEATS);
+  const current = [SEATS[0], { ...SEATS[1], model: "haiku" }];
+  const finding = IM.seatModelFinding(dir, current);
+  assert.equal(finding.kind, "seat_model_changed");
+  assert.equal(finding.severity, "medium");
+  assert.equal(finding.count, 1);
+  assert.equal(finding.evidence.length, 1);
+  assert.match(finding.evidence[0], /^dev: .*sonnet.* -> .*haiku/);
+});
+
 // ── verify: a worse next window rolls the experiment back and pauses ──────────────────────
 
 test("detectRegression compares the windows and ignores too-small ones", () => {

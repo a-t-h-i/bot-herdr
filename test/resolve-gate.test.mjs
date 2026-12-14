@@ -37,7 +37,7 @@ const hcCalls = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").f
 
 const CLEAN = { BH_TASK: "", BH_AGENT: "", BH_PARENT: "", BH_STEP: "", BH_ROLE: "", BH_THREAD: "", BH_SPAWN_DEPTH: "", HC_TERMINAL_ID: "" };
 const run = (args, cwd, extra = {}, input = undefined) => {
-  const r = spawnSync(process.execPath, [BH, ...args], { cwd, input, encoding: "utf8", timeout: 60000, env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, BH_HC_LOG: LOG, BH_HC_LS: LS, ...extra } });
+  const r = spawnSync(process.execPath, [BH, ...args], { cwd, input, encoding: "utf8", timeout: 60000, env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, BH_HC_LOG: LOG, BH_HC_LS: LS, BH_NO_AUTO_SHIP: "1", ...extra } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 const git = (cwd, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
@@ -170,7 +170,7 @@ test("a check on an older HEAD, a summary without its headings and a QA gate fro
   assert.match(failures[2], /Summary: missing ## How it was checked/);
 });
 
-test("all five gates pass: resolution.json, status resolved, a ready ship entry, and Main told", async () => {
+test("all five gates pass: resolution.json, status resolved, a ready ship entry, and no Main hc send", async () => {
   const dir = repo();
   const { id, wt, lead } = threadTask(dir);
   const T = await lib("lib/tasks.mjs");
@@ -195,9 +195,9 @@ test("all five gates pass: resolution.json, status resolved, a ready ship entry,
   assert.equal(T.loadTask(dir, id).status, "resolved");
   const queue = JSON.parse(readFileSync(join(dir, ".bot-herdr", "ship", "queue.json"), "utf8"));
   assert.deepEqual(queue.map((q) => [q.thread, q.state, q.kind]), [[id, "ready", "task"]]);
-  const sent = hcCalls().slice(before).find((a) => a[0] === "send");
-  assert.deepEqual(sent?.slice(0, 2), ["send", "t-main"]);
-  assert.match(sent[2], new RegExp(`\\[ship-ready ${id}\\] Add b: run bh ship ${id}`));
+  assert.equal(hcCalls().slice(before).some((a) => a[0] === "send"), false, "auto-ship does not wake Main via hc send");
+  assert.equal(x.notified.notified, false);
+  assert.equal(x.autoShip.triggered, false);
   const { taskState } = await lib("lib/thread.mjs");
   assert.equal(taskState(T.loadTask(dir, id)), "review");
 });

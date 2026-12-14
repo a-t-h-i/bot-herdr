@@ -82,7 +82,7 @@ test("a --no-git thread ships without git: shipped, done, its lead stopped, and 
   assert.equal(T.loadTask(dir, task.id).status, "done");
   assert.ok(calls.some((a) => a[0] === "kill" && a[1] === "t-lead") && calls.some((a) => a[0] === "rm" && a[1] === "t-lead"));
   const said = convo.readTurns(dir, "main").at(-1);
-  assert.equal(said.text, "Shipped Write notes.");
+  assert.equal(said.text, "Shipped Write notes. Cost: $0.00.");
   assert.equal(said.role, "system");
   assert.equal(said.ref, task.id);
 });
@@ -104,7 +104,7 @@ test("a git thread ships: main fast-forwards to a --no-ff merge, a rollback ref 
   assert.deepEqual(r.stat, { files: 1, added: 1, removed: 1 });
   assert.equal(queueOf(dir, t.id).state, "shipped");
   assert.equal(T.loadTask(dir, t.id).status, "done");
-  assert.equal(convo.readTurns(dir, "main").at(-1).text, "Shipped Change a: 1 files, +1 −1.");
+  assert.equal(convo.readTurns(dir, "main").at(-1).text, "Shipped Change a: 1 files, +1 −1. Checked: post-merge check pass. Cost: $0.00.");
   const events = join(DATA, "events", SHIP.projectHash(dir));
   const event = JSON.parse(readFileSync(join(events, readdirSync(events).find((f) => f.endsWith("-git-push.json"))), "utf8"));
   assert.deepEqual([event.kind, event.branch, event.head, event.thread], ["git-push", "main", r.head, t.id]);

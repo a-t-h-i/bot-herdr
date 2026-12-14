@@ -119,7 +119,7 @@ export function listTasks(root, { all = false } = {}) {
 }
 
 /** A task's spend and time for the summary list: a finished task's saved totals, else its turns (both cached). */
-function totalsOf(root, task) {
+export function totalsOf(root, task) {
   const saved = savedTotals(root, task);
   if (saved) return { spendUsd: Number(saved.usage?.costUsd || 0), workedMs: Number(saved.timeMs || 0) };
   return { spendUsd: Number(usageTotals(usageOf(root, task.id)).costUsd || 0), workedMs: Number(worked(root, task) || 0) };

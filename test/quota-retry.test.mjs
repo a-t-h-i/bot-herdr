@@ -40,7 +40,7 @@ const run = (args, cwd, extra = {}, input = undefined) => {
     encoding: "utf8",
     timeout: 60000,
     input,
-    env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, BH_NO_BG_PROBE: "1", ...extra },
+    env: { ...process.env, ...CLEAN, BH_APP_HOME: APP, BH_HC: STAND, BH_NO_BG_PROBE: "1", BH_NO_AUTO_SHIP: "1", ...extra },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
