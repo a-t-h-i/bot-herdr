@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { resolveLocalBin, testCommand } from "../scripts/lib/common.mjs";
-import { BH, DATA, appendJsonl, newId, now, readJson, readJsonl, store, withLock, writeJson } from "./core.mjs";
+import { BH, DATA, appendJsonl, newId, now, readJson, readJsonl, store, withLock, writeJson, writeText } from "./core.mjs";
 import * as K from "./knowledge.mjs";
 import { computeRegretFreeRate, longGapTurnShare, regretFreeShipRate } from "./metrics.mjs";
 import * as S from "./scripts.mjs";
@@ -231,6 +231,198 @@ function staleScriptsFinding(root) {
   };
 }
 
+function checkSlug(name) {
+  return String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48)
+    .replace(/_+$/g, "") || "repeated_mistake";
+}
+
+/** True when `root` is the bot-herdr repository itself rather than a user project. */
+export function isBotHerdrRepo(root) {
+  return existsSync(join(root, "mods", "bot-herdr", "engine", "bh.mjs"));
+}
+
+/**
+ * Drafts a standalone Node ESM check script explaining why a recurring pattern is wrong
+ * and what to do instead. Bot-herdr checks run in `bh check`; user projects save under
+ * `.bot-herdr/checks/`.
+ */
+export function draftCheckForMistake({ name, pattern, whyWrong, fixInstead, isBotHerdr = false }) {
+  const slug = checkSlug(name);
+  const target = isBotHerdr ? "bot-herdr" : "project";
+  const filename = isBotHerdr ? `mods/bot-herdr/engine/checks/${slug}.mjs` : `.bot-herdr/checks/${slug}.mjs`;
+  const cleanPattern = pattern instanceof RegExp ? pattern.source : String(pattern ?? "").trim();
+  const cleanWhy = String(whyWrong ?? "").trim() || `Pattern "${cleanPattern || slug}" caused repeated failures.`;
+  const cleanFix = String(fixInstead ?? "").trim() || "Replace this pattern with the safe project convention and re-run `bh check`.";
+  const patternSrc = pattern instanceof RegExp ? pattern.source : cleanPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patternFlags = pattern instanceof RegExp ? pattern.flags : "i";
+  const patternExpr = patternSrc ? `new RegExp(${JSON.stringify(patternSrc)}, ${JSON.stringify(patternFlags)})` : "null";
+  const targetNote = isBotHerdr
+    ? "bot-herdr check (runs in bh check)"
+    : "project check (saved under .bot-herdr/checks/ and run by bh check)";
+  const code = [
+    "#!/usr/bin/env node",
+    `// purpose: catch repeated mistake "${slug}" — ${targetNote}`,
+    `// target: ${target}`,
+    'import { execFileSync } from "node:child_process";',
+    'import { existsSync, readFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    "",
+    `const CHECK_NAME = ${JSON.stringify(slug)};`,
+    `const WHY_WRONG = ${JSON.stringify(cleanWhy)};`,
+    `const FIX_INSTEAD = ${JSON.stringify(cleanFix)};`,
+    `const PATTERN = ${patternExpr};`,
+    "",
+    "function changedFiles(root) {",
+    "  try {",
+    '    const diff = execFileSync("git", ["diff", "--name-only", "HEAD"], { cwd: root, encoding: "utf8" });',
+    '    const untracked = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8" });',
+    '    return [...new Set(`${diff}\\n${untracked}`.split("\\n").map((s) => s.trim()).filter(Boolean))];',
+    "  } catch {",
+    "    return [];",
+    "  }",
+    "}",
+    "",
+    "const root = process.cwd();",
+    "const hits = [];",
+    "for (const file of changedFiles(root)) {",
+    '  if (file.startsWith(".bot-herdr/") || file.startsWith("mods/bot-herdr/engine/checks/")) continue;',
+    "  const full = join(root, file);",
+    "  if (!existsSync(full)) continue;",
+    "  let text = \"\";",
+    '  try { text = readFileSync(full, "utf8"); } catch { continue; }',
+    "  if (PATTERN && PATTERN.test(text)) hits.push(file);",
+    "}",
+    "",
+    "if (hits.length > 0) {",
+    '  console.error(`[check:${CHECK_NAME}] Disallowed pattern found in: ${hits.join(", ")}`);',
+    "  console.error(`Why this is wrong: ${WHY_WRONG}`);",
+    "  console.error(`What to do instead: ${FIX_INSTEAD}`);",
+    "  process.exitCode = 1;",
+    "}",
+    "",
+  ].join("\n");
+  return { name: slug, filename, target, pattern: cleanPattern, whyWrong: cleanWhy, fixInstead: cleanFix, message: `${cleanWhy} Instead: ${cleanFix}`, code };
+}
+
+function normalizeMistakeKey(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/\bt-\d{4,}-[a-z0-9]+\b/g, " ")
+    .replace(/(?:[a-z]:\\|\.{1,2}[\\/]|[\\/])[\w./\\-]+(?::\d+(?::\d+)?)?/g, " ")
+    .replace(/\b[\w.-]+[\\/](?:[\w.-]+[\\/])+[\w.-]+(?::\d+(?::\d+)?)?/g, " ")
+    .replace(/\b[\w.-]+[\\/][\w.-]+\.[a-z0-9]{1,6}(?::\d+(?::\d+)?)?/g, " ")
+    .replace(/\b(?=[a-f0-9]*\d)[0-9a-f]{7,40}\b/g, " ")
+    .replace(/\b\d+\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractTaskMistakes(row) {
+  const out = [];
+  for (const g of row.task.gates ?? []) {
+    if (g.verdict !== "PASS" && String(g.summary ?? "").trim()) out.push({ source: "qa_gate", text: String(g.summary).trim() });
+  }
+  for (const c of row.checks ?? []) {
+    if (Number(c.exit) === 0) continue;
+    const integrity = Array.isArray(c.integrityFindings) ? c.integrityFindings : [];
+    for (const f of integrity) {
+      const text = [f.rule, f.detail].filter(Boolean).join(": ").trim();
+      if (text) out.push({ source: "check", text });
+    }
+    if (c.ratchetFailure) out.push({ source: "check", text: String(c.ratchetFailure).trim() });
+    else if (!integrity.length && String(c.command ?? "").trim()) out.push({ source: "check", text: String(c.command).trim() });
+  }
+  for (const e of row.board ?? []) {
+    if (e.kind === "blocker" && String(e.text ?? "").trim()) out.push({ source: "blocker", text: String(e.text).trim() });
+  }
+  return out;
+}
+
+function mistakeFixGuidance(sources) {
+  if (sources.has("qa_gate")) return "Fix the underlying pattern before submitting for QA and verify with `bh check` so the check catches it automatically.";
+  if (sources.has("blocker")) return "Use a scripted or verified safe alternative instead of hitting this blocker again, and validate with `bh check`.";
+  return "Replace the failing pattern with a compliant implementation and confirm `bh check` passes.";
+}
+
+function mistakeDraftName(key) {
+  return checkSlug(key.split(/\s+/).filter((w) => w.length > 1).slice(0, 5).join("_"));
+}
+
+function mistakePatternOf(sample, key) {
+  const tick = /`([^`]{2,80})`/.exec(String(sample ?? ""));
+  return tick ? tick[1].trim() : key;
+}
+
+/**
+ * Finds mistakes recurring across >= 2 distinct tasks (from failed QA gates, failed `bh check`
+ * runs, and board blockers) and drafts a runnable `.mjs` check for each.
+ */
+export function repeatedMistakeFindings(root, rows = windowTasks(root)) {
+  const groups = new Map();
+  for (const row of rows) {
+    for (const item of extractTaskMistakes(row)) {
+      const key = normalizeMistakeKey(item.text);
+      if (key.length < 4) continue;
+      const cur = groups.get(key) ?? { key, sample: item.text, sources: new Set(), tasks: new Set(), occurrences: 0 };
+      cur.sources.add(item.source);
+      cur.tasks.add(row.task.id);
+      cur.occurrences += 1;
+      groups.set(key, cur);
+    }
+  }
+  const recurring = [...groups.values()]
+    .filter((g) => g.tasks.size >= 2)
+    .sort((a, b) => b.tasks.size - a.tasks.size || b.occurrences - a.occurrences)
+    .slice(0, 5);
+  if (!recurring.length) return [];
+  const isBotHerdr = isBotHerdrRepo(root);
+  const mistakes = recurring.map((g) => {
+    const tasks = [...g.tasks];
+    const sources = [...g.sources];
+    const whyWrong = `Mistake "${g.sample.slice(0, 140)}" recurred across ${tasks.length} tasks (${tasks.join(", ")}) via ${sources.join("/")}.`;
+    const fixInstead = mistakeFixGuidance(g.sources);
+    const draftedCheck = draftCheckForMistake({
+      name: mistakeDraftName(g.key),
+      pattern: mistakePatternOf(g.sample, g.key),
+      whyWrong,
+      fixInstead,
+      isBotHerdr,
+    });
+    return { key: g.key, sample: g.sample, sources, tasks, occurrences: g.occurrences, draftedCheck };
+  });
+  const draftedChecks = mistakes.map((m) => m.draftedCheck);
+  const top = mistakes[0];
+  return [{
+    kind: "repeated_mistakes",
+    severity: top.tasks.length >= 3 || mistakes.length >= 2 ? "high" : "medium",
+    count: mistakes.length,
+    summary: `${mistakes.length} mistake${mistakes.length === 1 ? "" : "s"} recurred across >= 2 tasks (top: "${top.sample.slice(0, 80)}" in ${top.tasks.length} tasks)`,
+    recommendation: isBotHerdr
+      ? `Add a deterministic check to bh check (drafted at ${draftedChecks[0].filename}) or a regression test under test/ explaining why the pattern is wrong and what to do instead.`
+      : `Save the drafted project check under .bot-herdr/checks/ (${draftedChecks[0].filename}) so \`bh check\` catches this repeated mistake automatically with why it is wrong and what to do instead.`,
+    evidence: mistakes.map((m) => `"${m.sample.slice(0, 100)}" recurred in ${m.tasks.length} tasks (${m.tasks.join(", ")}) → draft: ${m.draftedCheck.filename}`),
+    mistakes,
+    draftedCheck: draftedChecks[0],
+    draftedChecks,
+  }];
+}
+
+/** Saves a drafted project check to `<root>/.bot-herdr/checks/<name>.mjs` and returns the path. */
+export function saveProjectCheck(root, draftedCheck) {
+  if (!draftedCheck || typeof draftedCheck.code !== "string" || !draftedCheck.code.trim()) {
+    throw new Error("Drafted check must include non-empty code.");
+  }
+  const slug = checkSlug(draftedCheck.name);
+  const file = join(root, ".bot-herdr", "checks", `${slug}.mjs`);
+  writeText(file, draftedCheck.code);
+  return file;
+}
+
 const RATCHET = {
   kind: "ratchet",
   severity: "low",
@@ -247,6 +439,7 @@ export function analyze(root, { window = 10 } = {}) {
     qaFinding(rows, metrics),
     checkFinding(rows, metrics),
     blockerFinding(rows, metrics),
+    ...repeatedMistakeFindings(root, rows),
     costFinding(rows, metrics),
     knowledgeFinding(root),
     scriptPromotionFinding(root, rows),

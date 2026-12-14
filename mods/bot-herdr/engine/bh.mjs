@@ -8,7 +8,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { extname, isAbsolute, join, resolve } from "node:path";
 import { argvOf, effortsOf, findAgent, roleOf, roster, slug, withPrompt } from "../roster.js";
 import { APP_HOME, BH, BOOLEANS, DATA, UsageError, accessOf, appendJsonl, bodyText, compactMarkerPath, ensureDir, exists, listDir, myAddress, need, now, parseArgs, projectRoot, readJson, readJsonl, readText, sh, store, withLock, writeJson, writeText } from "./lib/core.mjs";
 import * as T from "./lib/tasks.mjs";
@@ -274,6 +274,12 @@ function analyzeText(a) {
   for (const f of a.findings) {
     lines.push(`\n[${f.severity}] ${f.kind} (${f.count}): ${f.summary}`, `  → ${f.recommendation}`);
     for (const line of f.evidence) lines.push(`  · ${line}`);
+    const drafted = Array.isArray(f.draftedChecks) && f.draftedChecks.length ? f.draftedChecks : f.draftedCheck ? [f.draftedCheck] : [];
+    for (const dc of drafted) {
+      lines.push(`  ✎ Draft check [${dc.target}]: ${dc.filename}`);
+      lines.push(`    Why wrong: ${dc.whyWrong}`);
+      lines.push(`    Instead: ${dc.fixInstead}`);
+    }
   }
   return lines.join("\n");
 }
@@ -1015,9 +1021,47 @@ function timed(run) {
   return [value, Date.now() - t0];
 }
 
+/** Runs project-specific checks in `<cwd>/.bot-herdr/checks/` without leaking outside `cwd`. */
+function runProjectChecks(cwd, { timeoutMs = 60000 } = {}) {
+  const t0 = Date.now();
+  const dir = join(cwd, ".bot-herdr", "checks");
+  const files = listDir(dir)
+    .filter((d) => d.isFile() && S.RUNNERS[extname(d.name)])
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const env = testEnv(process.env, { FORCE_COLOR: "0" });
+  const checks = files.map((d) => {
+    const ext = extname(d.name);
+    const runner = [...S.RUNNERS[ext]];
+    if (process.platform === "win32" && runner[0] === "python3") runner[0] = "python";
+    const exe = runner[0] === "node" ? process.execPath : runner[0];
+    const fullPath = join(dir, d.name);
+    const start = Date.now();
+    const r = spawnSync(exe, [...runner.slice(1), fullPath], { cwd, encoding: "utf8", timeout: timeoutMs, windowsHide: true, env });
+    const timedOut = Boolean(r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM" || r.signal === "SIGKILL");
+    const exit = timedOut ? 124 : r.error ? 1 : (r.status ?? 1);
+    const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error && !timedOut ? `\n${r.error.message}` : ""}`.trim();
+    return { name: d.name.slice(0, -ext.length), file: `.bot-herdr/checks/${d.name}`, exit, timedOut, ms: Date.now() - start, out };
+  });
+  const failed = checks.filter((c) => c.exit !== 0).length;
+  const timedOut = checks.some((c) => c.timedOut);
+  return { checks, ran: checks.length, failed, timedOut, timeoutSec: timedOut ? Math.round(timeoutMs / 1000) : null, totalMs: Date.now() - t0 };
+}
+
+/** Human-readable report for `.bot-herdr/checks/` results. */
+function projectChecksReport(checks) {
+  if (!checks?.length) return "";
+  const lines = ["## Project checks (.bot-herdr/checks)"];
+  for (const c of checks) {
+    const state = c.timedOut ? "TIMEOUT" : c.exit === 0 ? "PASS" : `FAIL (exit ${c.exit})`;
+    lines.push(`- ${c.name} (${c.file}): ${state} (${c.ms}ms)`);
+    if (c.out) lines.push(c.out);
+  }
+  return lines.join("\n");
+}
+
 /** Which stage ran out of time, if any: { timedOut, timeoutSec }. */
-function timeoutOf(lint, targeted, full, command) {
-  const hit = [lint, command ? null : targeted, full].find((part) => part?.timedOut);
+function timeoutOf(lint, targeted, full, command, proj) {
+  const hit = [lint, command ? null : targeted, full, proj].find((part) => part?.timedOut);
   return { timedOut: Boolean(hit), timeoutSec: hit ? (hit.timeoutSec ?? null) : null };
 }
 
@@ -1034,15 +1078,16 @@ function runChecks(cwd, base, { full: wantFull = false, suiteTimeoutMs = undefin
   const [targeted, targetedMs] = command ? [planned, 0] : timed(() => scriptSummary(S.run(cwd, "run_changed_tests", [...extra, "--timeout", String(targetedSec)], { capture: true })));
   const suiteMs = suiteTimeoutMs ?? (wantFull ? FULL_SUITE_TIMEOUT_MS : undefined);
   const [full, fullMs] = command ? timed(() => runSuite(cwd, command, { timeoutMs: suiteMs })) : [null, 0];
+  const proj = runProjectChecks(cwd, suiteTimeoutMs ? { timeoutMs: Math.min(60000, suiteTimeoutMs) } : undefined);
   const counts = full ? testCounts(full.out) : targeted.counts ?? { total: targeted.tests ?? 0, pass: targeted.tests ?? 0, fail: 0, skipped: 0 };
-  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0) };
-  const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran);
-  const codes = [lint.code, full?.code, command ? undefined : targeted.code].filter((code) => code !== undefined);
-  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command);
+  const ran = { lint: lint.lint ?? 0, typecheck: lint.typecheck ?? 0, tests: counts.total || (targeted.tests ?? 0), projectChecks: proj.ran };
+  const anything = (lint.checks ?? []).length > 0 || Boolean(full) || Boolean(targeted.ran) || proj.ran > 0;
+  const codes = [lint.code, full?.code, command ? undefined : targeted.code, ...proj.checks.map((c) => c.exit)].filter((code) => code !== undefined);
+  const { timedOut, timeoutSec } = timeoutOf(lint, targeted, full, command, proj);
   const exit = timedOut ? 124 : !anything ? 0 : codes.some((code) => code !== 0) ? 1 : 0;
-  const durations = { lintMs, targetedMs, fullMs, integrityMs: 0, totalMs: Date.now() - t0 };
+  const durations = { lintMs, targetedMs, fullMs, projectChecksMs: proj.totalMs, integrityMs: 0, totalMs: Date.now() - t0 };
   const outcome = timedOut ? "unknown" : exit === 0 ? "pass" : "fail";
-  return { cwd, lint, targeted, full, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
+  return { cwd, lint, targeted, full, projectChecks: proj.checks, command, tier: tierOf(wantFull, command), ran, counts, anything, exit, timedOut, timeoutSec, outcome, durations };
 }
 
 /** The lint and targeted-test reports, printed whole when the check is not red. */
@@ -1077,15 +1122,19 @@ function ratchetOf(earlier, receipt) {
 }
 
 /** What ran, in one line before the verdict. */
-const ranLine = (ran, full) => `Ran: ${ran.lint} lint, ${ran.typecheck} typecheck, ${ran.tests} tests (${full ? "full suite" : "targeted"})`;
+const ranLine = (ran, full) => `Ran: ${ran.lint} lint, ${ran.typecheck} typecheck, ${ran.tests} tests (${full ? "full suite" : "targeted"})${ran.projectChecks ? `, ${ran.projectChecks} project check${ran.projectChecks === 1 ? "" : "s"}` : ""}`;
 
 /** The verdict in its own words: what ran, how many passed, failed and skipped, and what is set up. */
-function verdictLine(exit, ran, counts, lint) {
+function verdictLine(exit, ran, counts, lint, projectChecks = []) {
   const parts = [`${counts.pass} tests pass`];
   if (counts.fail) parts.push(`${counts.fail} failed`);
   if (counts.skipped) parts.push(`${counts.skipped} skipped`);
   const kinds = [ran.lint ? "lint" : "", ran.typecheck ? "typecheck" : ""].filter(Boolean);
   if (kinds.length) parts.push(`${kinds.join(" and ")} ${lint.code === 0 ? (kinds.length > 1 ? "pass" : "passes") : kinds.length > 1 ? "fail" : "fails"}`);
+  if (projectChecks.length) {
+    const bad = projectChecks.filter((c) => c.exit !== 0).length;
+    parts.push(bad ? `${bad}/${projectChecks.length} project checks fail` : `${projectChecks.length} project check${projectChecks.length === 1 ? "" : "s"} pass`);
+  }
   return `${exit === 0 ? "PASS" : "FAIL"}: ${parts.join(", ")}${kinds.length ? "" : "; no lint or typecheck is set up"}`;
 }
 
@@ -2421,8 +2470,9 @@ async function main(argv) {
       let exitCode = 0;
       try {
         const checked = runChecks(cwd, base, { full: flags.full === true, suiteTimeoutMs: suiteTimeoutOf(flags) });
-        const { lint, targeted, full, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
+        const { lint, targeted, full, projectChecks, command, tier, ran, counts, anything, timedOut, timeoutSec, durations } = checked;
         const receipt = { at: now(), from: agent, step: process.env.BH_STEP ? Number(process.env.BH_STEP) : null, command: "bh check", base, head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: changeHash(cwd), ran, counts, tier, fallback: command || null, exit: checked.exit, outcome: checked.outcome, timedOut, timeoutSec, durations };
+        if (projectChecks.length > 0) receipt.projectChecks = projectChecks;
         const t0 = Date.now();
         const integrity = flags["no-task"] ? { ok: true, findings: [] } : scanRepoIntegrity(cwd, base || "HEAD");
         durations.integrityMs = Date.now() - t0;
@@ -2431,7 +2481,8 @@ async function main(argv) {
         const ratchetFailure = task && !flags["no-task"] ? ratchetOf(T.checks(root, task.id), receipt) : "";
         if (ratchetFailure) Object.assign(receipt, { exit: 1, outcome: "fail", ratchetFailure });
         const exit = receipt.exit;
-        const rawOut = [lint.report, targeted.report, full?.out].filter(Boolean).join("\n");
+        const projOut = projectChecksReport(projectChecks);
+        const rawOut = [lint.report, targeted.report, full?.out, projOut].filter(Boolean).join("\n");
         receipt.logFile = timedOut || exit !== 0 ? saveCheckLog(root, task ? `check-${task.id}` : "check", rawOut) : null;
         if (task) T.recordCheck(root, task.id, receipt);
         if (task && integrity.findings.length) postIntegrityFlags(root, task, integrity.findings, receipt);
@@ -2441,16 +2492,23 @@ async function main(argv) {
           exitCode = exit;
         } else {
           const red = exit !== 0 && !timedOut;
-          if (!red) printCheckReports(lint, targeted);
+          if (!red) {
+            printCheckReports(lint, targeted);
+            if (projOut) console.log(`\n${projOut}`);
+          }
           if (full) console.log(`\n${flags.full === true ? "--full" : "No targeted test covered the change"}: ran the ${tier === "fast" ? "fast tier" : "full suite"} (${command})${red ? "" : `\n${tail(full.out, 40)}`}`);
-          if (red) console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+          if (red) {
+            console.log(`\n${digestLog(rawOut, { root: cwd, exit, maxLines: 40 }).summary}\nFull log: ${receipt.logFile}`);
+            const failedProj = projectChecks.filter((c) => c.exit !== 0 && !c.timedOut);
+            if (failedProj.length) console.log(`\n${projectChecksReport(failedProj)}`);
+          }
           if (timedOut) console.log(`\nCheck timed out after ${timeoutSec} s. Full log: ${receipt.logFile}`);
           if (!anything) {
             console.log("\nNO CHECKS: nothing could verify these files");
             exitCode = 0;
           } else {
             console.log(`\n${ranLine(ran, full)}`);
-            console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint));
+            console.log(timedOut ? `UNKNOWN: timed out after ${timeoutSec} s` : verdictLine(exit, ran, counts, lint, projectChecks));
             if (ratchetFailure) console.log(`\nRATCHET: ${ratchetFailure}`);
             if (integrity.findings.length) console.log(`\n## Test integrity findings\n${integrity.findings.map((f) => `- ${findingLine(f)}`).join("\n")}`);
             exitCode = exit;
@@ -2812,12 +2870,21 @@ async function main(argv) {
         return out(flags, result, (r) => `Rolled back ${r.id}: commit ${r.rollbackCommit}; ${r.installed ? "the mod is installed from the rolled-back tree" : "install did not run"}. Self-improvement is paused until the user runs bh improve resume.`);
       }
       if (sub === "history") return out(flags, IM.listExperiments(root, { limit: Number(flags.limit ?? 20) || 20 }), (list) => list.map(experimentLine).join("\n") || "No self-improvement experiments yet.");
+      if (sub === "save-check") {
+        const analysis = IM.analyze(root, { window });
+        const finding = analysis.findings.find((f) => f.kind === "repeated_mistakes");
+        const list = finding?.draftedChecks ?? (finding?.draftedCheck ? [finding.draftedCheck] : []);
+        const pick = flags.name ? list.find((c) => c.name === String(flags.name)) : list[Number(flags.index ?? 0) || 0];
+        if (!pick) throw new UsageError("No drafted repeated-mistake check matched to save.");
+        const file = IM.saveProjectCheck(root, pick);
+        return out(flags, { saved: file, check: pick }, (r) => `Saved project check ${r.check.name} → ${r.saved}`);
+      }
       if (sub === "resume") {
         personOnly("Self-improvement resume");
         const state = IM.setPaused(root, false, null, null);
         return out(flags, { ok: true, ...state }, "Self-improvement resumed: bh improve apply runs again.");
       }
-      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|resume]");
+      throw new UsageError("bh improve [analyze|fold|prune|check-diff|eval|apply|verify|rollback|history|save-check|resume]");
     }
 
     case "classify": {
