@@ -770,6 +770,7 @@ test("analyze detects mistakes recurring across >= 2 distinct tasks and drafts r
   assert.match(rep.draftedCheck.message, /Instead:/);
   assert.ok(rep.draftedCheck.code.includes(JSON.stringify(rep.draftedCheck.whyWrong)));
   assert.ok(rep.draftedCheck.code.includes(JSON.stringify(rep.draftedCheck.fixInstead)));
+  assert.equal(rep.draftedCheck.code.includes("\u2014"), false, "drafted check code must not contain em dashes");
 
   // Drafted check saves cleanly and is valid runnable ESM JS.
   const saved = IM.saveProjectCheck(projDir, rep.draftedCheck);
@@ -801,6 +802,49 @@ test("analyze detects mistakes recurring across >= 2 distinct tasks and drafts r
   write(bhDir, ".bot-herdr/checks/syntax_probe.mjs", bhRep.draftedCheck.code);
   const bhSyntax = spawnSync(process.execPath, ["--check", bhCheckTmp], { encoding: "utf8" });
   assert.equal(bhSyntax.status, 0, bhSyntax.stderr);
+  assert.equal(bhRep.draftedCheck.code.includes("\u2014"), false, "bot-herdr drafted check code must not contain em dashes");
+});
+
+test("draftCheckForMistake emits no em dashes and inspects committed HEAD changes when tree is clean", () => {
+  const drafted = IM.draftCheckForMistake({
+    name: "no_bad_token",
+    pattern: "FORBIDDEN_PATTERN_XYZ",
+    whyWrong: "FORBIDDEN_PATTERN_XYZ breaks invariants.",
+    fixInstead: "Use SAFE_PATTERN instead.",
+  });
+  assert.equal(drafted.code.includes("\u2014"), false);
+
+  // Single-commit repo with clean tree exits 0 cleanly without stderr noise.
+  const single = repo();
+  const singleSaved = IM.saveProjectCheck(single, drafted);
+  git(single, "add", "-A");
+  assert.equal(git(single, "commit", "-q", "--amend", "-m", "init with check").status, 0);
+  const singleRun = spawnSync(process.execPath, [singleSaved], { cwd: single, encoding: "utf8" });
+  assert.equal(singleRun.status, 0, singleRun.stderr);
+
+  // Multi-commit repo: clean committed HEAD catches offending file in HEAD~1..HEAD.
+  const dir = repo();
+  const baseSha = gitOut(dir, "rev-parse", "HEAD");
+  const saved = IM.saveProjectCheck(dir, drafted);
+  write(dir, "src/offending.mjs", "export const bad = 'FORBIDDEN_PATTERN_XYZ';\n");
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "commit offending code").status, 0);
+
+  const cleanHeadRun = spawnSync(process.execPath, [saved], { cwd: dir, encoding: "utf8" });
+  assert.equal(cleanHeadRun.status, 1, "clean HEAD commit with offending code must fail drafted check");
+  assert.match(cleanHeadRun.stderr, /src\/offending\.mjs/);
+  assert.match(cleanHeadRun.stderr, /FORBIDDEN_PATTERN_XYZ breaks invariants/);
+  assert.match(cleanHeadRun.stderr, /Use SAFE_PATTERN instead/);
+
+  // A follow-up clean commit passes default HEAD~1..HEAD, while --base <baseSha> still catches it.
+  write(dir, "src/clean.mjs", "export const ok = true;\n");
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "clean follow-up").status, 0);
+  const followUpRun = spawnSync(process.execPath, [saved], { cwd: dir, encoding: "utf8" });
+  assert.equal(followUpRun.status, 0, followUpRun.stderr);
+  const baseRun = spawnSync(process.execPath, [saved, "--base", baseSha], { cwd: dir, encoding: "utf8" });
+  assert.equal(baseRun.status, 1, "--base <ref> must inspect <ref>..HEAD");
+  assert.match(baseRun.stderr, /src\/offending\.mjs/);
 });
 
 test("cleanup", () => {

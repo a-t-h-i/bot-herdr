@@ -2072,8 +2072,9 @@ async function main(argv) {
       const entry = T.report(root, id, { step, file, summary, from, to: flags.to ?? (process.env.BH_PARENT || null), status, receipt: compactReceipt(latest) });
       const isNewReport = T.board(root, id).length > beforeCount;
       try {
-        const reportPath = isAbsolute(file) ? file : join(root, file);
-        const md = readText(reportPath);
+        let task = null;
+        try { task = T.loadTask(root, id); } catch {}
+        const md = T.readTaskFile(root, task, file) || readText(isAbsolute(file) ? file : join(root, file));
         if (md) K.recordSourcedFacts(root, resolveKnowledgeAgent(from), md);
       } catch {}
       if (!lateStopped) completeNonWorktreeChild(root, id, from);
@@ -2465,7 +2466,7 @@ async function main(argv) {
           const parsedNorm = K.normalizeEntryText(K.parseKnowledgeProposal(text).text);
           return Boolean(parsedNorm && knownNorm.has(parsedNorm));
         };
-        const items = files.flatMap((file) => proposals(readText(isAbsolute(file) ? file : join(root, file))).filter((text) => !isKnown(text)).map((text) => ({ text, file })));
+        const items = files.flatMap((file) => proposals(T.readTaskFile(root, task, file)).filter((text) => !isKnown(text)).map((text) => ({ text, file })));
         return out(flags, items, (l) => l.map((x) => `- ${x.text} — ${x.file}`).join("\n") || "No new proposals.");
       }
       if (sub === "add") {

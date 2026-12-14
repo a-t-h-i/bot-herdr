@@ -263,6 +263,70 @@ test("bh report auto-records sourced+dated Fact proposals and leaves Standards, 
   assert.match(inbox.out, /Undated fact with source/);
 });
 
+test("bh report and bh knowledge inbox read reports across main checkout and task git worktree", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const K = await lib("lib/knowledge.mjs");
+  const { dir } = repoProject();
+  const task = T.newTask(dir, { request: "Worktree reports", steps: ["Main report", "Worktree report"] });
+  const wtDir = join(dir, ".bot-herdr", "worktrees", task.id);
+  mkdirSync(join(dir, ".bot-herdr", "worktrees"), { recursive: true });
+  gitIn(dir, "worktree", "add", "-q", "-b", `wt-${task.id}`, wtDir);
+  T.updateTask(dir, task.id, (rec) => {
+    rec.git = { mode: "worktree", branch: `wt-${task.id}`, path: wtDir };
+  });
+  const runAt = (cwd, args, env = {}) => {
+    const r = spawnSync(process.execPath, [BH, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, BH_APP_HOME: APP, XDG_CONFIG_HOME: join(tmp, "xdg"), HC_TERMINAL_ID: "", BH_AGENT: "", BH_PARENT: "", BH_LEAD: "", BH_ROLE: "", BH_STEP: "", ...env },
+    });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+
+  // Case A: report saved in main checkout, bh report + bh knowledge inbox invoked from worktree.
+  const mainReport = `.bot-herdr/tasks/${task.id}/reports/dev-main.md`;
+  mkdirSync(join(dir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(dir, mainReport), [
+    "## Summary",
+    "Finished step 1.",
+    "",
+    "## Knowledge Proposals",
+    "- Main report fact auto-records from worktree (source: core.mjs) [2026-12-14]",
+    "- Unsourced main report proposal stays in inbox",
+    "",
+  ].join("\n"));
+  const repA = runAt(wtDir, ["report", task.id, "--step", "1", "--file", mainReport, "done: step 1"], { BH_AGENT: "dev-wt" });
+  assert.equal(repA.code, 0, repA.err);
+  const devMdA = K.read(dir, "dev");
+  assert.match(devMdA, /Main report fact auto-records from worktree \(source: core\.mjs\) \[2026-12-14\]/);
+  assert.doesNotMatch(devMdA, /Unsourced main report proposal stays in inbox/);
+  const inboxFromWt = runAt(wtDir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxFromWt.code, 0, inboxFromWt.err);
+  assert.match(inboxFromWt.out, /Unsourced main report proposal stays in inbox/);
+  assert.doesNotMatch(inboxFromWt.out, /Main report fact auto-records from worktree/);
+
+  // Case B: report saved inside worktree, bh knowledge inbox invoked from main checkout.
+  const wtReport = `.bot-herdr/tasks/${task.id}/reports/dev-wt-only.md`;
+  mkdirSync(join(wtDir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(wtDir, wtReport), [
+    "## Summary",
+    "Finished step 2.",
+    "",
+    "## Knowledge Proposals",
+    "- Worktree report fact auto-records too (source: tasks.mjs) [2026-12-14]",
+    "- Unsourced worktree proposal is readable from main",
+    "",
+  ].join("\n"));
+  const repB = runAt(wtDir, ["report", task.id, "--step", "2", "--file", wtReport, "done: step 2"], { BH_AGENT: "dev-wt" });
+  assert.equal(repB.code, 0, repB.err);
+  const devMdB = K.read(dir, "dev");
+  assert.match(devMdB, /Worktree report fact auto-records too \(source: tasks\.mjs\) \[2026-12-14\]/);
+  const inboxFromMain = runAt(dir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxFromMain.code, 0, inboxFromMain.err);
+  assert.match(inboxFromMain.out, /Unsourced worktree proposal is readable from main/);
+  assert.doesNotMatch(inboxFromMain.out, /Worktree report fact auto-records too/);
+});
+
 test("bh report pairs task.uiShots beforeShot with --after-image and accepts repeatable --image", async () => {
   const T = await lib("lib/tasks.mjs");
   const M = await lib("lib/media.mjs");

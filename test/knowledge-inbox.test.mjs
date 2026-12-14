@@ -58,6 +58,63 @@ test("bh knowledge inbox: a task's proposals, minus those already recorded", asy
   assert.equal(run(["knowledge", "inbox", "--task", task.id]).out.trim(), "No new proposals.");
 });
 
+test("bh knowledge inbox: reads worktree reports in both directions (main->worktree and worktree->main)", async () => {
+  const T = await lib("lib/tasks.mjs");
+  const K = await lib("lib/knowledge.mjs");
+  const repoDir = mkdtempSync(join(tmp, "wt-repo-"));
+  const gitIn = (cwd, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+  assert.equal(gitIn(repoDir, "init", "-q").status, 0);
+  writeFileSync(join(repoDir, "index.mjs"), "export const ok = true;\n");
+  gitIn(repoDir, "add", "-A");
+  assert.equal(gitIn(repoDir, "commit", "-q", "-m", "init").status, 0);
+
+  const task = T.newTask(repoDir, { request: "Worktree inbox", steps: ["One", "Two"] });
+  const wtDir = join(repoDir, ".bot-herdr", "worktrees", task.id);
+  mkdirSync(join(repoDir, ".bot-herdr", "worktrees"), { recursive: true });
+  assert.equal(gitIn(repoDir, "worktree", "add", "-q", "-b", `wt-${task.id}`, wtDir).status, 0);
+  T.updateTask(repoDir, task.id, (rec) => {
+    rec.git = { mode: "worktree", branch: `wt-${task.id}`, path: wtDir };
+  });
+
+  const runIn = (cwd, args, env = {}) => {
+    const r = spawnSync(process.execPath, [BH, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, BH_APP_HOME: APP, HC_TERMINAL_ID: "", BH_AGENT: "", BH_ROLE: "", BH_PARENT: "", BH_LEAD: "", ...env },
+    });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+
+  // Case A: report saved in main checkout, bh report + bh knowledge inbox invoked from worktree.
+  const mainRel = `.bot-herdr/tasks/${task.id}/reports/main-side.md`;
+  mkdirSync(join(repoDir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(repoDir, mainRel), [
+    "## Knowledge Proposals",
+    "- Store root strips worktree suffix (source: core.mjs) [2026-12-14]",
+    "- Pending proposal in main checkout report",
+    "",
+  ].join("\n"));
+  assert.equal(runIn(wtDir, ["report", task.id, "--step", "1", "--file", mainRel, "done step 1"], { BH_AGENT: "dev-wt" }).code, 0);
+  assert.match(K.read(repoDir, "dev"), /Store root strips worktree suffix \(source: core\.mjs\) \[2026-12-14\]/);
+  const inboxA = runIn(wtDir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxA.code, 0, inboxA.err);
+  assert.match(inboxA.out, /Pending proposal in main checkout report/);
+  assert.doesNotMatch(inboxA.out, /Store root strips worktree suffix/);
+
+  // Case B: report saved inside worktree, bh knowledge inbox invoked from main checkout.
+  const wtRel = `.bot-herdr/tasks/${task.id}/reports/wt-side.md`;
+  mkdirSync(join(wtDir, `.bot-herdr/tasks/${task.id}/reports`), { recursive: true });
+  writeFileSync(join(wtDir, wtRel), [
+    "## Knowledge Proposals",
+    "- Pending proposal stored only in worktree",
+    "",
+  ].join("\n"));
+  T.report(repoDir, task.id, { step: 2, summary: "Done step 2", file: wtRel, from: "dev-wt" });
+  const inboxB = runIn(repoDir, ["knowledge", "inbox", "--task", task.id]);
+  assert.equal(inboxB.code, 0, inboxB.err);
+  assert.match(inboxB.out, /Pending proposal stored only in worktree/);
+});
+
 test("forBrief: Decisions only plus pointer, oversized Decisions cut cleanly by whole entries", async () => {
   const K = await lib("lib/knowledge.mjs");
   const root = mkdtempSync(join(tmp, "k-"));

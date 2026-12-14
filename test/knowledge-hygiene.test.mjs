@@ -130,3 +130,37 @@ test("K.fold with flagOlderThanDays: 90 flags >90d Facts with [stale >90d] witho
   assert.equal(second.changed, false);
   assert.equal(second.flaggedStaleFacts, 0);
 });
+
+test("K.fold with custom flagOlderThanDays: 30 stamps [stale >30d] and does not flag fresh facts mentioning old dates", () => {
+  const root = mkdtempSync(join(tmp, "fold-custom-stale-"));
+  const nowMs = Date.parse("2026-12-14T00:00:00Z");
+  K.write(root, "dev", [
+    "# dev: what I know about this project",
+    "",
+    "## Facts",
+    "- Fact older than 30d (source: old.mjs) [2026-10-01]",
+    "- Incident from 2020-01-01 fixed by retry queue (source: queue.mjs) [2026-12-10]",
+    "- Historical 2020-01-01 note re-verified 2026-12-01 (source: check.mjs)",
+    "- Already tagged fact (source: legacy.mjs) [2025-01-01] [stale >90d]",
+    "",
+  ].join("\n"));
+
+  const first = K.fold(root, "dev", { flagOlderThanDays: 30, nowMs });
+  assert.equal(first.changed, true);
+  assert.equal(first.flaggedStaleFacts, 1);
+  assert.equal(first.removedEntries, 0);
+
+  const md = K.read(root, "dev");
+  assert.match(md, /- Fact older than 30d \(source: old\.mjs\) \[2026-10-01\] \[stale >30d\]$/m);
+  assert.match(md, /- Incident from 2020-01-01 fixed by retry queue \(source: queue\.mjs\) \[2026-12-10\]$/m);
+  assert.match(md, /- Historical 2020-01-01 note re-verified 2026-12-01 \(source: check\.mjs\)$/m);
+  assert.match(md, /- Already tagged fact \(source: legacy\.mjs\) \[2025-01-01\] \[stale >90d\]$/m);
+
+  // Re-running with same or different threshold skips already-tagged bullets.
+  assert.equal(K.fold(root, "dev", { flagOlderThanDays: 30, nowMs }).flaggedStaleFacts, 0);
+  assert.equal(K.fold(root, "dev", { flagOlderThanDays: 90, nowMs }).flaggedStaleFacts, 0);
+
+  // normalizeEntryText strips arbitrary [stale >Nd] tags.
+  assert.equal(K.normalizeEntryText("Fact older than 30d (source: old.mjs) [2026-10-01] [stale >30d]"), "fact older than 30d");
+  assert.equal(K.normalizeEntryText("Fact [stale >30d] (source: old.mjs) [2026-10-01]"), "fact");
+});

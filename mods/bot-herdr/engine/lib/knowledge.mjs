@@ -55,7 +55,7 @@ export function normalizeEntryText(text) {
   while (s !== prev) {
     prev = s;
     s = s
-      .replace(/\s*\[stale\s*>\s*\d+d\]\s*$/i, "")
+      .replace(/\s*\[stale\s*>\s*\d+d\]/gi, "")
       .replace(/\s*\[\d{4}-\d{2}-\d{2}\]\s*$/, "")
       .replace(/\s*\(\s*source\s*:[^)]*\)\s*$/i, "")
       .replace(/\s*\[\s*source\s*:[^\]]*\]\s*$/i, "")
@@ -312,23 +312,33 @@ function pruneStaleSection(root, section, isNoted, archivedScripts, hasGit) {
 }
 
 const ISO_DATE_GLOBAL = /\b(\d{4}-\d{2}-\d{2})\b/g;
-const STALE_FACT_TAG = /\[stale\s*>\s*90d\]/i;
+const TRAILING_DATE_STAMP = /\[(\d{4}-\d{2}-\d{2})\]\s*$/;
+const STALE_FACT_TAG = /\[stale\s*>\s*\d+d\]/i;
 
-/** Flags Facts bullets whose ISO date is strictly older than `flagOlderThanDays` without deleting them. */
+function bulletDateMs(unit) {
+  const txt = unitText(unit);
+  const stamped = TRAILING_DATE_STAMP.exec(unit.lines[0]) ?? TRAILING_DATE_STAMP.exec(txt);
+  if (stamped) {
+    const ms = Date.parse(`${stamped[1]}T00:00:00Z`);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  const dates = [...txt.matchAll(ISO_DATE_GLOBAL)]
+    .map((m) => Date.parse(`${m[1]}T00:00:00Z`))
+    .filter((ms) => !Number.isNaN(ms));
+  return dates.length ? Math.max(...dates) : null;
+}
+
+/** Flags Facts bullets whose date is strictly older than `flagOlderThanDays` without deleting them. */
 function flagStaleFactsSection(section, flagOlderThanDays, nowMs) {
   const [head, ...rest] = section.split("\n");
   const units = unitsOf(rest);
   const cutoffMs = flagOlderThanDays * 86400000;
   let flagged = 0;
   for (const unit of units) {
-    if (!unit.bullet) continue;
-    const txt = unitText(unit);
-    if (STALE_FACT_TAG.test(txt)) continue;
-    const dates = [...txt.matchAll(ISO_DATE_GLOBAL)]
-      .map((m) => Date.parse(`${m[1]}T00:00:00Z`))
-      .filter((ms) => !Number.isNaN(ms));
-    if (dates.some((ms) => nowMs - ms > cutoffMs)) {
-      unit.lines[0] = `${unit.lines[0].trimEnd()} [stale >90d]`;
+    if (!unit.bullet || STALE_FACT_TAG.test(unitText(unit))) continue;
+    const dateMs = bulletDateMs(unit);
+    if (dateMs !== null && nowMs - dateMs > cutoffMs) {
+      unit.lines[0] = `${unit.lines[0].trimEnd()} [stale >${flagOlderThanDays}d]`;
       flagged++;
     }
   }
@@ -340,7 +350,7 @@ function flagStaleFactsSection(section, flagOlderThanDays, nowMs) {
  * bullets go first, then the oldest History entries (newest kept), and the oldest Facts only when
  * the file is still over its hard cap. A bullet a user noted is never dropped: their note is an
  * instruction, not a hint. When `flagOlderThanDays > 0`, Facts older than that are tagged
- * `[stale >90d]` without deletion. The version before is archived by `write`. `dryRun` says what it
+ * `[stale >Nd]` without deletion. The version before is archived by `write`. `dryRun` says what it
  * would do and changes nothing.
  */
 export function fold(root, agent, { maxChars = FOLD.maxChars, briefTarget = FOLD.briefTarget, dryRun = false, compactForBrief = false, pruneStale = true, extraArchivedScripts = [], flagOlderThanDays = 0, nowMs = Date.now() } = {}) {
