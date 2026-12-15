@@ -505,6 +505,27 @@ export function revertToRef(cwd, refName, { git = W.runGit } = {}) {
   }
 }
 
+/** Why reverting to the best ref is unsafe, or "" when it is safe: a verify checkpointed it, its parent is in HEAD's history, and the attempt was archived. */
+function revertBlocker(cwd, goal, archived, { git = W.runGit } = {}) {
+  if (!(Number.isInteger(Number(goal?.bestIteration)) && Number(goal?.bestIteration) > 0)) return "no verify passed the best ref";
+  const ref = goal?.bestCheckpoint ?? "";
+  if (!ref) return "no verify passed the best ref";
+  let parent = "";
+  try {
+    const sha = git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    parent = git(cwd, ["rev-parse", "--verify", `${sha}^`]);
+  } catch {
+    return `best ref ${ref} does not resolve to a snapshot with a parent`;
+  }
+  try {
+    git(cwd, ["merge-base", "--is-ancestor", parent, "HEAD"]);
+  } catch {
+    return `best ref ${ref} is outside the branch history`;
+  }
+  if (!archived?.ok) return `archive of the failed attempt failed (${clip(archived?.error ?? "unknown error", 100)})`;
+  return "";
+}
+
 // ── Single-Driver PID Claim (prevents concurrent Goal loops & blocks bh improve apply) ───
 
 const claimsDir = (root) => store(root, "goals");
@@ -605,6 +626,7 @@ export function initGoal(root, task, { criteria, maxSpendUsd = DEFAULT_MAX_SPEND
     bestPassedIds: [],
     bestCheckpoint: snap.ok ? snap.ref : null,
     bestHead: snap.ok ? snap.sha : null,
+    bestIteration: null,
     noProgressStreak: 0,
     seenFailedHashes: [],
     awaitingQa: false,
@@ -811,32 +833,48 @@ export function verifyGoal(root, taskId, {
 
   let checkpointRef = task.goal.bestCheckpoint ?? null;
   let bestHead = task.goal.bestHead ?? null;
+  let bestIteration = task.goal.bestIteration ?? null;
   let bestScore = prevBestScore;
   let bestPassedIds = [...prevBestPassed];
   let attemptRef = null;
+  let pinnedRef = null;
+  let keptTip = null;
   let reverted = false;
   let lesson = "";
   let bannedApproach = "";
   let improved = false;
+  const shortHead = String(head ?? "").slice(0, 7);
 
   if (isRegression) {
     const archived = snapshotTree(cwd, iterRef(task.id, iteration), `goal iter ${iteration} (archived regression): ${task.id}`, { git });
     if (archived.ok) attemptRef = archived.ref;
-    if (!noRevert && checkpointRef) {
+    const blocker = noRevert ? "revert disabled by noRevert" : revertBlocker(cwd, task.goal, archived, { git });
+    if (blocker) {
+      keptTip = blocker;
+      pinnedRef = attemptRef;
+      if (!archived.ok) {
+        const kept = `refs/bot-herdr/goal/${refSafe(task.id)}/kept-${iteration}`;
+        pinnedRef = gitOk(() => git(cwd, ["update-ref", kept, "HEAD"])) ? kept : null;
+      }
+    } else {
       const rev = revertToRef(cwd, checkpointRef, { git });
       reverted = rev.ok;
     }
+    const regLabel = regressed.length ? regressed.join(", ") : `score ${prevBestScore} → ${detPassedIds.length}`;
     lesson = !integrity.ok
       ? `Integrity guard blocked attempt: ${integrity.violations.map((v) => `${v.file} (${v.rule})`).join(", ")}.`
-      : `Attempt regressed ${regressed.length ? regressed.join(", ") : `score ${prevBestScore} → ${detPassedIds.length}`}; reverted to ${checkpointRef ?? "best"}.`;
+      : keptTip
+        ? `Attempt regressed ${regLabel}; kept tip ${shortHead}: ${keptTip}; pinned at ${pinnedRef ?? "none"}.`
+        : `Attempt regressed ${regLabel}; reverted to ${checkpointRef ?? "best"}.`;
     bannedApproach = hypothesis ? clip(hypothesis, 180) : clip(lesson, 180);
   } else if (detPassedIds.length > prevBestScore || !checkpointRef) {
     const snap = snapshotTree(cwd, bestRef(task.id), `goal best iter ${iteration} (${detPassedIds.length}/${detResults.length}): ${task.id}`, { git });
+    improved = detPassedIds.length > prevBestScore;
     if (snap.ok) {
       checkpointRef = snap.ref;
       bestHead = snap.sha;
+      if (improved) bestIteration = iteration;
     }
-    improved = detPassedIds.length > prevBestScore;
     bestScore = Math.max(prevBestScore, detPassedIds.length);
     bestPassedIds = [...detPassedIds];
   }
@@ -884,6 +922,8 @@ export function verifyGoal(root, taskId, {
     diff,
     checkpointRef,
     attemptRef,
+    pinnedRef,
+    keptTip,
     reverted,
     improved,
     repeatedHash,
@@ -921,6 +961,7 @@ export function verifyGoal(root, taskId, {
     t.goal.bestPassedIds = bestPassedIds;
     t.goal.bestCheckpoint = checkpointRef;
     t.goal.bestHead = bestHead;
+    t.goal.bestIteration = bestIteration;
     t.goal.noProgressStreak = noProgressStreak;
     t.goal.sameErrorStreak = sameErrorStreak;
     t.goal.lastErrorSig = errorSig;
@@ -957,7 +998,8 @@ export function verifyGoal(root, taskId, {
     T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration}: deterministic checks PASS (${detPassedIds.length}/${detResults.length}); awaiting independent QA review for ${pendingQa.join(", ")}.`, from: "goal-verifier" });
   } else {
     const failSummary = ordered.filter((r) => !r.ok).slice(0, 3).map((r) => `${r.id}: ${firstLine(r.observed)}`).join(" | ");
-    const revertNote = reverted ? ` [reverted to ${checkpointRef}; archived at ${attemptRef}]` : "";
+    const keptNote = keptTip ? ` [kept tip ${shortHead}: ${keptTip}; pinned at ${pinnedRef ?? "none"}]` : "";
+    const revertNote = reverted ? ` [reverted to ${checkpointRef}; archived at ${attemptRef}]` : keptNote;
     T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration} FAIL (${passed.length}/${ordered.length}): ${failSummary}${revertNote}`, from: "goal-verifier" });
   }
   if (baseTestFailures.length) {
@@ -979,6 +1021,8 @@ export function verifyGoal(root, taskId, {
     failed,
     pendingQa,
     regressed,
+    pinnedRef,
+    keptTip,
     reverted,
     improved,
     checkpointRef,
