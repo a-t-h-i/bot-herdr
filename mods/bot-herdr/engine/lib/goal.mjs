@@ -706,7 +706,7 @@ export function isIndependentQaGate(gate, { allowEmpty = true } = {}) {
   return isIndependentQaName(from);
 }
 
-const isPinGate = (g) => Boolean(g) && g.verdict === "PASS" && isIndependentQaGate(g) && Boolean(g.scriptHashes);
+const isPinGate = (g) => Boolean(g) && g.verdict === "PASS" && isIndependentQaGate(g, { allowEmpty: false }) && Boolean(g.scriptHashes);
 
 /** Script content hashes pinned by independent QA PASS gates on this Goal. */
 export function qaScriptPins(task) {
@@ -743,6 +743,14 @@ export function pinnableTree(cwd, root, base, contract, { git = W.runGit } = {})
   return auditGoalTree(cwd, base, contract, { git, root, pins }).violations.length === 0;
 }
 
+function sameScriptHashes(seen, current) {
+  if (!seen || typeof seen !== "object") return false;
+  const seenKeys = Object.keys(seen).sort();
+  const currentKeys = Object.keys(current ?? {}).sort();
+  if (seenKeys.length !== currentKeys.length) return false;
+  return currentKeys.every((rel, i) => rel === seenKeys[i] && seen[rel] === current[rel]);
+}
+
 /** True when the latest verify on this exact tree was blocked only by goal_script_tampered and the current tree is pinnable. */
 export function tamperOnlyBlock(root, task, cwd, contract) {
   const latest = T.iterations(root, task.id, { limit: 1 }).at(-1);
@@ -751,6 +759,7 @@ export function tamperOnlyBlock(root, task, cwd, contract) {
   if (!violations.every((v) => v?.rule === "goal_script_tampered")) return false;
   const tree = goalChangeHash(cwd);
   if (latest.head !== tree.head || latest.diff !== tree.diff) return false;
+  if (!sameScriptHashes(latest.scriptHashes, frozenScriptHashes(cwd, root, contract))) return false;
   return pinnableTree(cwd, root, contract.base ?? task.base, contract);
 }
 
@@ -798,6 +807,7 @@ export function verifyGoal(root, taskId, {
   const cwd = W.taskCwd(task, root);
   const iteration = Number(task.goal.iteration ?? 0) + 1;
   const { head, diff } = goalChangeHash(cwd, { git });
+  const scriptHashes = frozenScriptHashes(cwd, root, contract);
 
   // Step 1: Anti-tamper & script-hash integrity audit
   const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root, pins: qaScriptPins(task) });
@@ -918,6 +928,10 @@ export function verifyGoal(root, taskId, {
     } else {
       const rev = revertToRef(cwd, checkpointRef, { git });
       reverted = rev.ok;
+      if (!rev.ok) {
+        keptTip = `revert to ${checkpointRef} failed (${clip(rev.error)})`;
+        pinnedRef = attemptRef;
+      }
     }
     const regLabel = regressed.length ? regressed.join(", ") : `score ${prevBestScore} → ${detPassedIds.length}`;
     lesson = !integrity.ok
@@ -979,6 +993,7 @@ export function verifyGoal(root, taskId, {
     regressed,
     head,
     diff,
+    scriptHashes,
     checkpointRef,
     attemptRef,
     pinnedRef,

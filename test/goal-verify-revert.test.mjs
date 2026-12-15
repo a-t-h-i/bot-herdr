@@ -160,6 +160,34 @@ test("failed verify still reverts to a best ref a verify passed and archived", (
   assert.match(note.text, /\[reverted to .*; archived at .*\]/);
 });
 
+test("failed verify keeps and reports the tip when git reset fails after all revert blockers pass", () => {
+  const { dir, task, wt } = setupGoal();
+  put(wt, "a.txt", "good\n");
+  const r1 = G.verifyGoal(dir, task.id);
+  assert.equal(r1.improved, true);
+
+  rmSync(join(wt, "a.txt"));
+  const gitNoReset = (cwd, args, env) => {
+    if (args[0] === "reset") throw new Error("simulated reset failure");
+    return W.runGit(cwd, args, env);
+  };
+  const r2 = G.verifyGoal(dir, task.id, { git: gitNoReset });
+  assert.equal(r2.verdict, "FAIL");
+  assert.equal(r2.reverted, false);
+  assert.match(r2.keptTip, /revert to .* failed \(.*simulated reset failure/i);
+  assert.equal(r2.attemptRef, G.iterRef(task.id, 2));
+  assert.equal(r2.pinnedRef, G.iterRef(task.id, 2));
+  const row = T.iterations(dir, task.id).at(-1);
+  assert.equal(row.reverted, false);
+  assert.equal(row.keptTip, r2.keptTip);
+  assert.equal(row.pinnedRef, G.iterRef(task.id, 2));
+  assert.match(row.lesson, /kept tip [0-9a-f]{7}: revert to .* failed/i);
+  const note = T.board(dir, task.id, { kinds: ["note"] }).at(-1);
+  assert.match(note.text, /kept tip [0-9a-f]{7}: revert to .* failed/i);
+  assert.doesNotMatch(note.text, /reverted to/);
+  assert.equal(existsSync(join(wt, "a.txt")), false);
+});
+
 test("legacy Goal with a best ref but no bestIteration keeps the tip", () => {
   const { dir, task, wt } = setupGoal();
   put(wt, "a.txt", "good\n");

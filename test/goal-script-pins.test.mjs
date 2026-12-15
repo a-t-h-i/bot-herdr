@@ -49,11 +49,14 @@ const pinsCriteria = [
   { id: "c2", kind: "qa", text: "independent QA review passes" },
 ];
 
-function setupPinsGoal(criteria = [{ id: "c1", kind: "command", command: "node scripts/verify.mjs", text: "verify passes" }], { gitignore = "" } = {}) {
+function setupPinsGoal(
+  criteria = [{ id: "c1", kind: "command", command: "node scripts/verify.mjs", text: "verify passes" }],
+  { gitignore = "", scriptPath = "scripts/verify.mjs", script = 'import { existsSync } from "node:fs"; process.exit(existsSync("ok.txt") ? 0 : 1);\n' } = {},
+) {
   const dir = mkdtempSync(join(tmp, "pins-"));
   git(dir, "init", "-q", "-b", "main");
   put(dir, "README.md", "# pins\n");
-  put(dir, "scripts/verify.mjs", 'import { existsSync } from "node:fs"; process.exit(existsSync("ok.txt") ? 0 : 1);\n');
+  put(dir, scriptPath, script);
   if (gitignore) put(dir, ".gitignore", gitignore);
   git(dir, "add", "-A");
   assert.equal(git(dir, "commit", "-q", "-m", "init").status, 0);
@@ -260,4 +263,54 @@ test("an intermediate-milestone QA PASS gate with only a tampered script stores 
   const res = G.verifyGoal(dir, task.id);
   assert.equal(res.verdict, "FAIL");
   assert.ok(res.tamperViolations.some((v) => v.rule === "goal_script_tampered"));
+});
+
+test("a frozen shared script swapped after a tamper-only blocked verify refuses the QA PASS pin", () => {
+  const criteria = [
+    { id: "c1", kind: "command", command: "bh scripts run verify", text: "verify passes" },
+    { id: "c2", kind: "qa", text: "independent QA review passes" },
+  ];
+  const { dir, task, wt } = setupPinsGoal(criteria, {
+    gitignore: "/.bot-herdr/*\n",
+    scriptPath: ".bot-herdr/scripts/verify.mjs",
+    script: "process.exit(1);\n",
+  });
+  put(dir, ".bot-herdr/scripts/verify.mjs", "process.exit(2);\n");
+  const blocked = G.verifyGoal(dir, task.id);
+  assert.equal(blocked.verdict, "FAIL");
+  assert.ok(blocked.tamperViolations.length > 0);
+  assert.ok(blocked.tamperViolations.every((v) => v.rule === "goal_script_tampered"));
+
+  put(dir, ".bot-herdr/scripts/verify.mjs", "process.exit(0);\n");
+  const tree = G.goalChangeHash(wt);
+  assert.equal(tree.head, blocked.head);
+  assert.equal(tree.diff, blocked.diff);
+  const contract = G.loadFrozenContract(task.id).contract;
+  assert.equal(G.tamperOnlyBlock(dir, T.loadTask(dir, task.id), wt, contract), false);
+
+  put(dir, ".bot-herdr/reports/qa.md", "# qa\n");
+  const before = (T.loadTask(dir, task.id).gates ?? []).length;
+  const qa = bh(dir, ["gate", task.id, "--verdict", "PASS", "--file", ".bot-herdr/reports/qa.md", "qa pin"], { BH_AGENT: "qa-1", BH_ROLE: "review" });
+  assert.notEqual(qa.code, 0);
+  assert.equal((T.loadTask(dir, task.id).gates ?? []).length, before);
+  const res = G.verifyGoal(dir, task.id);
+  assert.equal(res.verdict, "FAIL");
+  assert.ok(res.tamperViolations.some((v) => v.rule === "goal_script_tampered" && v.file === ".bot-herdr/scripts/verify.mjs"));
+});
+
+test("a PASS gate with no from stores no script pin verify accepts", () => {
+  const { dir, task, wt } = setupPinsGoal(pinsCriteria);
+  put(wt, "scripts/verify.mjs", "process.exit(0);\n");
+  const blocked = G.verifyGoal(dir, task.id);
+  assert.equal(blocked.verdict, "FAIL");
+  assert.ok(blocked.tamperViolations.length > 0);
+
+  put(dir, ".bot-herdr/reports/qa.md", "# qa\n");
+  const gate = bh(dir, ["gate", task.id, "--verdict", "PASS", "--file", ".bot-herdr/reports/qa.md", "human pin"]);
+  assert.equal(gate.code, 0, gate.err || gate.out);
+  const gateRow = (T.loadTask(dir, task.id).gates ?? []).at(-1);
+  assert.equal(gateRow?.from, null);
+  const res = G.verifyGoal(dir, task.id);
+  assert.equal(res.verdict, "FAIL");
+  assert.ok(res.tamperViolations.some((v) => v.rule === "goal_script_tampered" && v.file === "scripts/verify.mjs"));
 });
