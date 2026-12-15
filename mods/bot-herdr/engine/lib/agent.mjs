@@ -476,7 +476,7 @@ function isWorktreeUnchanged(child) {
 }
 
 // Input that is not the user's own words: a child's report, a brief update, Main's notices, answers (logged by bh answer).
-const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake |The user answered your questions)/;
+export const MACHINE_INPUT = /^\s*(?:<hc from=|\[hc from=|## Brief update|\[ship-ready|\[wake\]|\[wake |Reopened:|The user answered your questions)/;
 
 /** Runs the agent until the user quits. `first`: a message to start with. */
 /** A Claude Code permission denial as a flag line: the tool and the path or command it was refused. */
