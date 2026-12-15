@@ -3,8 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { MARK, GLYPH, SPACE, LINE, RADIUS, TYPE_SCALE, ICON, stateTone, readable, looping } from "./look.js";
-import { alpha } from "./working.js";
+import { MARK, GLYPH, SPACE, LINE, RADIUS, TYPE_SCALE, ICON, stateTone, readable, mix, looping } from "./look.js";
 
 /** The three badge kinds: word, state token and icon (null when the kind draws its own mark). */
 export const BADGES = {
@@ -22,23 +21,23 @@ export function badgeKind(status) {
 }
 
 /** A soft-tint status pill: readable state-tone word, with its disc, alert icon or animated dots. */
-export function statusBadge(c, kind, { id = null } = {}) {
+export function statusBadge(c, kind, { id = null, surface = c.ground } = {}) {
   const def = BADGES[kind];
   if (!def) return null;
   const tone = stateTone(c, def.state);
-  const ink = readable(tone, c.fill, 4.5, c.ink);
+  const fill = mix(surface, tone, 0.14);
+  const ink = readable(tone, fill, 4.5, c.ink);
   let el = h_flex()
-    .relative()
     .flex_none()
     .h(LINE.md)
     .px(SPACE[2])
     .gap(SPACE[1])
     .items_center()
     .rounded(RADIUS.control)
+    .bg(fill)
     .text_size(TYPE_SCALE.metadata)
     .text_color(ink)
-    .accessibility_label(def.label)
-    .child(div().absolute().inset_0().rounded(RADIUS.control).bg(alpha(tone, 0.14)));
+    .accessibility_label(def.label);
   if (kind === "completed") {
     el = el
       .child(div().flex_none().size(MARK).rounded_full().bg(tone).flex().items_center().justify_center()

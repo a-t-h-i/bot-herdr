@@ -26,7 +26,7 @@ for (const f of readdirSync(MODS)) {
 }
 const STUB = "const fn = () => proxy; const proxy = new Proxy(fn, { get(_t, k) { return (k === 'then' || typeof k === 'symbol') ? undefined : (..._a) => proxy; }, apply() { return proxy; } });";
 const FS = 'export * from "node:fs/promises"; export const exists = async () => false;';
-const SPECIAL = new Set(["shared", "setShared", "run", "layout", "settings"]);
+const SPECIAL = new Set(["shared", "setShared", "run", "layout", "settings", "readTextFile"]);
 const HERDR_STUB = STUB + \`
 const store = new Map();
 globalThis.__bhRuns = globalThis.__bhRuns || [];
@@ -35,7 +35,8 @@ const setShared = (k, v) => { store.set(k, v); };
 const run = (...a) => { globalThis.__bhRuns.push(a); };
 const layout = () => null;
 const settings = () => ({ zoom: 1 });
-export { shared, setShared, run, layout, settings };
+const readTextFile = async () => null;
+export { shared, setShared, run, layout, settings, readTextFile };
 \`;
 export async function resolve(spec, ctx, next) {
   return names.has(spec) ? { url: "stub:" + spec, shortCircuit: true } : next(spec, ctx);
@@ -53,7 +54,7 @@ export async function load(url, ctx, next) {
 }
 `;
 register(`data:text/javascript,${encodeURIComponent(HOOK)}`);
-const { planStatusWord, planRows, openAsked } = await import("../mods/bot-herdr/plansview.js");
+const { planStatusWord, planRows, openAsked, planWork, recordKind } = await import("../mods/bot-herdr/plansview.js");
 const { PAGES, showPage } = await import("../mods/bot-herdr/pages.js");
 
 test("planStatusWord names the three plan states and capitalises anything else", () => {
@@ -99,6 +100,28 @@ test("openAsked keeps only the open question sets and flattens each set's questi
   ]);
   assert.deepEqual(openAsked(null), []);
   assert.deepEqual(openAsked({}), []);
+});
+
+test("a started plan routes by its thread kind, not its goal criteria configuration", () => {
+  const taskWithCriteria = {
+    id: "p-task", status: "task", task: "t-task", goal: { criteria: [{ id: "c1", text: "bh check" }] },
+  };
+  const goalPlan = { id: "p-goal", status: "task", task: "g-goal", goal: null };
+  assert.equal(recordKind({ kind: "task", goal: { criteria: [] } }), "task");
+  assert.equal(recordKind({ kind: "goal" }), "goal");
+  assert.equal(recordKind({ mode: "goal" }), "goal");
+  assert.equal(recordKind(null), "task");
+
+  assert.deepEqual(planWork(taskWithCriteria, { "t-task": "task" }, {}), {
+    target: "t-task", kind: "task", label: "Open task",
+  });
+  const taskRecord = recordKind({ kind: "task", goal: { criteria: [{ id: "c1" }] } });
+  assert.equal(planWork(taskWithCriteria, {}, { "t-task": taskRecord }).label, "Open task");
+  assert.deepEqual(planWork(goalPlan, { "g-goal": "goal" }, {}), {
+    target: "g-goal", kind: "goal", label: "Open goal",
+  });
+  assert.equal(planWork(taskWithCriteria, {}, {}).label, "Open task", "unknown defaults to task");
+  assert.equal(planWork({ status: "ready", task: null, goal: null }, {}, {}), null);
 });
 
 test("pages.js puts Plans between Tasks and Goals, and showPage('plans') selects that page", () => {

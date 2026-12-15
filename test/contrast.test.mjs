@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { palette, contrastOf, agentInk, LIGHT, DARK, STATE, stateTone, readable } from "../mods/bot-herdr/look.js";
+import { palette, contrastOf, agentInk, LIGHT, DARK, STATE, stateTone, readable, mix } from "../mods/bot-herdr/look.js";
 
 const snapshot = JSON.parse(readFileSync(new URL("./fixtures/herdr-themes.json", import.meta.url), "utf8"));
 
@@ -72,11 +72,16 @@ for (const theme of themes) {
       }
     }
 
-    // Status badge text reads at AA against the card fill for every state tone.
-    for (const state of ["done", "working", "failed"]) {
-      const ink = readable(stateTone(c, state), c.fill, 4.5, c.ink);
-      const r = contrastOf(ink, c.fill);
-      assert.ok(r >= 4.5, fail(theme, `badge ${state}`, ink, c.fill, r, "4.5"));
+    // Status badge text reads at AA against the opaque tinted pill actually painted: the state
+    // tone mixed 14% over the page ground or the card fill, whichever surface the pill sits on.
+    for (const surface of ["ground", "fill"]) {
+      for (const state of ["done", "working", "failed"]) {
+        const tone = stateTone(c, state);
+        const fill = mix(c[surface], tone, 0.14);
+        const ink = readable(tone, fill, 4.5, c.ink);
+        const r = contrastOf(ink, fill);
+        assert.ok(r >= 4.5, fail(theme, `badge ${state} on ${surface}`, ink, fill, r, "4.5"));
+      }
     }
 
     const bubble = contrastOf(c.bubbleEdge, c.bubble);

@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { register } from "node:module";
 
@@ -58,4 +58,15 @@ test("badges carry their exact labels and shipped icons where they have one", ()
   for (const badge of Object.values(BADGES)) {
     if (badge.icon) assert.equal(existsSync(`${MODS}/icons/${badge.icon}.svg`), true, `missing icon ${badge.icon}`);
   }
+});
+
+test("the plan sheet draws open questions from asked and shares Answer in Chat with the Plans row", () => {
+  const plandoc = readFileSync(`${MODS}/plandoc.js`, "utf8");
+  const plansview = readFileSync(`${MODS}/plansview.js`, "utf8");
+  assert.match(plandoc, /export function openAsked/);
+  assert.match(plandoc, /openAsked\(p\)/);
+  assert.match(plandoc, /sectionLabel\(c, "Open questions"\)/);
+  assert.match(plandoc, /export function answerInChatButton/);
+  assert.match(plansview, /import \{[^}]*answerInChatButton[^}]*\} from "\.\/plandoc\.js"/);
+  assert.doesNotMatch(plansview, /showPage\("chat"\)/);
 });

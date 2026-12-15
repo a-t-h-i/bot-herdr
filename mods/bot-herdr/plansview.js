@@ -3,15 +3,15 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { settings, setShared } from "herdr";
+import { settings, setShared, shared, readTextFile } from "herdr";
 import { SIZE, SPACE, TYPE_SCALE, CONTROL, RADIUS, stateTone, clickable } from "./look.js";
 import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
 import { stateView } from "./switch.js";
 import { actionButton } from "./button.js";
-import { sectionLabel, openFullPlan } from "./plandoc.js";
+import { sectionLabel, openFullPlan, openAsked, answerInChatButton } from "./plandoc.js";
 import { bhJson, projectDir } from "./bh.js";
-import { activeStage, openWork, showPage, viewShown } from "./pages.js";
+import { activeStage, openWork, showPage, viewShown, THREAD_KINDS } from "./pages.js";
 import { appKeyAction } from "./rowkeys.js";
 import { KEYMAP_OPEN } from "./keymap.js";
 
@@ -59,18 +59,29 @@ export function planRows(list) {
   return rows.map((entry) => entry.row);
 }
 
-/** The open question sets of a `bh plan show` answer, each `{ id, title, questions: [text...] }`. */
-export function openAsked(show) {
-  const asked = Array.isArray(show?.asked) ? show.asked : [];
-  return asked
-    .filter((set) => set && typeof set === "object" && set.status === "open")
-    .map((set) => ({
-      id: typeof set.id === "string" ? set.id : String(set.id ?? ""),
-      title: typeof set.title === "string" ? set.title : "",
-      questions: (Array.isArray(set.questions) ? set.questions : [])
-        .map((q) => (typeof q === "string" ? q : typeof q?.text === "string" ? q.text : ""))
-        .filter(Boolean),
-    }));
+export { openAsked };
+
+/** The started plan's thread id, or null when the plan has none. */
+export function planTarget(r) {
+  if (typeof r?.task === "string" && r.task) return r.task;
+  if (typeof r?.goal === "string" && r.goal) return r.goal;
+  return null;
+}
+
+/** A task.json record's work page kind: a Goal for `kind: "goal"` or legacy `mode: "goal"`, else a task. */
+export function recordKind(rec) {
+  return rec && typeof rec === "object" && (rec.kind === "goal" || rec.mode === "goal") ? "goal" : "task";
+}
+
+/** A started plan's work: its thread id, "goal" or "task" kind and button label; null while unstarted. */
+export function planWork(r, sharedKinds = null, cachedKinds = null) {
+  if (r?.status !== "task") return null;
+  const target = planTarget(r);
+  if (!target) return null;
+  const s = sharedKinds && typeof sharedKinds === "object" ? sharedKinds[target] : null;
+  const c = cachedKinds && typeof cachedKinds === "object" ? cachedKinds[target] : null;
+  const kind = s === "goal" || s === "task" ? s : c === "goal" || c === "task" ? c : "task";
+  return { target, kind, label: kind === "goal" ? "Open goal" : "Open task" };
 }
 
 /** Logs a part that failed to draw; never throws while reporting. */
@@ -86,6 +97,7 @@ export class Plans {
   init(_given, cx) {
     this.data = null; // the last list's rows
     this.open = {}; // plan id -> its open question sets
+    this.kinds = {}; // thread id -> "task" | "goal" read from task.json
     this.failed = false;
     this.busy = false;
     this.shown = false;
@@ -135,20 +147,29 @@ export class Plans {
       const got = await bhJson(["plan", "list"], { cwd: projectDir() });
       const ok = Array.isArray(got);
       this.failed = !ok;
-      if (ok) {
-        const rows = planRows(got);
-        const unstarted = rows.filter((r) => r.status === "grilling" || r.status === "ready");
-        const open = {};
-        await Promise.all(unstarted.map(async (r) => {
-          const show = await bhJson(["plan", "show", r.id], { cwd: projectDir() });
-          if (show) open[r.id] = openAsked(show);
-        }));
-        this.data = rows;
-        this.open = open;
-      }
+      if (ok) await this.fill(planRows(got));
       this.busy = false;
       cx.notify();
     });
+  }
+
+  /** Reads the unstarted plans' open questions and the started plans' thread kinds into the view. */
+  async fill(rows) {
+    const unstarted = rows.filter((r) => r.status === "grilling" || r.status === "ready");
+    const open = {};
+    const kinds = /** @type {Record<string, string> | null} */ (shared(THREAD_KINDS));
+    await Promise.all([
+      ...unstarted.map(async (r) => {
+        const show = await bhJson(["plan", "show", r.id], { cwd: projectDir() });
+        if (show) open[r.id] = openAsked(show);
+      }),
+      ...rows.filter((r) => r.status === "task").map((r) => {
+        const target = planTarget(r);
+        return target ? this.syncKind(target, kinds) : null;
+      }),
+    ]);
+    this.data = rows;
+    this.open = open;
   }
 
   render(cx) {
@@ -253,6 +274,20 @@ export class Plans {
       .filter((g) => g.rows.length > 0);
   }
 
+  /** Reads a started plan's task.json once per target to learn its page kind, unless THREAD_KINDS has it. */
+  async syncKind(target, sharedKinds) {
+    const known = sharedKinds && typeof sharedKinds === "object" ? sharedKinds[target] : null;
+    if (known === "goal" || known === "task") return;
+    if (Object.prototype.hasOwnProperty.call(this.kinds, target)) return;
+    let rec = null;
+    try {
+      rec = JSON.parse((await readTextFile(`${projectDir()}/.bot-herdr/tasks/${target}/task.json`)) ?? "null");
+    } catch {
+      rec = null;
+    }
+    this.kinds[target] = recordKind(rec);
+  }
+
   openPlan(id, cx) {
     cx.spawn(async (cx) => {
       const why = await openFullPlan(id);
@@ -261,14 +296,20 @@ export class Plans {
     });
   }
 
+  /** The "Open task" / "Open goal" button for a started plan's thread. */
+  workButton(c, r, work) {
+    return h_flex().pt(SPACE[1]).child(actionButton(c, `bh-plan-row-${r.id}-open-work`, work.label, (_e, cx) => {
+      cx.stop_propagation();
+      openWork(work.kind, work.target);
+    }, { tone: "secondary" }));
+  }
+
   /** One plan: title, status and round, open questions with Answer in Chat, and Open task or goal when started. */
   row(c, r) {
     const sets = this.open && this.open[r.id] ? this.open[r.id] : [];
     const questions = sets.flatMap((set) => (Array.isArray(set.questions) ? set.questions : []));
     const problem = this.problem?.id === r.id ? this.problem.text : "";
-    const started = r.status === "task";
-    const target = typeof r.task === "string" && r.task ? r.task : typeof r.goal === "string" && r.goal ? r.goal : null;
-    const goal = Boolean(r.goal);
+    const work = planWork(r, shared(THREAD_KINDS), this.kinds);
     const el = v_flex()
       .role("list_item")
       .w_full()
@@ -281,10 +322,7 @@ export class Plans {
       .child(div().truncate().text_size(TYPE_SCALE.body).font_medium().text_color(c.textPrimary).child(r.title))
       .child(div().truncate().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child(`${r.word} · Round ${r.round}`))
       .when(questions.length > 0, (el) => el.child(this.openQuestions(c, r, questions)))
-      .when(started && Boolean(target), (el) => el.child(h_flex().pt(SPACE[1]).child(actionButton(c, `bh-plan-row-${r.id}-open-work`, goal ? "Open goal" : "Open task", (_e, cx) => {
-        cx.stop_propagation();
-        openWork(goal ? "goal" : "task", target);
-      }, { tone: "secondary" }))))
+      .when(Boolean(work), (el) => el.child(this.workButton(c, r, work)))
       .when(Boolean(problem), (el) => el.child(div().text_size(TYPE_SCALE.metadata).text_color(c.textMuted).child(problem)));
     return clickable(el, c, `bh-plan-row-${r.id}`, { fill: c.hover });
   }
@@ -296,9 +334,6 @@ export class Plans {
       .child(div().text_size(TYPE_SCALE.metadata).font_medium().text_color(stateTone(c, "needsYou"))
         .child(`${questions.length} open question${questions.length === 1 ? "" : "s"}`))
       .children(questions.map((text) => div().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(text)))
-      .child(h_flex().pt(SPACE[1]).child(actionButton(c, `bh-plan-row-${r.id}-answer`, "Answer in Chat", (_e, cx) => {
-        cx.stop_propagation();
-        showPage("chat");
-      }, { tone: "secondary" })));
+      .child(h_flex().pt(SPACE[1]).child(answerInChatButton(c, `bh-plan-row-${r.id}-answer`)));
   }
 }

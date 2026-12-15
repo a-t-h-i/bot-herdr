@@ -11,7 +11,7 @@ import { alpha } from "./working.js";
 import { colors } from "./theme.js";
 import { blocks } from "./doc.js";
 import { bh, enc, projectDir } from "./bh.js";
-import { sendFromChat, startPlanGoal, startPlanTask } from "./pages.js";
+import { sendFromChat, startPlanGoal, startPlanTask, showPage } from "./pages.js";
 import { pageComposer, resetComposer } from "./composer.js";
 import { GOAL_START_PRESETS } from "./tasksview.js";
 
@@ -135,6 +135,28 @@ export function sectionLabel(c, text) {
     .items_center()
     .child(div().flex_none().text_size(TYPE.sm).font_semibold().text_color(c.muted).child(text))
     .child(div().flex_1().h(HAIR).bg(c.edge));
+}
+
+/** The open question sets of a `bh plan show` answer, each `{ id, title, questions: [text...] }`. */
+export function openAsked(show) {
+  const asked = Array.isArray(show?.asked) ? show.asked : [];
+  return asked
+    .filter((set) => set && typeof set === "object" && set.status === "open")
+    .map((set) => ({
+      id: typeof set.id === "string" ? set.id : String(set.id ?? ""),
+      title: typeof set.title === "string" ? set.title : "",
+      questions: (Array.isArray(set.questions) ? set.questions : [])
+        .map((q) => (typeof q === "string" ? q : typeof q?.text === "string" ? q.text : ""))
+        .filter(Boolean),
+    }));
+}
+
+/** The "Answer in Chat" button shared by the Plans row and the plan sheet: goes to Chat without reaching the row. */
+export function answerInChatButton(c, id) {
+  return actionButton(c, id, "Answer in Chat", (_e, cx) => {
+    cx.stop_propagation();
+    showPage("chat");
+  }, { tone: "secondary" });
 }
 
 /** One link on a comment: its label, run on a click without reaching the row it is in. */
@@ -475,6 +497,7 @@ export class PlanDoc {
 
   sheetBody(c, p) {
     const all = openFirst(p.comments);
+    const asked = openAsked(p).flatMap((set) => set.questions);
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -485,10 +508,20 @@ export class PlanDoc {
       .child(p.markdown
         ? this.lines(c, p)
         : div().text_size(TYPE.md).text_color(c.muted).child("No draft yet: the panel is still asking."))
+      .when(asked.length > 0, (el) => el.child(this.openQuestionsSection(c, p, asked)))
       .when(all.some((x) => !x.line), (el) => el.child(v_flex()
         .gap(SPACE[3])
         .child(sectionLabel(c, "Your comments on the plan"))
         .children(all.filter((x) => !x.line).map((x) => this.commentNote(c, x)))));
+  }
+
+  /** "Open questions": each open question with Answer in Chat, drawn under the draft. */
+  openQuestionsSection(c, p, questions) {
+    return v_flex()
+      .gap(SPACE[1])
+      .child(sectionLabel(c, "Open questions"))
+      .children(questions.map((text) => div().text_size(TYPE.sm).text_color(c.ink).child(text)))
+      .child(h_flex().pt(SPACE[1]).child(answerInChatButton(c, `bh-plan-doc-answer-${p.id}`)));
   }
 
   /** The draft in pieces (a heading, an item, a paragraph…), each one a click away from a comment. */
