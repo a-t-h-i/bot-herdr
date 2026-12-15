@@ -192,7 +192,8 @@ export function composerIsFolded({ expanded = false, pane = null, paneNow = null
 /** Records the first time the user writes to a thread's lead from its thread composer. */
 export function markChatThread(id) {
   if (!id || id === "main" || shared(CHAT_THREADS)?.[id]) return;
-  setShared(CHAT_THREADS, { ...(shared(CHAT_THREADS) ?? {}), [id]: new Date().toISOString() });
+  const marked = /** @type {Record<string, string>} */ (shared(CHAT_THREADS) ?? {});
+  setShared(CHAT_THREADS, { ...marked, [id]: new Date().toISOString() });
 }
 
 /** A model pane row: `{ heading }` for a harness's name, `{ value, label, harness, note }` for a model.

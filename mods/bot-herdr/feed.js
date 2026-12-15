@@ -436,8 +436,10 @@ export function mainItems(text, { since = 0, floor = null, launched = [] } = {})
  * A thread's conversation (`threads/<id>/conversation.jsonl`) read for Main Chat: its user turns
  * and lead replies after turn `since`, none older than `floor` (ISO), labelled for the thread.
  * Returns the items, oldest first, and the last turn number read.
+ * @param {string} text
+ * @param {{ id: string, since?: number, floor?: string | null, title: string, lead: string }} opts
  */
-export function threadItems(text, { id, since = 0, floor = null, title, lead } = {}) {
+export function threadItems(text, { id, since = 0, floor = null, title, lead }) {
   const items = [];
   const label = `${title} - ${lead}`;
   let n = since;
