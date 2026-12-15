@@ -75,11 +75,14 @@ export class Sidebar {
     }
     navCache.busy = true;
     cx.spawn(async (cx) => {
-      const got = await bhJson(["nav"], { cwd: projectDir() });
-      navCache.busy = false;
-      navCache.at = Date.now();
-      if (got) navCache.nav = got;
-      cx.notify();
+      try {
+        const got = await bhJson(["nav"], { cwd: projectDir() });
+        if (got) navCache.nav = got;
+      } finally {
+        navCache.busy = false;
+        navCache.at = Date.now();
+        cx.notify();
+      }
     });
   }
 
