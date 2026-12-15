@@ -41,6 +41,20 @@ test("every turn's reply is logged, and past its cap the log keeps the newest ha
   assert.equal(texts().at(-1), String(REPLY_LOG_MAX - 1));
 });
 
+test("automatic wakes and reopened notices are machine input, user words are not", async () => {
+  const { MACHINE_INPUT } = await import("../mods/bot-herdr/engine/lib/agent.mjs");
+  for (const input of [
+    "[wake] The user answered your question: continue this cycle.",
+    "[wake] goal reason",
+    "Reopened: ship failed",
+    "[wake x]",
+    '<hc from="a">x</hc>',
+  ]) assert.equal(MACHINE_INPUT.test(input), true, input);
+  for (const input of ["Please reopen the task", "wake up and fix the badge"]) {
+    assert.equal(MACHINE_INPUT.test(input), false, input);
+  }
+});
+
 test("a late or handled child report leaves nothing in the chat", async () => {
   const { toChat, HANDLED, NO_REPLY } = await import("../mods/bot-herdr/engine/lib/agent.mjs");
   const report = '<hc from="t7 design">Done — .bot-herdr/tasks/t/reports/design.md</hc>';

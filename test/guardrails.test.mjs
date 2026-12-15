@@ -429,12 +429,12 @@ test("bh task new under Main starts the task's lead from a kickoff handover; --n
   assert.match(kickoff, new RegExp(`^## Handover: .* \\(${id}, kickoff\\)\nMake the export work on Safari`));
   const calls = hcCalls().map((c) => c.argv);
   const started = calls.find((a) => a[0] === "run");
-  assert.deepEqual(started.slice(0, 4), ["run", "--bg", "--name", `lead-${id.split("-").pop()}`]);
+  assert.deepEqual(started.slice(0, 4), ["run", "--bg", "--name", "make-the-export-work-on-lead"]);
   const tail = started.slice(started.indexOf("agent"));
   assert.deepEqual(tail.slice(0, 8), ["agent", "sub-orchestrator", "--mode", "sub", "--task", id, "--thread", id]);
   assert.equal(started.at(-1), kickoff, "the kickoff is the boot prompt");
   assert.ok(calls.some((a) => a[0] === "label" && a.includes(`bot-herdr.thread=${id}`) && a.includes("bot-herdr.role=sub")));
-  assert.equal(T.loadTask(dir, id).lead.name, `lead-${id.split("-").pop()}`);
+  assert.equal(T.loadTask(dir, id).lead.name, "make-the-export-work-on-lead");
   assert.ok(convo.readTurns(dir, "main").some((t) => t.role === "system" && t.ref === id));
   rmSync(LOG, { force: true });
   assert.equal(run(["task", "new", "Another one", "--no-lead"], dir, { BH_ROLE: "main" }).code, 0);

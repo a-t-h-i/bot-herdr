@@ -3,6 +3,8 @@
 
 export const KEEP = 300; // entries kept across restarts
 export const SHOWN = 40; // entries drawn at once
+export const KIDS_FOLD_OVER = 6; // child-response groups with more replies than this start folded
+export const kidsOpenByDefault = (count) => count <= KIDS_FOLD_OVER;
 
 /** The file an agent writes its reply to (brief.js tells it): its address, `/` as `_`. */
 export function replyFile(outbox, address) {
@@ -426,6 +428,30 @@ export function mainItems(text, { since = 0, floor = null, launched = [] } = {})
       seen.add(t.ref);
       items.push({ kind: "launch", thread: t.ref, text: words, at });
     }
+  }
+  return { items, n };
+}
+
+/**
+ * A thread's conversation (`threads/<id>/conversation.jsonl`) read for Main Chat: its user turns
+ * and lead replies after turn `since`, none older than `floor` (ISO), labelled for the thread.
+ * Returns the items, oldest first, and the last turn number read.
+ * @param {string} text
+ * @param {{ id: string, since?: number, floor?: string | null, title: string, lead: string }} opts
+ */
+export function threadItems(text, { id, since = 0, floor = null, title, lead }) {
+  const items = [];
+  const label = `${title} - ${lead}`;
+  let n = since;
+  for (const line of String(text ?? "").split("\n")) {
+    const t = parseTurn(line);
+    if (!t || t.n <= since) continue;
+    n = Math.max(n, t.n);
+    if (floor && String(t.at ?? "") < floor) continue;
+    if (t.role !== "user" && t.role !== "lead") continue;
+    const base = { id: `thread-${id}-turn-${t.n}`, at: t.at, text: t.text, thread: id, label };
+    if (t.role === "user") items.push({ ...base, kind: "me" });
+    else items.push({ ...base, kind: "agent", from: { address: null, name: lead, tile: null } });
   }
   return { items, n };
 }

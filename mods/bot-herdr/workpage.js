@@ -14,6 +14,7 @@ import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
 import { stateView } from "./switch.js";
 import { actionButton } from "./button.js";
+import { badgeKind, statusBadge } from "./badge.js";
 import { sectionLabel } from "./plandoc.js";
 import { bhJson, projectDir } from "./bh.js";
 import { activeStage, showPage, viewShown, OPEN_TASK, OPEN_WORK, THREAD_KINDS } from "./pages.js";
@@ -134,7 +135,7 @@ export class WorkPage {
   selectFirst(cx) {
     if (this.selected || this.narrow()) return;
     const first = this.order()[0];
-    if (first) this.select(first.id, cx, "conversation", { focus: false });
+    if (first) this.select(first.id, cx, "steps", { focus: false });
   }
 
   /** Tracks newly arrived needs-you threads (one-shot pulse) and newly finished threads (2 s highlight). */
@@ -170,9 +171,9 @@ export class WorkPage {
     });
   }
 
-  /** This page's own threads (the list asks for one kind; a goal never shows on Tasks). */
+  /** This page's own threads (the list asks for one kind; a goal never shows on Tasks; planning threads leave it). */
   rows() {
-    return threadRows(this.data).filter((r) => (r.kind === "goal") === (this.view === "goals"));
+    return threadRows(this.data).filter((r) => (r.kind === "goal") === (this.view === "goals") && r.stage !== "planning");
   }
 
   groups() {
@@ -192,7 +193,7 @@ export class WorkPage {
    * Shows a thread on the right with its own composer, and names it the focus target so its box
    * takes the keyboard a tick later. Called from a click, a key or a timer; never from render.
    */
-  select(id, cx, sub = "conversation", { focus = true } = {}) {
+  select(id, cx, sub = "steps", { focus = true } = {}) {
     if (!id) return;
     this.peek.close(cx);
     this.selected = id;
@@ -383,6 +384,7 @@ export class WorkPage {
     const chosen = t.id === this.selected;
     const pulsing = t.state === "needsYou" && this.pulsingNeeds.has(t.id) && !reducedMotion();
     const hl = this.finishing.get(t.id);
+    const kind = badgeKind(t.state);
     return clickable(
       v_flex().relative().role("list_item").aria_selected(chosen).w_full().px(SPACE[3]).py(SPACE[2]).gap(SPACE[1]).rounded(RADIUS.control)
         .when(chosen || picked, (el) => el.bg(c.hover))
@@ -390,7 +392,12 @@ export class WorkPage {
         .on_click((_e, cx) => this.select(t.id, cx))
         .when(Boolean(hl), (el) => el.child(div().id(`bh-thread-hl-${t.id}`).absolute().inset_0().rounded(RADIUS.control).bg(stateTone(c, "done")).opacity(hl === "on" ? 0.14 : 0).transition("opacity", MOTION.highlight)))
         .child(div().id(`bh-thread-title-${t.id}`).truncate().text_size(TYPE_SCALE.body).font_medium().text_color(threadTone(c, t.state)).opacity(pulsing ? 0.35 : 1).transition("opacity", MOTION.arrive).child(t.title))
-        .child(div().id(`bh-row-summary-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t))),
+        .when(Boolean(kind), (el) => el.child(
+          h_flex().gap(SPACE[2]).items_center()
+            .child(div().id(`bh-row-summary-${t.id}`).flex_1().min_w(0).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t)))
+            .child(statusBadge(c, kind, { id: `bh-thread-badge-${t.id}` })),
+        ))
+        .when(!kind, (el) => el.child(div().id(`bh-row-summary-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t)))),
       c,
       `bh-thread-row-${t.id}`,
       { fill: c.hover },
@@ -407,7 +414,7 @@ export class WorkPage {
       : v_flex().size_full().items_center().justify_center().child(stateView(c, {
         id: `bh-${this.view}-pick`,
         title: this.view === "goals" ? "Pick a goal" : "Pick a task",
-        line: "Its conversation, steps, changes and agents show here.",
+        line: "Its steps and changes show here.",
       }));
     return div().flex_1().min_w(0).h_full().relative().when(this.peek.isOpen(), (el) => el.pr(PEEK_WIDTH)).child(body);
   }

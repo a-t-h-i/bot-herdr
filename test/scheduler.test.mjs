@@ -316,8 +316,8 @@ test("bh wake start is idempotent: it starts bh-wake once, labelled role=wake; a
 test("an exited lead terminal is treated as dead by wakeThread and mid-cycle scheduler recovery", async () => {
   const dir = project();
   const g = goal(dir, { state: "running", cycle: 1 });
-  const exited = [{ address: "t-dead", name: TH.leadName(g.id), state: "exited", labels: { "bot-herdr.thread": g.id, "bot-herdr.role": "sub" } }];
-  T.updateTask(dir, g.id, (t) => void (t.lead = { name: TH.leadName(g.id), address: "t-dead" }));
+  const exited = [{ address: "t-dead", name: TH.leadName(g), state: "exited", labels: { "bot-herdr.thread": g.id, "bot-herdr.role": "sub" } }];
+  T.updateTask(dir, g.id, (t) => void (t.lead = { name: TH.leadName(g), address: "t-dead" }));
   const direct = fakeHc(exited);
   const woke = TH.wakeThread(dir, g.id, { message: "[wake cycle 2] recover", kind: "cycle", hc: direct.hc });
   assert.equal(woke.woke, true);
@@ -364,7 +364,7 @@ test("quota-reset auto-retry via scheduler.tick: fires once from handover, delet
   assert.deepEqual(QR.readQuotaRetries(dir).pending, {}, "fired and skipped entries are deleted immediately");
 
   // Second tick 30s later must not refire.
-  const afterHc = fakeHc([{ address: "t-lead", name: TH.leadName(runningGoal.id), state: "working", labels: { "bot-herdr.thread": runningGoal.id, "bot-herdr.role": "sub" } }]);
+  const afterHc = fakeHc([{ address: "t-lead", name: TH.leadName(runningGoal), state: "working", labels: { "bot-herdr.thread": runningGoal.id, "bot-herdr.role": "sub" } }]);
   const second = await tick(dir, afterHc.hc, T0 + 6 * MIN + 30_000, { openQuestions: [{ id: "q1", thread: breakerGoal.id }] });
   assert.equal(second.quotaRetries.length, 0);
   assert.equal(afterHc.runs().length, 0);

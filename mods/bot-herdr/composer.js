@@ -27,7 +27,7 @@ import {
   agents as reported, panes, terminals, spaces, focused, settings, run, hc, knownAgents, pickFolder, exec, window as herdrWindow,
   shared, setShared, appHome,
 } from "herdr";
-import { showSettings, hold } from "./pages.js";
+import { showSettings, hold, CHAT_THREADS } from "./pages.js";
 import { SIZE, MOTION, ICON, TYPE, TYPE_SCALE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, RADIUS, MARK, DOT, PIP, HAIR, GLYPH, CLEAR, tint, readable, textWidth, rowsFor, baseName, upFrom, filterEntries, togglePick, sizeText, clickable, pressable, focusable, spinning, springing, timed } from "./look.js";
 import { composerSendMode, composerPlaceholder } from "./signals.js";
 import { actionButton } from "./button.js";
@@ -189,6 +189,13 @@ export function composerIsFolded({ expanded = false, pane = null, paneNow = null
   return Boolean(!expanded && !pane && paneNow !== "ask" && !(filesCount > 0) && !(queuedCount > 0));
 }
 
+/** Records the first time the user writes to a thread's lead from its thread composer. */
+export function markChatThread(id) {
+  if (!id || id === "main" || shared(CHAT_THREADS)?.[id]) return;
+  const marked = /** @type {Record<string, string>} */ (shared(CHAT_THREADS) ?? {});
+  setShared(CHAT_THREADS, { ...marked, [id]: new Date().toISOString() });
+}
+
 /** A model pane row: `{ heading }` for a harness's name, `{ value, label, harness, note }` for a model.
  * @typedef {{ heading?: string, value?: string, label?: string, harness?: any, note?: string }} ModelRow
  */
@@ -248,6 +255,7 @@ export class Composer {
     this.mode = null; // "start" after /new: the @ list offers only agents to start
     this.starts = []; // agents we started and are waiting to see, to mark them as briefed
     this.pane = null; // "suggest" | "attach" | "spaces"
+    this.closeArm = null; // the space id whose Close Project button is armed
     this.at = 0;
     this.offset = 0; // first suggestion row shown when there are more than fit
     this.ready = false; // a pane's first frame is drawn closed, then opens, so it animates
@@ -357,6 +365,7 @@ export class Composer {
   }
 
   setFocused(on, cx) {
+    if (!on) this.disarmClose();
     if (this.focused === on) return;
     this.focused = on;
     cx.notify();
@@ -517,6 +526,7 @@ export class Composer {
   /** A model picked in the pane: the Orchestrator moves to it (and its harness); the pane closes. */
   pickLeadModel(value, cx) {
     const lead = this.leadEntry();
+    this.disarmClose();
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -865,8 +875,13 @@ export class Composer {
     const was = this.pane;
     this.trigger = trigger;
     if (trigger) this.open("suggest", cx);
-    else if (this.pane === "suggest") this.pane = null;
-    else if (this.pane) this.pane = null;
+    else if (this.pane === "suggest") {
+      this.disarmClose();
+      this.pane = null;
+    } else if (this.pane) {
+      this.disarmClose();
+      this.pane = null;
+    }
     if (this.pane === "suggest" && (was !== "suggest" || trigger?.query !== this.lastQuery)) {
       this.at = 0;
       this.offset = 0;
@@ -879,18 +894,22 @@ export class Composer {
   // sees the pane change).
   open(pane, cx) {
     if (this.pane === pane) return;
+    this.disarmClose();
     this.pane = pane;
     cx.notify();
   }
 
   toggle(pane, cx) {
-    if (this.pane === pane) this.pane = null;
-    else this.open(pane, cx);
+    if (this.pane === pane) {
+      this.disarmClose();
+      this.pane = null;
+    } else this.open(pane, cx);
     this.input.focus();
     cx.notify();
   }
 
   close(cx) {
+    if (this.disarmClose()) return cx.notify();
     // Esc on the questions puts them away; the bar brings them back.
     if (!this.pane && this.paneNow() === "ask") return this.minimiseAsk(cx);
     if (this.pane === "suggest") this.dismissed = this.text;
@@ -929,6 +948,7 @@ export class Composer {
     }
     this.text = this.input.value();
     this.trigger = lists ? triggerAt(this.text, t.start + 1) : null;
+    if (!this.trigger) this.disarmClose();
     this.pane = this.trigger ? "suggest" : null;
     this.at = 0;
     this.offset = 0;
@@ -1014,6 +1034,7 @@ export class Composer {
       this.files.push(file);
       if (isImage(path) && !shown[path]) fresh.push(path);
     }
+    this.disarmClose();
     this.pane = null;
     this.expanded = true;
     this.input.focus();
@@ -1166,6 +1187,7 @@ export class Composer {
   /** "Open folder…": the folder picked in the browser becomes a new space. */
   openSpace(folder, cx) {
     this.browse = null;
+    this.disarmClose();
     this.pane = null;
     this.browseSearch.set_value("");
     hold();
@@ -1185,6 +1207,7 @@ export class Composer {
 
   /** A space row's "Open in new window": the pane closes, the current chat stays put. */
   openSpaceNewWindow(space, cx) {
+    this.disarmClose();
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -1196,6 +1219,7 @@ export class Composer {
     const [folder] = this.browseTarget();
     if (!folder) return;
     this.browse = null;
+    this.disarmClose();
     this.pane = null;
     this.browseSearch.set_value("");
     this.input.focus();
@@ -1428,6 +1452,7 @@ export class Composer {
       this.files = [];
       this.input.set_value("");
       this.text = "";
+      this.disarmClose();
       this.pane = null;
       this.trigger = null;
       this.mode = null;
@@ -1501,6 +1526,7 @@ export class Composer {
       this.files = [];
       this.input.set_value("");
       this.text = "";
+      this.disarmClose();
       this.pane = null;
       this.trigger = null;
       this.mode = null;
@@ -1569,8 +1595,8 @@ export class Composer {
   }
 
   /**
-   * A message to a thread whose lead is stopped or asleep: `bh thread wake` logs it and delivers
-   * it when the lead boots, so nothing races a terminal that is not there yet.
+   * A message to a thread whose lead is stopped or asleep: `bh thread wake --log-user` logs it and
+   * delivers it when the lead boots, so nothing races a terminal that is not there yet.
    */
   wakeThread(content, keptFiles, { fromInput = false } = {}, cx) {
     const payload = messageText(String(content?.text ?? "").trim(), keptFiles.map((f) => f.path));
@@ -1580,7 +1606,8 @@ export class Composer {
     const id = this.hooks.sent?.({ text: payload, files: keptFiles.map((f) => f.name), paths: keptFiles.map((f) => f.path), to: [{ address: null, name: "lead" }], pending: true }, cx);
     cx.notify();
     cx.spawn(async (cx) => {
-      const r = await bh(["thread", "wake", this.threadKey, "--message", payload], { cwd: projectDir() });
+      markChatThread(this.threadKey);
+      const r = await bh(["thread", "wake", this.threadKey, "--message", payload, "--log-user"], { cwd: projectDir() });
       this.sending = false;
       if (r.code === 0) {
         if (id) this.hooks.acked?.(id, {}, cx);
@@ -1606,6 +1633,7 @@ export class Composer {
    * that starts what is sent, so the lead does not log it twice; "" when it could not be logged.
    */
   async turnTag(text) {
+    markChatThread(this.threadKey);
     try {
       const r = await bh(["say", this.threadKey, text, "--json"], { cwd: projectDir() });
       const n = r.code === 0 ? JSON.parse(r.stdout)?.n : null;
@@ -1810,6 +1838,7 @@ export class Composer {
    * (`hooks.fold(cx)` moves the keyboard there); a page that cannot leaves the box as it is.
    */
   fold(cx) {
+    if (this.disarmClose()) return cx.notify();
     if (!this.hooks.fold) return;
     this.expanded = false;
     this.hooks.fold(cx);
@@ -2374,7 +2403,7 @@ export class Composer {
 
   // ── The pane that grows out of the top ─────────────────────────────────────────────────────
 
-  /** A row in the spaces pane: a click switches to it here; its end button opens it in a new window. */
+  /** A row in the spaces pane: a click switches to it here; its end buttons open or close it. */
   spaceRow(c, s, i, total, current) {
     return clickable(
       h_flex().h(ROW).px(SPACE[3]).gap(SPACE[3]).items_center().rounded(SIZE.nested)
@@ -2387,7 +2416,8 @@ export class Composer {
         .when(Boolean(s.branch), (el) => el.child(div().text_size(TYPE.sm).text_color(c.faint).truncate().child(s.branch)))
         .child(div().flex_1())
         .when(Boolean(s.status), (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child(s.status === "blocked" ? "needs you" : s.status)))
-        .child(this.spaceNewWindowButton(c, s)),
+        .child(this.spaceNewWindowButton(c, s))
+        .child(this.spaceCloseButton(c, s)),
       c,
       this.id(`bc-sp-${s.id}`),
     );
@@ -2397,6 +2427,40 @@ export class Composer {
   switchSpace(s, cx) {
     hold();
     run("space.select", { id: s.id });
+    this.disarmClose();
+    this.pane = null;
+    this.input.focus();
+    cx.notify();
+  }
+
+  /** Clears an armed Close Project button; returns whether one was armed. */
+  disarmClose() {
+    if (this.closeArm === null) return false;
+    this.closeArm = null;
+    return true;
+  }
+
+  /** A space row's Close Project button: the first click arms it, the second closes that space. */
+  spaceCloseButton(c, s) {
+    const armed = this.closeArm === s.id;
+    const label = armed ? "Confirm close" : "Close Project";
+    return actionButton(c, this.id(`bc-sp-close-${s.id}`), label, (_e, cx) => {
+      cx.stop_propagation();
+      this.closeSpace(s, cx);
+    }, { tone: armed ? "danger" : "secondary" })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  }
+
+  /** Closes the armed space and the pane; it never switches this window's space. */
+  closeSpace(s, cx) {
+    if (this.closeArm !== s.id) {
+      this.closeArm = s.id;
+      cx.notify();
+      return;
+    }
+    this.disarmClose();
+    hold();
+    run("space.close", { id: s.id });
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -2469,6 +2533,7 @@ export class Composer {
         .child(h_flex().h(ROW).px(SPACE[3]).items_center().text_size(TYPE.xs).text_color(c.muted).child("Or drop files on the composer"));
     } else {
       const list = this.allSpaces();
+      if (!list.some((s) => s.id === this.closeArm)) this.closeArm = null;
       const current = this.space()?.id;
       const shown = list.slice(0, 7);
       size = { w: 420, h: 12 + (shown.length + 1) * ROW };
@@ -2937,5 +3002,6 @@ export function resetComposer(comp) {
   comp.files = [];
   comp.input.set_value("");
   comp.text = "";
+  comp.disarmClose();
   comp.pane = null;
 }

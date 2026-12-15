@@ -1,5 +1,5 @@
-// The pages of the bot-herdr layout: the five destinations the sidebar (sidebar.js) moves between
-// (Chat, Tasks, Goals, Library and Settings, plus herdr's Terminals), the
+// The pages of the bot-herdr layout: the six destinations the sidebar (sidebar.js) moves between
+// (Chat, Tasks, Plans, Goals, Library and Settings, plus herdr's Terminals), the
 // sub-tab open inside a destination, and where a view that used to be its own destination is
 // reached from now. Pure helpers plus the calls that switch, shared by every view.
 
@@ -7,13 +7,14 @@ import { layout, run, shared, setShared } from "herdr";
 import { setFocusTarget } from "./focus.js";
 
 export const STACK = "pages";
-/** The outer stack: the five destinations, or herdr's own terminals. */
+/** The outer stack: the six destinations, or herdr's own terminals. */
 export const STAGE = "stage";
 
 /** The destinations, in order (the sidebar draws its own list: Chat first, Settings at the foot). */
 export const PAGES = [
   { id: "chat", icon: "page-chat", label: "Chat" },
   { id: "tasks", icon: "page-tasks", label: "Tasks" },
+  { id: "plans", icon: "page-plans", label: "Plans" },
   { id: "goals", icon: "page-goals", label: "Goals" },
   { id: "library", icon: "page-library", label: "Library" },
   { id: "settings", icon: "page-settings", label: "Settings", gear: true },
@@ -26,7 +27,7 @@ export const PAGES = [
 const WHERE = {
   chat: ["chat"],
   terminals: ["terminals"],
-  plans: ["tasks"],
+  plans: ["plans"],
   threads: ["tasks"],
   knowledge: ["library", "knowledge"],
   learning: ["library", "learning"],
@@ -41,6 +42,7 @@ export const SUB = "bot-herdr.sub";
 export const HOLD = "bot-herdr.hold";
 /** A message another page wants sent the chat's way ({ text, at }): the composer sends it. */
 export const OUTGOING = "bot-herdr.outgoing";
+export const CHAT_THREADS = "bot-herdr.chat-threads"; // thread id → ISO time the user first wrote to its lead from a thread composer
 /** A task to show open on its thread: { id, at } (the chat's task widget sets it). */
 export const OPEN_TASK = "bot-herdr.open-task";
 /** The task or goal Tasks or Goals should open: { kind: "task" | "goal", id, at }; a null id is the list. */
@@ -106,7 +108,7 @@ export function viewShown(id, root = layout()) {
 /**
  * Shows a destination, or the view that used to be one, and names it the focus target (focus.js):
  * "chat" puts the keyboard in its composer,
- * "terminals" shows herdr's panes, "plans" and "threads" Tasks, "issues" Library › Issues,
+ * "terminals" shows herdr's panes, "plans" the Plans page, "threads" Tasks, "issues" Library › Issues,
  * "metrics" Settings › Usage.
  */
 export function showPage(id) {

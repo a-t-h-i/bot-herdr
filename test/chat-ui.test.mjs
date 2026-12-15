@@ -180,11 +180,35 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.doesNotMatch(sendTextBlock, /this\.input\.set_value/);
 
   const paneSrc = modSrc("threadpane.js");
+  // Child groups default open up to six replies; a click remembers the toggle by group id.
+  assert.doesNotMatch(chatSrc, /this\.kidsOpen\b/);
+  assert.match(chatSrc, /this\.kidsToggled = load\("kids", \{\}\);/);
+  assert.match(chatSrc, /const open = this\.kidsToggled\[e\.id\] \?\? kidsOpenByDefault\(e\.children\.length\);/);
+  assert.match(chatSrc, /this\.openKids\(e\.id, open, cx\)/);
+  const openKids = chatSrc.slice(chatSrc.indexOf("  openKids(id, open, cx) {"), chatSrc.indexOf("  /**\n   * One child's reply in an opened group"));
+  assert.match(openKids, /this\.kidsToggled\[id\] = !open;/);
+  assert.match(openKids, /save\("kids", this\.kidsToggled\);/);
+  assert.match(openKids, /cx\.notify\(\);/);
   // Polling only while a thread is shown on the page on screen (viewShown resolves its destination).
   assert.match(paneSrc, /cx\.timer\.every\(QUESTIONS_MS,\s*\(cx\)\s*=>\s*\{\s*if\s*\(this\.threadId && viewShown\(/);
   assert.match(paneSrc, /import \{[^}]*viewShown[^}]*\} from "\.\/pages\.js"/);
   // Library › Knowledge reads its files only while that sub-tab is the one showing.
   assert.match(modSrc("knowledge.js"), /if \(viewShown\("knowledge"\)\) this\.reload\(cx\)/);
+});
+
+test("thread mirror: addLogged skips only the tracked thread's own lead replies by reply-log key, not its workers'", () => {
+  const chatSrc = modSrc("chat.js");
+  assert.match(chatSrc, /this\.threadLeads = load\("threadLeads", \{\}\); \/\/ thread id → its lead's reply-log key, so only the lead's reply-log lines are left to readThreads/);
+  const learn = chatSrc.slice(chatSrc.indexOf("  async learnThreadLeads() {"), chatSrc.indexOf("  /** One tracked thread's conversation text"));
+  assert.match(learn, /fileKey\(task\.lead\.address\)/);
+  assert.match(learn, /if \(this\.threadLeads\[id\] !== nextLead\) \{\s*this\.threadLeads\[id\] = nextLead;\s*save\("threadLeads", this\.threadLeads\);/);
+  const poll = chatSrc.slice(chatSrc.indexOf("  poll(cx) {"), chatSrc.indexOf("  /**\n   * Every turn in every reply log"));
+  assert.ok(poll.indexOf("this.learnThreadLeads(") > 0);
+  assert.ok(poll.indexOf("this.learnThreadLeads(") < poll.indexOf("this.readLogs("));
+  const addLogged = chatSrc.slice(chatSrc.indexOf("  addLogged(key, line, live, cx) {"), chatSrc.indexOf("  /** The working line moves"));
+  assert.match(addLogged, /const trackedLead = this\.threadLeads\?\.\[line\.thread\];/);
+  assert.match(addLogged, /shared\(CHAT_THREADS\)\?\.\[line\.thread\] && trackedLead && key === trackedLead\) return;/);
+  assert.doesNotMatch(addLogged, /line\.name === trackedLead/);
 });
 
 test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of its agents", () => {

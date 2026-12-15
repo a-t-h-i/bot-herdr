@@ -11,7 +11,7 @@ import { alpha } from "./working.js";
 import { colors } from "./theme.js";
 import { blocks } from "./doc.js";
 import { bh, enc, projectDir } from "./bh.js";
-import { sendFromChat, startPlanGoal, startPlanTask } from "./pages.js";
+import { sendFromChat, startPlanGoal, startPlanTask, showPage } from "./pages.js";
 import { pageComposer, resetComposer } from "./composer.js";
 import { GOAL_START_PRESETS } from "./tasksview.js";
 
@@ -137,6 +137,28 @@ export function sectionLabel(c, text) {
     .child(div().flex_1().h(HAIR).bg(c.edge));
 }
 
+/** The open question sets of a `bh plan show` answer, each `{ id, title, questions: [text...] }`. */
+export function openAsked(show) {
+  const asked = Array.isArray(show?.asked) ? show.asked : [];
+  return asked
+    .filter((set) => set && typeof set === "object" && set.status === "open")
+    .map((set) => ({
+      id: typeof set.id === "string" ? set.id : String(set.id ?? ""),
+      title: typeof set.title === "string" ? set.title : "",
+      questions: (Array.isArray(set.questions) ? set.questions : [])
+        .map((q) => (typeof q === "string" ? q : typeof q?.text === "string" ? q.text : ""))
+        .filter(Boolean),
+    }));
+}
+
+/** The "Answer in Chat" button shared by the Plans row and the plan sheet: goes to Chat without reaching the row. */
+export function answerInChatButton(c, id) {
+  return actionButton(c, id, "Answer in Chat", (_e, cx) => {
+    cx.stop_propagation();
+    showPage("chat");
+  }, { tone: "secondary" });
+}
+
 /** One link on a comment: its label, run on a click without reaching the row it is in. */
 function commentLink(c, id, size, label, run, tone) {
   return clickable(
@@ -158,12 +180,24 @@ function commentLink(c, id, size, label, run, tone) {
 /**
  * A comment of yours: a quiet line with the accent at its edge, then its links (Resolve, Edit,
  * Delete; Reopen and Delete once resolved). `actions.key` makes the links' ids; each link is
- * `(cx) => void`. `link` is the links' text size; `danger` puts Delete in the danger tone. Shared
- * by the work pages, the chat and the plan sheet.
+ * `(cx) => void`. `link` is the links' text size; `danger` puts Delete in the danger tone.
+ * `buttons` draws them as always-visible action buttons instead. Shared by the work pages, the
+ * chat and the plan sheet.
  */
-export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false } = {}) {
+export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false, buttons = false } = {}) {
   const open = comment.open !== false;
-  const at = (name, label, run, tone = c.faint) => commentLink(c, `${actions.key}-${name}`, link, label, run, tone);
+  const at = (name, label, run, color = c.faint, tone = "secondary") => (
+    buttons
+      ? actionButton(c, `${actions.key}-${name}`, label, (_e, cx) => {
+          cx.stop_propagation();
+          run(cx);
+        }, { tone })
+      : commentLink(c, `${actions.key}-${name}`, link, label, run, color)
+  );
+  const links = (el) => el
+    .when(open, (row) => row.child(at("resolve", "Resolve", actions.resolve)).child(at("edit", "Edit", actions.edit)))
+    .when(!open && Boolean(actions.reopen), (row) => row.child(at("reopen", "Reopen", actions.reopen)))
+    .child(at("delete", "Delete", actions.delete, danger ? c.danger : c.faint, "danger"));
   return h_flex()
     .flex_none()
     .gap(SPACE[3])
@@ -171,9 +205,8 @@ export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false
     .when(!open, (el) => el.opacity(0.55))
     .child(div().flex_none().w(SPACE[1]).h_full().min_h(SPACE[5]).rounded(PIP).bg(c.accent))
     .child(div().flex_1().min_w(0).text_size(TYPE.sm).line_height(`${LINE.sm}px`).text_color(c.muted).when(!open, (el) => el.line_through()).child(comment.text))
-    .when(open, (el) => el.child(at("resolve", "Resolve", actions.resolve)).child(at("edit", "Edit", actions.edit)))
-    .when(!open && Boolean(actions.reopen), (el) => el.child(at("reopen", "Reopen", actions.reopen)))
-    .child(at("delete", "Delete", actions.delete, danger ? c.danger : c.faint));
+    .when(buttons, (el) => el.child(links(h_flex().flex_none().gap(SPACE[2]).items_center())))
+    .when(!buttons, (el) => links(el));
 }
 
 /**
@@ -464,6 +497,7 @@ export class PlanDoc {
 
   sheetBody(c, p) {
     const all = openFirst(p.comments);
+    const asked = openAsked(p).flatMap((set) => set.questions);
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -474,10 +508,20 @@ export class PlanDoc {
       .child(p.markdown
         ? this.lines(c, p)
         : div().text_size(TYPE.md).text_color(c.muted).child("No draft yet: the panel is still asking."))
+      .when(asked.length > 0, (el) => el.child(this.openQuestionsSection(c, p, asked)))
       .when(all.some((x) => !x.line), (el) => el.child(v_flex()
         .gap(SPACE[3])
         .child(sectionLabel(c, "Your comments on the plan"))
         .children(all.filter((x) => !x.line).map((x) => this.commentNote(c, x)))));
+  }
+
+  /** "Open questions": each open question with Answer in Chat, drawn under the draft. */
+  openQuestionsSection(c, p, questions) {
+    return v_flex()
+      .gap(SPACE[1])
+      .child(sectionLabel(c, "Open questions"))
+      .children(questions.map((text) => div().text_size(TYPE.sm).text_color(c.ink).child(text)))
+      .child(h_flex().pt(SPACE[1]).child(answerInChatButton(c, `bh-plan-doc-answer-${p.id}`)));
   }
 
   /** The draft in pieces (a heading, an item, a paragraph…), each one a click away from a comment. */

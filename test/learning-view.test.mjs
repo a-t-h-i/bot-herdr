@@ -208,14 +208,19 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   const pagesSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "pages.js"), "utf8");
   const order = ['id: "chat"', 'id: "tasks"', 'id: "goals"', 'id: "library"', 'id: "settings"'].map((needle) => pagesSrc.indexOf(needle));
   assert.ok(order.every((at) => at > -1), "pages.js must register Chat, Tasks, Goals, Library and Settings");
-  assert.deepEqual([...order].sort((a, b) => a - b), order, "pages.js registers the five destinations in top-bar order");
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "pages.js registers the six destinations in top-bar order");
 
-  // The Knowledge | Learning | Scripts | Issues sub-tabs live in Library now, learning right after
-  // knowledge (the order the nine-page bar used to keep).
+  // The Knowledge | Learning | Issues sub-tabs live in Library, learning right after knowledge.
   const librarySrc = readFileSync(join(ROOT, "mods", "bot-herdr", "library.js"), "utf8");
   const knowledgeIdx = librarySrc.indexOf('id: "knowledge"');
   const learningIdx = librarySrc.indexOf('id: "learning"');
   assert.ok(knowledgeIdx > -1 && learningIdx > knowledgeIdx, "library.js must register learning right after knowledge");
+  assert.doesNotMatch(librarySrc, /id:\s*"scripts"/, "library.js must not have a Scripts sub-tab");
+  assert.doesNotMatch(librarySrc, /from\s+"\.\/scripts\.js"/, "library.js must not import Scripts");
+  assert.match(codeOnly, /lessonCard\(c, lesson\)/, "learning.js must draw lessons as cards");
+  assert.match(codeOnly, /div\(\)\.flex_1\(\)\.min_w\(0\)\.text_size\(TYPE\.md\)\.line_height\(`\$\{LINE\.md\}px`\)\.font_semibold\(\)\.text_color\(c\.ink\)\s*\.child\(lesson\.title/, "the lesson title div must shrink and set min_w(0) so long titles wrap inside the card");
+  assert.doesNotMatch(codeOnly, /\blessonRow\b/, "learning.js must not draw the old lesson list row");
+  assert.match(codeOnly, /width >= 900 \? 3 : width >= 620 \? 2 : 1/, "learning.js must use Knowledge's grid breakpoints");
 
   const mainSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "main.js"), "utf8");
   assert.match(mainSrc, /learning:\s*Learning/, "main.js must register learning view");
@@ -225,8 +230,8 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   const layout = JSON.parse(readFileSync(join(ROOT, "layouts", "bot-herdr.json"), "utf8"));
   const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).reduce((a, c) => a || find(c, id), null));
   assert.equal(find(layout, "tabs"), null, "the top-bar tabs strip is gone");
-  assert.equal(find(layout, "switch").window_drag, true, "the five destinations fill the top bar");
-  assert.deepEqual(find(layout, "pages").children.map((c) => c.id), ["chat", "tasks", "goals", "library", "settings"]);
+  assert.equal(find(layout, "switch").window_drag, true, "the six destinations fill the top bar");
+  assert.deepEqual(find(layout, "pages").children.map((c) => c.id), ["chat", "tasks", "plans", "goals", "library", "settings"]);
   assert.equal(find(layout, "pages").active, "chat", "Chat opens by default");
   assert.deepEqual(find(layout, "stage").children.map((c) => c.id), ["pages", "terminals"], "Agents › Terminals is herdr's own pane stage");
   assert.deepEqual(find(layout, "status").content, { mod: "bot-herdr", props: { view: "status" } }, "the status bar is the mod's own slim bar");

@@ -1,7 +1,8 @@
 // bot-herdr: one mod, several views, picked by the layout block's props.
-//   { "view": "sidebar", "part": "pages" | "foot" }  the sidebar: Chat, Tasks, Goals, Terminals, Library, then Settings (sidebar.js)
+//   { "view": "sidebar", "part": "pages" | "foot" }  the sidebar: Chat, Tasks, Plans, Goals, Terminals, Library, then Settings (sidebar.js)
 //   { "view": "switch" }    the top bar: the page's name, Tile on Terminals, window buttons (switch.js)
 //   { "view": "tasks" }     the task list, and a task's Conversation | Plan | Steps | Changes (workpage.js)
+//   { "view": "plans" }     every plan, its open questions, and opening it in the plan sheet (plansview.js)
 //   { "view": "goals" }     the same for goals (workpage.js)
 //   { "view": "status" }    the status bar: machine, branch, agent count, palette key (statusbar.js)
 //   { "view": "library" }   Library › Knowledge | Learning | Scripts | Issues (library.js)
@@ -41,6 +42,7 @@ import { Jump } from "./jump.js";
 import { Metrics } from "./metrics.js";
 import { Learning, LearningDoc } from "./learning.js";
 import { WorkPage } from "./workpage.js";
+import { Plans } from "./plansview.js";
 import { Library } from "./library.js";
 import { Scripts } from "./scripts.js";
 import Issues from "./issues.js";
@@ -49,7 +51,7 @@ import { StatusBar } from "./statusbar.js";
 // Reduce motion: Settings › General's toggle, or herdr's own setting once it has one.
 setMotionSource(() => motionReduced(shared(REDUCE_MOTION_KEY), settings()));
 
-export const VIEWS = { tasks: WorkPage, goals: WorkPage, status: StatusBar, library: Library, scripts: Scripts, chat: Chat, switch: Switch, sidebar: Sidebar, issues: Issues, learning: Learning, "learning-doc": LearningDoc, settings: Settings, pick: Pick, lightbox: Lightbox, toast: Toast, file: FileView, plan: PlanDoc, note: NoteForm, jump: Jump, metrics: Metrics, "settings-more": MoreSheet };
+export const VIEWS = { tasks: WorkPage, plans: Plans, goals: WorkPage, status: StatusBar, library: Library, scripts: Scripts, chat: Chat, switch: Switch, sidebar: Sidebar, issues: Issues, learning: Learning, "learning-doc": LearningDoc, settings: Settings, pick: Pick, lightbox: Lightbox, toast: Toast, file: FileView, plan: PlanDoc, note: NoteForm, jump: Jump, metrics: Metrics, "settings-more": MoreSheet };
 
 /** Resolves theme tokens safely so even a broken theme lookup keeps the fallback readable. */
 function safeColors() {
@@ -163,7 +165,7 @@ function fallbackCard(c, err, showDetails, onRetry, onToggle) {
 }
 
 /** Full-page views that may draw the keyboard map overlay (never top/bottom bars, toasts or popups). */
-const MAIN_PAGES = new Set(["chat", "tasks", "goals", "library", "settings", "issues", "learning", "scripts", "metrics"]);
+const MAIN_PAGES = new Set(["chat", "tasks", "plans", "goals", "library", "settings", "issues", "learning", "scripts", "metrics"]);
 
 export class BotHerdr extends View {
   init(given, cx) {

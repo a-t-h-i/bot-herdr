@@ -1,4 +1,4 @@
-// The sidebar: the one place you go from. The pages (Chat, Tasks, Goals, Terminals, Library),
+// The sidebar: the one place you go from. The pages (Chat, Tasks, Plans, Goals, Terminals, Library),
 // then today's spend and Settings at the foot; the layout splits it into a "pages" block and a
 // "foot" block with herdr's agents list between them, and no props draws both (as before). Thin
 // one-line rows; the open place is filled grey, and a count says how many wait on you. Narrowed to
@@ -18,10 +18,11 @@ const REFRESH_MS = 10000;
 const ROW_H = 28;
 const navCache = { nav: null, at: 0, busy: false };
 
-/** The pages, in the order you reach for them (Ctrl+1..5). */
+/** The pages, in sidebar order; Ctrl+1..5 pick Chat, Tasks, Goals, Terminals and Library (rowkeys.js). */
 const PLACES = [
   { id: "chat", icon: "page-chat", label: "Chat" },
   { id: "tasks", icon: "page-tasks", label: "Tasks" },
+  { id: "plans", icon: "page-plans", label: "Plans" },
   { id: "goals", icon: "page-goals", label: "Goals" },
   { id: "terminals", icon: "page-terminals", label: "Terminals" },
   { id: "library", icon: "page-library", label: "Library" },

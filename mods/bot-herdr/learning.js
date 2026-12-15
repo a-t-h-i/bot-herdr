@@ -30,7 +30,7 @@ import {
 /** Shared timestamp bumped whenever a guide's read state changes inside LearningDoc. */
 export const LEARN_UPDATED = "bot-herdr.learn.updated";
 
-const LIST_MAX = 860;
+const LIST_MAX = 1140;
 const DOC_MAX = 760;
 const GAP = 16;
 
@@ -242,7 +242,7 @@ export class Learning {
               .py(SPACE[5])
               .gap(GAP)
               .child(this.heroCard(c, query))
-              .child(this.body(c, state, filtered)),
+              .child(this.body(c, state, filtered, content)),
           ),
       );
   }
@@ -312,7 +312,7 @@ export class Learning {
       }));
   }
 
-  body(c, state, filtered) {
+  body(c, state, filtered, width) {
     if (state === "loading") {
       return stateView(c, {
         id: "bh-learning-loading",
@@ -375,10 +375,13 @@ export class Learning {
     return v_flex()
       .flex_none()
       .gap(GAP)
-      .children(groupByChapter(filtered).map((ch) => this.chapterSection(c, ch)));
+      .children(groupByChapter(filtered).map((ch) => this.chapterSection(c, ch, width)));
   }
 
-  chapterSection(c, chapter) {
+  chapterSection(c, chapter, width) {
+    const cols = width >= 900 ? 3 : width >= 620 ? 2 : 1;
+    const columns = Array.from({ length: cols }, () => []);
+    chapter.items.forEach((lesson, i) => columns[i % cols].push(lesson));
     return v_flex()
       .id(`bh-learn-chapter-${chapter.id}`)
       .flex_none()
@@ -395,56 +398,58 @@ export class Learning {
             .child(String(chapter.items.length))),
       )
       .child(
-        v_flex()
-          .rounded(SIZE.radius)
-          .bg(c.fill)
-          .border_1()
-          .border_color(c.edge)
-          .overflow_hidden()
-          .children(chapter.items.map((lesson, i) => this.lessonRow(c, lesson, i > 0))),
+        h_flex()
+          .w_full()
+          .gap(SPACE[4])
+          .items_start()
+          .children(columns.map((col) =>
+            v_flex().flex_1().min_w(0).gap(SPACE[4]).children(col.map((lesson) => this.lessonCard(c, lesson))))),
       );
   }
 
-  lessonRow(c, lesson, hasTopBorder) {
+  lessonCard(c, lesson) {
     const mins = Math.max(1, Number(lesson.readMins) || 2);
     const linksCount = safeLinks(lesson.links).length;
     const meta = `${mins} min · ${linksCount} ${linksCount === 1 ? "link" : "links"}`;
-    const row = h_flex()
-      .flex_none()
-      .px(SPACE[4])
-      .py(SPACE[4])
-      .gap(SPACE[3])
-      .items_center()
-      .when(hasTopBorder, (el) => el.border_t_1().border_color(c.edge))
-      .on_click(() => openLesson(lesson.slug, projectDir()))
-      .child(readCheck(c, Boolean(lesson.read)))
-      .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(SPACE[1])
-          .child(
-            h_flex()
-              .gap(SPACE[2])
-              .items_center()
-              .flex_wrap()
-              .child(div().text_size(TYPE.md).line_height(`${LINE.md}px`).font_semibold().text_color(c.ink)
-                .child(lesson.title || lesson.slug))
-              .when(Boolean(lesson.stale), (el) => el.child(pill(c, "Stale", c.warning))),
-          )
-          .when(Boolean(lesson.summary), (el) => el.child(
-            div().truncate().text_size(TYPE.sm).line_height(`${LINE.sm}px`).text_color(c.muted)
-              .child(lesson.summary),
-          )),
-      )
-      .child(
-        h_flex()
-          .flex_none()
-          .gap(SPACE[3])
-          .items_center()
-          .child(div().flex_none().text_size(TYPE.xs).text_color(c.muted).child(meta)),
-      );
-    return clickable(row, c, `bh-learn-row-${lesson.slug}`);
+    return clickable(
+      v_flex()
+        .flex_none()
+        .min_w(0)
+        .p(SPACE[4])
+        .gap(SPACE[3])
+        .rounded(SIZE.radius)
+        .bg(c.fill)
+        .border_1()
+        .border_color(c.edge)
+        .hover((s) => s.border_color(c.controlBorder))
+        .on_click(() => openLesson(lesson.slug, projectDir()))
+        .child(
+          h_flex()
+            .min_w(0)
+            .gap(SPACE[3])
+            .items_start()
+            .child(readCheck(c, Boolean(lesson.read)))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(SPACE[2])
+                .items_center()
+                .flex_wrap()
+                .child(div().flex_1().min_w(0).text_size(TYPE.md).line_height(`${LINE.md}px`).font_semibold().text_color(c.ink)
+                  .child(lesson.title || lesson.slug))
+                .when(Boolean(lesson.stale), (el) => el.child(pill(c, "Stale", c.warning))),
+            ),
+        )
+        .when(Boolean(lesson.summary), (el) => el.child(
+          div().max_h(LINE.sm * 3).overflow_hidden().text_size(TYPE.sm).line_height(`${LINE.sm}px`).text_color(c.muted)
+            .child(lesson.summary),
+        ))
+        .child(div().flex_none().text_size(TYPE.xs).text_color(c.muted).child(meta)),
+      c,
+      `bh-learn-row-${lesson.slug}`,
+      { edge: true },
+    );
   }
 }
 

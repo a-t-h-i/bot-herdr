@@ -161,7 +161,7 @@ test("a message to a thread's lead is logged with bh say and tagged; a sleeping 
   const c = src("composer.js");
   assert.match(c, /bh\(\["say", this\.threadKey, text, "--json"\]/);
   assert.match(c, /`\[bh-turn:\$\{n\}\] `/);
-  assert.match(c, /bh\(\["thread", "wake", this\.threadKey, "--message", payload\]/);
+  assert.match(c, /bh\(\["thread", "wake", this\.threadKey, "--message", payload, "--log-user"\]/);
   assert.match(c, /if \(this\.sleeping\(target\) && /);
   const chat = src("chat.js");
   assert.match(chat, /this\.composer = openComposer\("main", cx, \{/);
@@ -259,6 +259,35 @@ test("space rows switch in place; their new-window button stops the click and ne
   assert.match(btn, /\.on_click\(\(_e, cx\) => \{\s*cx\.stop_propagation\(\);\s*this\.openSpaceNewWindow\(s, cx\);/);
   assert.doesNotMatch(btn, /space\.select|hold\(\)/);
   assert.match(c, /\.children\(shown\.map\(\(s, i\) => this\.spaceRow\(c, s, i, shown\.length, current\)\)\)/);
+});
+
+test("space rows' Close Project arms on the first click and closes on the second", () => {
+  const c = src("composer.js");
+  const row = c.slice(c.indexOf("  spaceRow("), c.indexOf("  switchSpace("));
+  const winAt = row.indexOf(".child(this.spaceNewWindowButton(c, s))");
+  const closeAt = row.indexOf(".child(this.spaceCloseButton(c, s))");
+  assert.ok(winAt >= 0 && closeAt > winAt, "close button sits in the row after the new-window button");
+  const btn = c.slice(c.indexOf("  spaceCloseButton("), c.indexOf("  closeSpace("));
+  assert.match(btn, /return actionButton\(c, this\.id\(`bc-sp-close-\$\{s\.id\}`\), label/);
+  assert.match(btn, /armed \? "Confirm close" : "Close Project"/);
+  assert.match(btn, /tone: armed \? "danger" : "secondary"/);
+  assert.match(btn, /\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
+  assert.match(btn, /cx\.stop_propagation\(\);\s*this\.closeSpace\(s, cx\);/);
+  const close = c.slice(c.indexOf("  closeSpace("), c.indexOf("  spaceNewWindowButton("));
+  assert.match(close, /if \(this\.closeArm !== s\.id\) \{\s*this\.closeArm = s\.id;\s*cx\.notify\(\);\s*return;\s*\}/);
+  assert.match(close, /hold\(\);\s*run\("space\.close", \{ id: s\.id \}\);/);
+  const disarm = c.slice(c.indexOf("  disarmClose("), c.indexOf("  spaceCloseButton("));
+  assert.match(disarm, /this\.closeArm = null/);
+  for (const fn of ["switchSpace", "openSpaceNewWindow", "openSpace"]) {
+    const start = c.indexOf(`  ${fn}(`);
+    assert.match(c.slice(start, c.indexOf("\n  }", start)), /this\.disarmClose\(\)/, `${fn} disarms the close button`);
+  }
+  const focus = c.slice(c.indexOf("  setFocused("), c.indexOf("  /** At rest:"));
+  assert.match(focus, /if \(!on\) this\.disarmClose\(\);/);
+  const closeEsc = c.slice(c.indexOf("  close(cx) {"), c.indexOf("  move(by, cx) {"));
+  assert.match(closeEsc, /if \(this\.disarmClose\(\)\) return cx\.notify\(\);/);
+  const foldEsc = c.slice(c.indexOf("  fold(cx) {"), c.indexOf("  /** A key typed while folded"));
+  assert.match(foldEsc, /if \(this\.disarmClose\(\)\) return cx\.notify\(\);/);
 });
 
 test("Open in new window leaves this chat's space alone and closes the pane", () => {

@@ -181,7 +181,7 @@ test("the review brief says each rule once and trusts a matching receipt", async
   const r = run(["brief", "qa", "--mode", "review"], REPO);
   assert.equal(r.code, 0, r.err);
   assert.equal((r.out.match(/^## Budget/gm) ?? []).length, 1);
-  assert.equal((r.out.match(/^## Verdict/gm) ?? []).length, 1);
+  assert.equal((r.out.match(/^## Findings and verdict/gm) ?? []).length, 1);
   assert.equal((r.out.match(/cite it, do not re-run/g) ?? []).length, 1);
   assert.match(r.out, /Re-run anything else you rely on/);
   assert.doesNotMatch(r.out, /Do not re-run a check the worker ran/);

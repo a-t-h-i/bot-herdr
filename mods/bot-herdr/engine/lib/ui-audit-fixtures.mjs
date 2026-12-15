@@ -294,7 +294,19 @@ const THREAD_SHOW = {
   ...THREAD_ROW,
   command: "thread",
   sub: "show",
-  goal: { status: "running", passed: 2, total: 6, iteration: 1, maxSpendUsd: 40, awaitingQa: false },
+  goal: {
+    status: "running",
+    passed: 2,
+    total: 6,
+    iteration: 1,
+    maxSpendUsd: 40,
+    awaitingQa: false,
+    milestones: [
+      { n: 1, title: "Quiet rows", status: "done", shippedAt: "2026-11-21T18:00:00.000Z" },
+      { n: 2, title: "Status pills", status: "active" },
+      { n: 3, title: "Audit passes", status: "planned" },
+    ],
+  },
   plan: { id: PLAN.id, title: PLAN.title, status: "task", round: 2, task: TASK_ONE.id, markdown: PLAN.markdown },
   steps: { done: 2, total: 6, items: [{ n: 1, title: "Audit tooling (bh ui-audit)", status: "active", agent: "dev-m1", report: null }] },
   conversation: {
@@ -437,13 +449,6 @@ const PEEK = {
   replyTarget: { name: "qa-1", address: "t9r" },
 };
 
-/** `bh scripts list --json`: a project script among the built-ins. */
-const SCRIPTS = [
-  { name: "check_changed", file: "/mods/bot-herdr/engine/scripts/check_changed.mjs", source: "built-in", purpose: "typecheck and lint only what changed on this branch", usage: "node {script} [files…] [--base <ref>]" },
-  { name: "find_tests_for", file: "/mods/bot-herdr/engine/scripts/find_tests_for.mjs", source: "built-in", purpose: "list the test files that cover the given source files", usage: "node {script} <file> [more files…]" },
-  { name: "seed_demo", file: "/.bot-herdr/scripts/seed_demo.mjs", source: "project", purpose: "seed the demo project data", usage: "node {script}" },
-];
-
 const ACCESS = { headless: true, access: "standard", allow: [], git: "worktree", repoHistory: true };
 const CLASSIFIER = { enabled: false, keyFound: false, model: "", harness: "", kind: "", host: "openrouter", features: {}, thresholds: {} };
 const RESILIENCE = { config: { autonomy: "guarded", fallbacks: [], guardrails: {} }, cooldowns: [], activeFailovers: [], task: null };
@@ -453,14 +458,12 @@ const RESILIENCE = { config: { autonomy: "guarded", fallbacks: [], guardrails: {
  * thread view lands. */
 export const AUDIT_PAGES = [
   { id: "threads", props: { view: "tasks" } },
-  { id: "thread-conversation", props: { view: "tasks" } },
-  { id: "thread-plan", props: { view: "tasks" } },
   { id: "thread-steps", props: { view: "tasks" } },
   { id: "thread-changes", props: { view: "tasks" } },
+  { id: "goal-milestones", props: { view: "goals" } },
   { id: "peek", props: { view: "tasks" } },
   { id: "library-knowledge", props: { view: "library", sub: "knowledge" } },
   { id: "library-learning", props: { view: "library", sub: "learning" } },
-  { id: "library-scripts", props: { view: "library", sub: "scripts" } },
   { id: "library-issues", props: { view: "library", sub: "issues" } },
   { id: "settings", props: { view: "settings" } },
   { id: "settings-usage", props: { view: "settings" } },
@@ -476,29 +479,12 @@ export const AUDIT_PAGES = [
   { id: "switch", props: { view: "switch" } },
 ];
 
-const DATA = { tasks: [TASK_ONE, TASK_TWO], detail: TASK_DETAIL, plans: PLANS, plan: PLAN, issues: ISSUES, kinds: KINDS, knowAll: KNOW_ALL, lessons: LESSONS, metrics: METRICS, threads: THREADS, threadShow: THREAD_SHOW, approvals: APPROVALS, reviewDiffs: REVIEW_DIFFS, reviewComments: REVIEW_COMMENTS, goalProgress: GOAL_PROGRESS, peek: PEEK, scripts: SCRIPTS, known: KNOWN, access: ACCESS, classifier: CLASSIFIER, resilience: RESILIENCE };
+const DATA = { tasks: [TASK_ONE, TASK_TWO], detail: TASK_DETAIL, plans: PLANS, plan: PLAN, issues: ISSUES, kinds: KINDS, knowAll: KNOW_ALL, lessons: LESSONS, metrics: METRICS, threads: THREADS, threadShow: THREAD_SHOW, approvals: APPROVALS, reviewDiffs: REVIEW_DIFFS, reviewComments: REVIEW_COMMENTS, goalProgress: GOAL_PROGRESS, peek: PEEK, known: KNOWN, access: ACCESS, classifier: CLASSIFIER, resilience: RESILIENCE };
 
 /** The seed lines one page needs after its view initialises, before the first render. */
 const SEEDS = {
   threads: `page.data = DATA.threads;
   page.failed = false;`,
-  "thread-conversation": `page.data = DATA.threads;
-  page.failed = false;
-  page.selected = DATA.threadShow.id;
-  page.pane.threadId = DATA.threadShow.id;
-  page.pane.sub = "conversation";
-  page.pane.detail = DATA.threadShow;
-  page.pane.detailId = DATA.threadShow.id;
-  page.pane.task = DATA.detail;
-  page.pane.approvals = DATA.approvals.approvals.filter((a) => a.task === DATA.threadShow.id);`,
-  "thread-plan": `page.data = DATA.threads;
-  page.failed = false;
-  page.selected = DATA.threadShow.id;
-  page.pane.threadId = DATA.threadShow.id;
-  page.pane.sub = "plan";
-  page.pane.detail = { ...DATA.threadShow, stage: "planning" };
-  page.pane.detailId = DATA.threadShow.id;
-  page.pane.task = DATA.detail;`,
   "thread-steps": `page.data = DATA.threads;
   page.failed = false;
   page.selected = DATA.threadShow.id;
@@ -519,6 +505,15 @@ const SEEDS = {
   page.pane.reviewComments = DATA.reviewComments.comments;
   page.pane.expandedDiffs = new Set([Object.keys(DATA.reviewDiffs)[0]]);
   page.pane.diffs = new Map([[Object.keys(DATA.reviewDiffs)[0], diffModel(DATA.reviewDiffs[Object.keys(DATA.reviewDiffs)[0]])]]);`,
+  "goal-milestones": `page.data = DATA.threads;
+  page.failed = false;
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "milestones";
+  page.pane.detail = { ...DATA.threadShow, kind: "goal" };
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;
+  page.pane.approvals = DATA.approvals.approvals.filter((a) => a.task === DATA.threadShow.id);`,
   peek: `page.data = DATA.threads;
   page.failed = false;
   page.pick = 1;
@@ -533,9 +528,6 @@ const SEEDS = {
   page.body.lessons = DATA.lessons;
   page.body.candidatesCount = 2;
   page.body.updated = "${NOW}";
-  page.body.loading = false;
-  page.body.busy = false;`,
-  "library-scripts": `page.body.data = DATA.scripts;
   page.body.loading = false;
   page.body.busy = false;`,
   "library-issues": `page.body.dir = projectDir();

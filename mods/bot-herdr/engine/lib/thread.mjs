@@ -9,7 +9,7 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { fileKey } from "./agent.mjs";
 import { DATA, UsageError, appendJsonl, bodyText, exists, listDir, myAddress, need, now, readJson, readJsonl, readText, store } from "./core.mjs";
-import { convoFile, readTurns } from "./convo.mjs";
+import { appendTurn, convoFile, readTurns } from "./convo.mjs";
 import { buildHandover, cleanupThreadHandovers } from "./handover.mjs";
 import { cancelQuotaRetry } from "./quota-retry.mjs";
 import * as Q from "./ask.mjs";
@@ -687,15 +687,31 @@ export function threadSummary(root, id = null, { at = Date.now(), terminals = nu
 
 // ── Thread leads ─────────────────────────────────────────────────────────────────────────
 
-/** A thread lead's terminal name: `lead-` and the task id's random tail. */
-export const leadName = (id) => `lead-${String(id).split("-").pop()}`;
+function fitWords(text, max) {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const at = text[max] === "-" ? max : cut.lastIndexOf("-");
+  return (at > 0 ? cut.slice(0, at) : cut).replace(/-+$/g, "");
+}
+
+/** A thread lead's terminal name: the task title in kebab-case plus `-lead` (32 chars max); the id tail is added when another live terminal holds it. */
+export function leadName(task, taken = []) {
+  const tail = String(task.id).split("-").pop();
+  const base = fitWords(String(task.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""), 27);
+  if (!base) return taken.includes(`lead-${tail}`) ? `lead-${tail}-2` : `lead-${tail}`;
+  const name = `${base}-lead`;
+  return taken.includes(name) ? `${fitWords(base, 26 - tail.length)}-${tail}-lead` : name;
+}
 
 /**
  * Starts a thread's Sub-Orchestrator with its whole boot prompt in one `hc run` (nothing is sent
  * to it while it boots), labels its terminal with the thread and role, and records it on the task.
  */
 export function startLead(root, task, prompt, { hc = team.hc } = {}) {
-  const name = leadName(task.id);
+  const taken = liveTerminals(hc)
+    .filter((t) => t.state !== "finished" && t.state !== "exited" && t.labels?.["bot-herdr.thread"] !== task.id)
+    .map((t) => t.name);
+  const name = leadName(task, taken);
   const argv = team.agentArgv(team.findMember("sub-orchestrator"), { mode: "sub", task: task.id, thread: task.id });
   dropFinished(name, hc);
   const r = hc(["run", "--bg", "--name", name, "--cwd", taskCwd(task, root), "--", ...argv, "--", prompt]);
@@ -732,7 +748,7 @@ function liveLead(task, terminals) {
  * `bh thread wake`: a live lead gets `message` (when given) by `hc send`; a lead that is gone is
  * started afresh from a rotation handover (a cycle for a Goal) with `message` at its end.
  */
-export function wakeThread(root, id, { message = "", kind = null, hc = team.hc } = {}) {
+export function wakeThread(root, id, { message = "", kind = null, logUser = false, hc = team.hc } = {}) {
   const task = T.loadTask(root, id);
   const probe = probeTerminals(hc);
   if (!probe.ok && task.lead) {
@@ -747,6 +763,7 @@ export function wakeThread(root, id, { message = "", kind = null, hc = team.hc }
   const handover = buildHandover(root, { threadId: id, kind: kind ?? (isGoalThread(task) ? "cycle" : "rotation") });
   const prompt = message ? `${handover}\n\n## Message\n${message}` : handover;
   const lead = startLead(root, task, prompt, { hc });
+  if (logUser && message) appendTurn(root, id, { role: "user", from: "You", text: message });
   cleanupThreadHandovers(root, id);
   return { id, woke: true, sent: Boolean(message), lead };
 }
@@ -799,10 +816,10 @@ export function runThreadCli({ root, sub, args, flags, out }) {
     return out(flags, forked, (x) => `Forked ${x.forkOf} into ${x.id}.`);
   }
   if (command === "wake") {
-    const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--json]');
+    const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--log-user] [--json]');
     const message = typeof flags.message === "string" ? flags.message : "";
     cancelQuotaRetry(root, id);
-    const woke = wakeThread(root, id, { message });
+    const woke = wakeThread(root, id, { message, logUser: flags["log-user"] === true });
     return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
   }
   if (command === "show" || command === "peek") {
