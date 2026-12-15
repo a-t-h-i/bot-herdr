@@ -46,10 +46,39 @@
         {
           "id": "nav",
           "type": "block",
+          "size": {
+            "px": 156
+          },
           "content": {
             "mod": "bot-herdr",
             "props": {
-              "view": "sidebar"
+              "view": "sidebar",
+              "part": "pages"
+            }
+          }
+        },
+        {
+          "id": "sidebar-agents",
+          "type": "block",
+          "size": {
+            "weight": 1
+          },
+          "min": 90,
+          "content": {
+            "mod": "agents"
+          }
+        },
+        {
+          "id": "nav-foot",
+          "type": "block",
+          "size": {
+            "px": 64
+          },
+          "content": {
+            "mod": "bot-herdr",
+            "props": {
+              "view": "sidebar",
+              "part": "foot"
             }
           }
         }

@@ -1,5 +1,5 @@
 // bot-herdr: one mod, several views, picked by the layout block's props.
-//   { "view": "sidebar" }   the sidebar: Chat, Tasks, Goals, Terminals, Library, then Settings (sidebar.js)
+//   { "view": "sidebar", "part": "pages" | "foot" }  the sidebar: Chat, Tasks, Goals, Terminals, Library, then Settings (sidebar.js)
 //   { "view": "switch" }    the top bar: the page's name, Tile on Terminals, window buttons (switch.js)
 //   { "view": "tasks" }     the task list, and a task's Conversation | Plan | Steps | Changes (workpage.js)
 //   { "view": "goals" }     the same for goals (workpage.js)
