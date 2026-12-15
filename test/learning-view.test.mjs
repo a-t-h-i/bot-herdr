@@ -218,6 +218,7 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   assert.doesNotMatch(librarySrc, /id:\s*"scripts"/, "library.js must not have a Scripts sub-tab");
   assert.doesNotMatch(librarySrc, /from\s+"\.\/scripts\.js"/, "library.js must not import Scripts");
   assert.match(codeOnly, /lessonCard\(c, lesson\)/, "learning.js must draw lessons as cards");
+  assert.match(codeOnly, /div\(\)\.flex_1\(\)\.min_w\(0\)\.text_size\(TYPE\.md\)\.line_height\(`\$\{LINE\.md\}px`\)\.font_semibold\(\)\.text_color\(c\.ink\)\s*\.child\(lesson\.title/, "the lesson title div must shrink and set min_w(0) so long titles wrap inside the card");
   assert.doesNotMatch(codeOnly, /\blessonRow\b/, "learning.js must not draw the old lesson list row");
   assert.match(codeOnly, /width >= 900 \? 3 : width >= 620 \? 2 : 1/, "learning.js must use Knowledge's grid breakpoints");
 

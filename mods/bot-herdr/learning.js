@@ -414,6 +414,7 @@ export class Learning {
     return clickable(
       v_flex()
         .flex_none()
+        .min_w(0)
         .p(SPACE[4])
         .gap(SPACE[3])
         .rounded(SIZE.radius)
@@ -424,6 +425,7 @@ export class Learning {
         .on_click(() => openLesson(lesson.slug, projectDir()))
         .child(
           h_flex()
+            .min_w(0)
             .gap(SPACE[3])
             .items_start()
             .child(readCheck(c, Boolean(lesson.read)))
@@ -434,7 +436,7 @@ export class Learning {
                 .gap(SPACE[2])
                 .items_center()
                 .flex_wrap()
-                .child(div().text_size(TYPE.md).line_height(`${LINE.md}px`).font_semibold().text_color(c.ink)
+                .child(div().flex_1().min_w(0).text_size(TYPE.md).line_height(`${LINE.md}px`).font_semibold().text_color(c.ink)
                   .child(lesson.title || lesson.slug))
                 .when(Boolean(lesson.stale), (el) => el.child(pill(c, "Stale", c.warning))),
             ),
