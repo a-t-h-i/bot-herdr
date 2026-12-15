@@ -210,12 +210,16 @@ test("static security & GPUI guards on learning.js, pages.js, main.js, layout, a
   assert.ok(order.every((at) => at > -1), "pages.js must register Chat, Tasks, Goals, Library and Settings");
   assert.deepEqual([...order].sort((a, b) => a - b), order, "pages.js registers the six destinations in top-bar order");
 
-  // The Knowledge | Learning | Scripts | Issues sub-tabs live in Library now, learning right after
-  // knowledge (the order the nine-page bar used to keep).
+  // The Knowledge | Learning | Issues sub-tabs live in Library, learning right after knowledge.
   const librarySrc = readFileSync(join(ROOT, "mods", "bot-herdr", "library.js"), "utf8");
   const knowledgeIdx = librarySrc.indexOf('id: "knowledge"');
   const learningIdx = librarySrc.indexOf('id: "learning"');
   assert.ok(knowledgeIdx > -1 && learningIdx > knowledgeIdx, "library.js must register learning right after knowledge");
+  assert.doesNotMatch(librarySrc, /id:\s*"scripts"/, "library.js must not have a Scripts sub-tab");
+  assert.doesNotMatch(librarySrc, /from\s+"\.\/scripts\.js"/, "library.js must not import Scripts");
+  assert.match(codeOnly, /lessonCard\(c, lesson\)/, "learning.js must draw lessons as cards");
+  assert.doesNotMatch(codeOnly, /\blessonRow\b/, "learning.js must not draw the old lesson list row");
+  assert.match(codeOnly, /width >= 900 \? 3 : width >= 620 \? 2 : 1/, "learning.js must use Knowledge's grid breakpoints");
 
   const mainSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "main.js"), "utf8");
   assert.match(mainSrc, /learning:\s*Learning/, "main.js must register learning view");

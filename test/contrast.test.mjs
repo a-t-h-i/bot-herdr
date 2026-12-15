@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { palette, contrastOf, agentInk, LIGHT, DARK, STATE } from "../mods/bot-herdr/look.js";
+import { palette, contrastOf, agentInk, LIGHT, DARK, STATE, stateTone, readable } from "../mods/bot-herdr/look.js";
 
 const snapshot = JSON.parse(readFileSync(new URL("./fixtures/herdr-themes.json", import.meta.url), "utf8"));
 
@@ -70,6 +70,13 @@ for (const theme of themes) {
         const r = contrastOf(c[state.token], c[bg]);
         assert.ok(r >= 3, fail(theme, `state ${key}`, c[state.token], c[bg], r, "3"));
       }
+    }
+
+    // Status badge text reads at AA against the card fill for every state tone.
+    for (const state of ["done", "working", "failed"]) {
+      const ink = readable(stateTone(c, state), c.fill, 4.5, c.ink);
+      const r = contrastOf(ink, c.fill);
+      assert.ok(r >= 4.5, fail(theme, `badge ${state}`, ink, c.fill, r, "4.5"));
     }
 
     const bubble = contrastOf(c.bubbleEdge, c.bubble);

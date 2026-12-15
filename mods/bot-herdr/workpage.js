@@ -14,6 +14,7 @@ import { safeRender } from "./render-safe.js";
 import { colors } from "./theme.js";
 import { stateView } from "./switch.js";
 import { actionButton } from "./button.js";
+import { badgeKind, statusBadge } from "./badge.js";
 import { sectionLabel } from "./plandoc.js";
 import { bhJson, projectDir } from "./bh.js";
 import { activeStage, showPage, viewShown, OPEN_TASK, OPEN_WORK, THREAD_KINDS } from "./pages.js";
@@ -383,6 +384,7 @@ export class WorkPage {
     const chosen = t.id === this.selected;
     const pulsing = t.state === "needsYou" && this.pulsingNeeds.has(t.id) && !reducedMotion();
     const hl = this.finishing.get(t.id);
+    const kind = badgeKind(t.state);
     return clickable(
       v_flex().relative().role("list_item").aria_selected(chosen).w_full().px(SPACE[3]).py(SPACE[2]).gap(SPACE[1]).rounded(RADIUS.control)
         .when(chosen || picked, (el) => el.bg(c.hover))
@@ -390,7 +392,12 @@ export class WorkPage {
         .on_click((_e, cx) => this.select(t.id, cx))
         .when(Boolean(hl), (el) => el.child(div().id(`bh-thread-hl-${t.id}`).absolute().inset_0().rounded(RADIUS.control).bg(stateTone(c, "done")).opacity(hl === "on" ? 0.14 : 0).transition("opacity", MOTION.highlight)))
         .child(div().id(`bh-thread-title-${t.id}`).truncate().text_size(TYPE_SCALE.body).font_medium().text_color(threadTone(c, t.state)).opacity(pulsing ? 0.35 : 1).transition("opacity", MOTION.arrive).child(t.title))
-        .child(div().id(`bh-row-summary-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t))),
+        .when(Boolean(kind), (el) => el.child(
+          h_flex().gap(SPACE[2]).items_center()
+            .child(div().id(`bh-row-summary-${t.id}`).flex_1().min_w(0).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t)))
+            .child(statusBadge(c, kind, { id: `bh-thread-badge-${t.id}` })),
+        ))
+        .when(!kind, (el) => el.child(div().id(`bh-row-summary-${t.id}`).truncate().text_size(TYPE_SCALE.metadata).text_color(c.textSecondary).child(rowMeta(t)))),
       c,
       `bh-thread-row-${t.id}`,
       { fill: c.hover },

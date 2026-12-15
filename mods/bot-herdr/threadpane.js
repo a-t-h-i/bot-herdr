@@ -12,6 +12,7 @@ import {
   agentInk, stateTone, clickable, pressable, focusable, activates, reducedMotion,
 } from "./look.js";
 import { actionButton } from "./button.js";
+import { badgeKind, statusBadge } from "./badge.js";
 import { segmented, stateView, pill } from "./switch.js";
 import { sectionLabel, arm, armed, openFirst, commentRow, COMMENT_LINKS } from "./plandoc.js";
 import { machineLine, toggleMachine } from "./machinetext.js";
@@ -696,17 +697,19 @@ export class ThreadPane {
   stepCardHeader(c, t, s, { expanded, next, who, liveNotes, working }) {
     const first = who[0] ?? s.agentName ?? null;
     const done = s.status === "done" || s.status === "skipped";
+    const kind = badgeKind(s.status);
     const time = stepTime(s);
     const row = h_flex().gap(SPACE[2]).items_center().rounded(SIZE.nested)
       .accessibility_label(`Step ${s.n}: ${s.title}, ${expanded ? "expanded" : "collapsed"}`)
       .on_click((_e, cx) => this.toggleStep(s.n, cx))
       .child(svg(ICON(expanded ? "chevron-down" : "chevron-right")).flex_none().size(GLYPH.sm).text_color(c.faint))
-      .child(statusMark(c, s.status, MARK))
+      .child(kind ? div().flex_none().w(MARK) : statusMark(c, s.status, MARK))
       .child(div().flex_none().w(SPACE[5] + SPACE[2]).text_size(TYPE.sm).text_color(c.muted).child(`${s.n}.`))
       .child(div().flex_1().min_w(0).text_size(TYPE.md).font_medium().line_height(`${LINE.md}px`).text_color(done ? c.muted : c.ink).child(s.title))
       .when(next, (el) => el.child(pill(c, "next", c.accent)))
       .when(Boolean(first), (el) => el.child(div().flex_none().text_size(TYPE.sm).font_medium().text_color(agentInk(c, first)).child(who.length > 1 ? `${who.length} agents` : first)))
-      .when(working, (el) => el.child(pill(c, "working", stateTone(c, "working"), { pulse: true })))
+      .when(working && kind !== "progress", (el) => el.child(pill(c, "working", stateTone(c, "working"), { pulse: true })))
+      .when(Boolean(kind), (el) => el.child(statusBadge(c, kind, { id: `bh-step-badge-${t.id}-${s.n}` })))
       .when(Boolean(time), (el) => el.child(div().flex_none().text_size(TYPE.sm).text_color(c.muted).child(`· ${time}`)))
       .when(liveNotes > 0, (el) => el.child(h_flex().flex_none().gap(SPACE[1]).items_center().text_size(TYPE.xs).text_color(c.accent).child(svg(ICON("comment")).size(GLYPH.sm)).child(String(liveNotes))))
       .when(Boolean(s.report?.file), (el) => el.child(reportLink(c, s.report.file, `bh-step-report-${t.id}-${s.n}`)));

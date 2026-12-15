@@ -1,5 +1,4 @@
-// Library: the team's Knowledge, its Learning guides, the shared Scripts it can run and the
-// Issues browser — the four pages that used to be destinations of their own, behind one Library
+// Library: the team's Knowledge, its Learning guides and the Issues browser, behind one Library
 // tab. The existing views are reused as they are; this file only draws the sub-tabs and hands the
 // rest of the page to the chosen view. A view that throws draws its own fallback line, never the
 // whole Library (renders never throw).
@@ -17,25 +16,25 @@ import { safeRender } from "./render-safe.js";
 import { Knowledge } from "./knowledge.js";
 import { Learning } from "./learning.js";
 import { Issues } from "./issues.js";
-import { Scripts } from "./scripts.js";
 
-/** The four sub-tabs, in order: the team's knowledge, what it learned, its scripts, its issues. */
+/** The three sub-tabs, in order: the team's knowledge, what it learned, its issues. */
 const SUBS = [
   { id: "knowledge", label: "Knowledge" },
   { id: "learning", label: "Learning" },
-  { id: "scripts", label: "Scripts" },
   { id: "issues", label: "Issues" },
 ];
 const SUB_IDS = SUBS.map((s) => s.id);
-/** The widest content column each sub-tab draws (work pages 1140, Learning's list 860). */
-const COLUMN = { knowledge: 1140, learning: 860, scripts: 1140, issues: 1140 };
+/** The widest content column each sub-tab draws. */
+const COLUMN = { knowledge: 1140, learning: 1140, issues: 1140 };
 
 const SUB_INPUTS = ["search", "declineReason", "knowSearch", "inline", "taskSearch", "newTaskInput", "comment", "idea"];
 
 export class Library {
   init(given, cx) {
     // The sub-tab the destination remembers, else the one this block asks for, else Knowledge.
-    this.sub = SUB_IDS.includes(given?.sub) ? given.sub : subOf("library") ?? "knowledge";
+    // A saved or given sub-tab Library no longer has falls back to Knowledge.
+    const saved = subOf("library");
+    this.sub = SUB_IDS.includes(given?.sub) ? given.sub : SUB_IDS.includes(saved) ? saved : "knowledge";
     this.published = this.sub; // the sub-tab this page last made shared, so it only follows others' changes
     this.handle = cx.focus_handle();
     this.typingCount = 0;
@@ -46,7 +45,7 @@ export class Library {
   /** The chosen sub-tab's own view, initialised with the props it expects. */
   mount(sub, cx) {
     this.typingCount = 0;
-    const view = sub === "learning" ? new Learning() : sub === "issues" ? new Issues() : sub === "scripts" ? new Scripts() : new Knowledge();
+    const view = sub === "learning" ? new Learning() : sub === "issues" ? new Issues() : new Knowledge();
     const props = {};
     try {
       view.init(props, cx);
@@ -133,7 +132,7 @@ export class Library {
     return node;
   }
 
-  /** The one segmented control: Knowledge | Learning | Scripts | Issues. */
+  /** The one segmented control: Knowledge | Learning | Issues. */
   tabs(c) {
     return segmented(c, {
       id: "bh-library-tabs",
