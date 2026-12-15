@@ -176,3 +176,50 @@ test("legacy Goal with a best ref but no bestIteration keeps the tip", () => {
   assert.equal(r2.pinnedRef, G.iterRef(task.id, 2));
   assert.equal(existsSync(join(wt, "a.txt")), false);
 });
+
+test("optional-criterion regression while QA is pending reports the kept tip in the board note", () => {
+  const dir = mkdtempSync(join(tmp, "optional-"));
+  git(dir, "init", "-q", "-b", "main");
+  put(dir, "README.md", "# optional repo\n");
+  put(dir, "check-a.mjs", 'import { existsSync } from "node:fs"; if (!existsSync("a.txt")) throw new Error("a");\n');
+  put(dir, "check-b.mjs", 'import { existsSync } from "node:fs"; if (!existsSync("b.txt")) throw new Error("b");\n');
+  git(dir, "add", "-A");
+  assert.equal(git(dir, "commit", "-q", "-m", "init").status, 0);
+  const task = T.newTask(dir, { request: "Optional QA goal", title: "Optional QA Goal", mode: "goal" });
+  task.base = gitOut(dir, "rev-parse", "HEAD");
+  task.git = W.createWorkspace({ cwd: dir, root: dir, name: "optional-goal", mode: "worktree" });
+  const criteria = [
+    { id: "c1", kind: "command", command: "node check-a.mjs", text: "a passes" },
+    { id: "c2", kind: "command", command: "node check-b.mjs", text: "b passes", required: false },
+    { id: "c3", kind: "qa", text: "QA review passes" },
+  ];
+  G.initGoal(dir, task, { criteria, maxSpendUsd: 15 });
+  T.saveTask(dir, task);
+  const wt = task.git.path;
+  put(wt, "a.txt", "a\n");
+  put(wt, "b.txt", "b\n");
+  const r1 = G.verifyGoal(dir, task.id);
+  assert.equal(r1.improved, true);
+  assert.equal(T.loadTask(dir, task.id).goal.bestIteration, 1);
+
+  git(wt, "add", "-A");
+  assert.equal(git(wt, "commit", "-q", "-m", "work").status, 0);
+  git(wt, "checkout", "--orphan", "unrelated");
+  assert.equal(git(wt, "commit", "-q", "-m", "orphan root").status, 0);
+  const orphan = gitOut(wt, "rev-parse", "HEAD");
+  git(wt, "checkout", "-f", task.git.branch);
+  assert.equal(git(wt, "reset", "--hard", orphan).status, 0);
+  put(wt, "a.txt", "a\n");
+  rmSync(join(wt, "b.txt"), { force: true });
+
+  const r2 = G.verifyGoal(dir, task.id);
+  assert.equal(r2.verdict, "FAIL");
+  assert.equal(r2.reverted, false);
+  assert.match(r2.keptTip, /outside the branch history/i);
+  const row = T.iterations(dir, task.id).at(-1);
+  assert.equal(row.keptTip, r2.keptTip);
+  assert.equal(row.pinnedRef, G.iterRef(task.id, 2));
+  const note = T.board(dir, task.id, { kinds: ["note"] }).at(-1);
+  assert.match(note.text, /awaiting independent QA review/);
+  assert.match(note.text, /kept tip [0-9a-f]{7}: .*outside the branch history.*; pinned at .*iter-2/i);
+});

@@ -732,7 +732,18 @@ export function frozenScriptHashes(cwd, root, contract) {
   return hashes;
 }
 
-/** True when the latest verify on this exact tree was blocked only by goal_script_tampered and every frozen script still exists. */
+/** True when every frozen script exists and the current tree audits clean with those scripts' current hashes pinned. */
+export function pinnableTree(cwd, root, base, contract, { git = W.runGit } = {}) {
+  const hashes = frozenScriptHashes(cwd, root, contract);
+  const pins = new Map();
+  for (const [rel, hash] of Object.entries(hashes)) {
+    if (!hash) return false;
+    pins.set(normPath(rel), new Set([hash]));
+  }
+  return auditGoalTree(cwd, base, contract, { git, root, pins }).violations.length === 0;
+}
+
+/** True when the latest verify on this exact tree was blocked only by goal_script_tampered and the current tree is pinnable. */
 export function tamperOnlyBlock(root, task, cwd, contract) {
   const latest = T.iterations(root, task.id, { limit: 1 }).at(-1);
   const violations = latest?.tamperViolations;
@@ -740,7 +751,7 @@ export function tamperOnlyBlock(root, task, cwd, contract) {
   if (!violations.every((v) => v?.rule === "goal_script_tampered")) return false;
   const tree = goalChangeHash(cwd);
   if (latest.head !== tree.head || latest.diff !== tree.diff) return false;
-  return Object.values(frozenScriptHashes(cwd, root, contract)).every((h) => h !== null);
+  return pinnableTree(cwd, root, contract.base ?? task.base, contract);
 }
 
 function latestMatchingGate(task, head, diff) {
@@ -1040,14 +1051,14 @@ export function verifyGoal(root, taskId, {
   });
 
   // Board note for transparency
+  const keptNote = keptTip ? ` [kept tip ${shortHead}: ${keptTip}; pinned at ${pinnedRef ?? "none"}]` : "";
+  const revertNote = reverted ? ` [reverted to ${checkpointRef}; archived at ${attemptRef}]` : keptNote;
   if (allRequiredPassed) {
     T.post(root, task.id, { kind: "done", text: `Goal reached on iteration ${iteration}: all ${ordered.length}/${ordered.length} DONE criteria verified.`, from: "goal-verifier" });
   } else if (allDetPassed && pendingQa.length > 0) {
-    T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration}: deterministic checks PASS (${detPassedIds.length}/${detResults.length}); awaiting independent QA review for ${pendingQa.join(", ")}.`, from: "goal-verifier" });
+    T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration}: deterministic checks PASS (${detPassedIds.length}/${detResults.length}); awaiting independent QA review for ${pendingQa.join(", ")}${revertNote}.`, from: "goal-verifier" });
   } else {
     const failSummary = ordered.filter((r) => !r.ok).slice(0, 3).map((r) => `${r.id}: ${firstLine(r.observed)}`).join(" | ");
-    const keptNote = keptTip ? ` [kept tip ${shortHead}: ${keptTip}; pinned at ${pinnedRef ?? "none"}]` : "";
-    const revertNote = reverted ? ` [reverted to ${checkpointRef}; archived at ${attemptRef}]` : keptNote;
     T.post(root, task.id, { kind: "note", text: `Goal iter ${iteration} FAIL (${passed.length}/${ordered.length}): ${failSummary}${revertNote}`, from: "goal-verifier" });
   }
   if (baseTestFailures.length) {
