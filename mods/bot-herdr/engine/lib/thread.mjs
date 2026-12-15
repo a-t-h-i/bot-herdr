@@ -687,15 +687,31 @@ export function threadSummary(root, id = null, { at = Date.now(), terminals = nu
 
 // ── Thread leads ─────────────────────────────────────────────────────────────────────────
 
-/** A thread lead's terminal name: `lead-` and the task id's random tail. */
-export const leadName = (id) => `lead-${String(id).split("-").pop()}`;
+function fitWords(text, max) {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const at = text[max] === "-" ? max : cut.lastIndexOf("-");
+  return (at > 0 ? cut.slice(0, at) : cut).replace(/-+$/g, "");
+}
+
+/** A thread lead's terminal name: the task title in kebab-case plus `-lead` (32 chars max); the id tail is added when another live terminal holds it. */
+export function leadName(task, taken = []) {
+  const tail = String(task.id).split("-").pop();
+  const base = fitWords(String(task.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""), 27);
+  if (!base) return `lead-${tail}`;
+  const name = `${base}-lead`;
+  return taken.includes(name) ? `${fitWords(base, 26 - tail.length)}-${tail}-lead` : name;
+}
 
 /**
  * Starts a thread's Sub-Orchestrator with its whole boot prompt in one `hc run` (nothing is sent
  * to it while it boots), labels its terminal with the thread and role, and records it on the task.
  */
 export function startLead(root, task, prompt, { hc = team.hc } = {}) {
-  const name = leadName(task.id);
+  const taken = liveTerminals(hc)
+    .filter((t) => t.state !== "finished" && t.state !== "exited" && t.labels?.["bot-herdr.thread"] !== task.id)
+    .map((t) => t.name);
+  const name = leadName(task, taken);
   const argv = team.agentArgv(team.findMember("sub-orchestrator"), { mode: "sub", task: task.id, thread: task.id });
   dropFinished(name, hc);
   const r = hc(["run", "--bg", "--name", name, "--cwd", taskCwd(task, root), "--", ...argv, "--", prompt]);
