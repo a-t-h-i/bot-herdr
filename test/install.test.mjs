@@ -233,6 +233,9 @@ test("installLayout: an installed layout (with metrics) becomes the shipped one,
   assert.deepEqual(pageIds(written), [...PAGES, "my-own-tool"], "the five destinations, plus a page of the user's own");
   assert.equal(findNode(written, "pages").active, "chat", "the old page (metrics) is gone, so the shipped page (the chat) opens");
   assert.ok(findNode(written, "nav"), "the sidebar is bot-herdr's own");
+  assert.deepEqual(findNode(written, "sidebar").children.map((c) => c.id), ["brand", "nav", "sidebar-agents", "nav-foot"]);
+  assert.deepEqual(findNode(written, "sidebar-agents").content, { mod: "agents" });
+  assert.deepEqual(findNode(written, "nav-foot").content.props, { view: "sidebar", part: "foot" });
   assert.equal(findNode(written, "tabs"), null, "the top-bar tabs strip does not come back");
   assert.deepEqual(findNode(written, "stage").children.map((c) => c.id), ["pages", "terminals"]);
   assert.equal(findNode(written, "switch").window_drag, shipped.children[1].children[0].children[0].window_drag);

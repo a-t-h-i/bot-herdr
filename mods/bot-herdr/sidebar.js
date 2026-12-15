@@ -1,7 +1,9 @@
 // The sidebar: the one place you go from. The pages (Chat, Tasks, Goals, Terminals, Library),
-// then today's spend and Settings at the foot. Thin one-line rows; the open place is filled grey,
-// and a count says how many wait on you. Narrowed to the rail (herdr's collapse button, or dragging
-// it under 160px), only the page icons stay, each with its name as a tooltip.
+// then today's spend and Settings at the foot; the layout splits it into a "pages" block and a
+// "foot" block with herdr's agents list between them, and no props draws both (as before). Thin
+// one-line rows; the open place is filled grey, and a count says how many wait on you. Narrowed to
+// the rail (herdr's collapse button, or dragging it under 160px), only the page icons stay, each
+// with its name as a tooltip.
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -14,6 +16,7 @@ import { compact, price } from "./numbers.js";
 
 const REFRESH_MS = 10000;
 const ROW_H = 28;
+const navCache = { nav: null, at: 0, busy: false };
 
 /** The pages, in the order you reach for them (Ctrl+1..5). */
 const PLACES = [
@@ -47,22 +50,39 @@ function spendLine(nav) {
   return `Today ${price(Number(today.costUsd) || 0)} · ${compact(Number(today.tokens) || 0)} tokens`;
 }
 
+/** Today's spend row for the foot, shown only when the sidebar is wide enough. */
+function spendRow(c, spend) {
+  return div()
+    .id("bh-side-spend")
+    .px(SPACE[3])
+    .truncate()
+    .text_size(TYPE_SCALE.metadata)
+    .text_color(c.textMuted)
+    .child(spend);
+}
+
 export class Sidebar {
-  init(_props, cx) {
-    this.nav = null;
-    this.busy = false;
+  init(props, cx) {
+    this.part = props?.part === "pages" || props?.part === "foot" ? props.part : "all";
     this.load(cx);
     cx.timer.every(REFRESH_MS, (cx) => this.load(cx));
   }
 
   load(cx) {
-    if (this.busy) return;
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      const got = await bhJson(["nav"], { cwd: projectDir() });
-      this.busy = false;
-      if (got) this.nav = got;
+    if (navCache.busy || Date.now() - navCache.at < REFRESH_MS - 1000) {
       cx.notify();
+      return;
+    }
+    navCache.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const got = await bhJson(["nav"], { cwd: projectDir() });
+        if (got) navCache.nav = got;
+      } finally {
+        navCache.busy = false;
+        navCache.at = Date.now();
+        cx.notify();
+      }
     });
   }
 
@@ -71,8 +91,17 @@ export class Sidebar {
     const t = /** @type {Record<string, any>} */ (theme());
     const rail = narrow();
     const place = shownPlace();
-    const badge = badges(c, this.nav);
-    const spend = spendLine(this.nav);
+    const badge = badges(c, navCache.nav);
+    const spend = spendLine(navCache.nav);
+    const root = (id) => v_flex().id(id).size_full().bg(t.chrome ?? c.ground).text_color(c.textPrimary);
+    const pages = () => this.pagesList(c, rail, place, badge);
+    const foot = () => this.foot(c, t, rail, place, spend);
+    if (this.part === "pages") return root("bh-sidebar").child(pages());
+    if (this.part === "foot") return root("bh-sidebar-foot").justify_end().child(foot());
+    return root("bh-sidebar").child(pages()).child(div().flex_1()).child(foot());
+  }
+
+  pagesList(c, rail, place, badge) {
     const navRow = (p) => this.row(c, {
       id: `bh-side-${p.id}`,
       icon: p.icon,
@@ -84,42 +113,37 @@ export class Sidebar {
       onClick: () => showPage(p.id),
     });
     return v_flex()
-      .id("bh-sidebar")
-      .size_full()
-      .bg(t.chrome ?? c.ground)
-      .text_color(c.textPrimary)
-      .child(v_flex()
-        .flex_none()
-        .px(rail ? 0 : SPACE[3])
-        .pt(SPACE[2])
-        .gap(SPACE[1])
-        .when(rail, (el) => el.items_center())
-        .children(PLACES.map(navRow)))
-      .child(div().flex_1())
-      .child(v_flex()
-        .flex_none()
-        .px(rail ? 0 : SPACE[3])
-        .py(SPACE[3])
-        .gap(SPACE[2])
-        .border_t(1)
-        .border_color(t.border ?? c.edge)
-        .when(rail, (el) => el.items_center())
-        .when(!rail && Boolean(spend), (el) => el.child(div()
-          .id("bh-side-spend")
-          .px(SPACE[3])
-          .truncate()
-          .text_size(TYPE_SCALE.metadata)
-          .text_color(c.textMuted)
-          .child(spend)))
-        .child(this.row(c, {
-          id: "bh-side-settings",
-          icon: "page-settings",
-          label: "Settings",
-          tip: rail && spend ? `Settings · ${spend}` : "Settings",
-          on: place === "settings",
-          rail,
-          onClick: () => showPage("settings"),
-        })));
+      .flex_none()
+      .px(rail ? 0 : SPACE[3])
+      .pt(SPACE[2])
+      .gap(SPACE[1])
+      .when(rail, (el) => el.items_center())
+      .children(PLACES.map(navRow));
+  }
+
+  settingsRow(c, rail, place, spend) {
+    return this.row(c, {
+      id: "bh-side-settings",
+      icon: "page-settings",
+      label: "Settings",
+      tip: rail && spend ? `Settings · ${spend}` : "Settings",
+      on: place === "settings",
+      rail,
+      onClick: () => showPage("settings"),
+    });
+  }
+
+  foot(c, t, rail, place, spend) {
+    return v_flex()
+      .flex_none()
+      .px(rail ? 0 : SPACE[3])
+      .py(SPACE[3])
+      .gap(SPACE[2])
+      .border_t(1)
+      .border_color(t.border ?? c.edge)
+      .when(rail, (el) => el.items_center())
+      .when(!rail && Boolean(spend), (el) => el.child(spendRow(c, spend)))
+      .child(this.settingsRow(c, rail, place, spend));
   }
 
   /** One thin row: icon, label, an optional count at the end; filled grey when it is open. */
