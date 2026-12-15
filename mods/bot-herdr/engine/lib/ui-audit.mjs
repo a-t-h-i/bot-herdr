@@ -255,20 +255,15 @@ function treeHash(root) {
 export const REPLACES = {
   // The thread list is the Tasks and Plans lists merged: one row per task, and per plan not yet a task.
   threads: ["tasks", "plans"],
-  // A thread's Conversation is the chat and the task board in one feed, with the goal row and composer.
-  "thread-conversation": ["chat", "tasks-board"],
-  // Plan is the Plans page's plan document; Steps the Tasks page's step cards.
-  "thread-plan": ["plans"],
+  // Steps is the Tasks page's step cards.
   "thread-steps": ["tasks"],
   // Changes was herdr's own Changes panel (no spec tree of ours); the task page held its git state.
   "thread-changes": ["tasks"],
   // The peek drawer opens over the thread list, so it is that page plus the drawer.
   peek: ["tasks", "plans"],
-  // Library shows one sub-tab at a time, so each is compared with the one page it replaces;
-  // Scripts had no page of its own and takes Knowledge's, where scripts were listed.
+  // Library shows one sub-tab at a time, so each is compared with the one page it replaces.
   "library-knowledge": ["knowledge"],
   "library-learning": ["learning"],
-  "library-scripts": ["knowledge"],
   "library-issues": ["issues"],
   // Settings keeps its own baseline; Usage is the Metrics page moved inside it.
   "settings-usage": ["metrics"],

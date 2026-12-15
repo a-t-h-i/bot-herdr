@@ -173,12 +173,12 @@ test("the status bar: machine, branch, agent count and the palette key, nothing 
 
 test("the audit renders every thread page and the peek, each against the M1 pages it replaces", () => {
   const ids = AUDIT_PAGES.map((p) => p.id);
-  for (const id of ["threads", "thread-conversation", "thread-plan", "thread-steps", "thread-changes", "peek"]) {
+  for (const id of ["threads", "thread-steps", "thread-changes", "peek"]) {
     assert.ok(ids.includes(id), `${id} is audited`);
     assert.ok(Array.isArray(REPLACES[id]) && REPLACES[id].length > 0, `${id} has an M1 baseline to come under`);
   }
   assert.deepEqual(REPLACES.threads, ["tasks", "plans"]);
-  assert.deepEqual(REPLACES["thread-conversation"], ["chat", "tasks-board"]);
+  assert.ok(!ids.includes("thread-conversation") && !ids.includes("thread-plan") && !ids.includes("library-scripts"));
   // One Library sub-tab shows at a time: each comes under its own predecessor, never their sum.
   for (const [page, from] of [["library-knowledge", "knowledge"], ["library-learning", "learning"], ["library-issues", "issues"]]) assert.deepEqual(REPLACES[page], [from]);
 });

@@ -254,6 +254,7 @@ export class Composer {
     this.mode = null; // "start" after /new: the @ list offers only agents to start
     this.starts = []; // agents we started and are waiting to see, to mark them as briefed
     this.pane = null; // "suggest" | "attach" | "spaces"
+    this.closeArm = null; // the space id whose Close Project button is armed
     this.at = 0;
     this.offset = 0; // first suggestion row shown when there are more than fit
     this.ready = false; // a pane's first frame is drawn closed, then opens, so it animates
@@ -363,6 +364,7 @@ export class Composer {
   }
 
   setFocused(on, cx) {
+    if (!on) this.disarmClose();
     if (this.focused === on) return;
     this.focused = on;
     cx.notify();
@@ -523,6 +525,7 @@ export class Composer {
   /** A model picked in the pane: the Orchestrator moves to it (and its harness); the pane closes. */
   pickLeadModel(value, cx) {
     const lead = this.leadEntry();
+    this.disarmClose();
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -871,8 +874,13 @@ export class Composer {
     const was = this.pane;
     this.trigger = trigger;
     if (trigger) this.open("suggest", cx);
-    else if (this.pane === "suggest") this.pane = null;
-    else if (this.pane) this.pane = null;
+    else if (this.pane === "suggest") {
+      this.disarmClose();
+      this.pane = null;
+    } else if (this.pane) {
+      this.disarmClose();
+      this.pane = null;
+    }
     if (this.pane === "suggest" && (was !== "suggest" || trigger?.query !== this.lastQuery)) {
       this.at = 0;
       this.offset = 0;
@@ -885,18 +893,22 @@ export class Composer {
   // sees the pane change).
   open(pane, cx) {
     if (this.pane === pane) return;
+    this.disarmClose();
     this.pane = pane;
     cx.notify();
   }
 
   toggle(pane, cx) {
-    if (this.pane === pane) this.pane = null;
-    else this.open(pane, cx);
+    if (this.pane === pane) {
+      this.disarmClose();
+      this.pane = null;
+    } else this.open(pane, cx);
     this.input.focus();
     cx.notify();
   }
 
   close(cx) {
+    if (this.disarmClose()) return cx.notify();
     // Esc on the questions puts them away; the bar brings them back.
     if (!this.pane && this.paneNow() === "ask") return this.minimiseAsk(cx);
     if (this.pane === "suggest") this.dismissed = this.text;
@@ -935,6 +947,7 @@ export class Composer {
     }
     this.text = this.input.value();
     this.trigger = lists ? triggerAt(this.text, t.start + 1) : null;
+    if (!this.trigger) this.disarmClose();
     this.pane = this.trigger ? "suggest" : null;
     this.at = 0;
     this.offset = 0;
@@ -1020,6 +1033,7 @@ export class Composer {
       this.files.push(file);
       if (isImage(path) && !shown[path]) fresh.push(path);
     }
+    this.disarmClose();
     this.pane = null;
     this.expanded = true;
     this.input.focus();
@@ -1172,6 +1186,7 @@ export class Composer {
   /** "Open folder…": the folder picked in the browser becomes a new space. */
   openSpace(folder, cx) {
     this.browse = null;
+    this.disarmClose();
     this.pane = null;
     this.browseSearch.set_value("");
     hold();
@@ -1191,6 +1206,7 @@ export class Composer {
 
   /** A space row's "Open in new window": the pane closes, the current chat stays put. */
   openSpaceNewWindow(space, cx) {
+    this.disarmClose();
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -1202,6 +1218,7 @@ export class Composer {
     const [folder] = this.browseTarget();
     if (!folder) return;
     this.browse = null;
+    this.disarmClose();
     this.pane = null;
     this.browseSearch.set_value("");
     this.input.focus();
@@ -1434,6 +1451,7 @@ export class Composer {
       this.files = [];
       this.input.set_value("");
       this.text = "";
+      this.disarmClose();
       this.pane = null;
       this.trigger = null;
       this.mode = null;
@@ -1507,6 +1525,7 @@ export class Composer {
       this.files = [];
       this.input.set_value("");
       this.text = "";
+      this.disarmClose();
       this.pane = null;
       this.trigger = null;
       this.mode = null;
@@ -1818,6 +1837,7 @@ export class Composer {
    * (`hooks.fold(cx)` moves the keyboard there); a page that cannot leaves the box as it is.
    */
   fold(cx) {
+    if (this.disarmClose()) return cx.notify();
     if (!this.hooks.fold) return;
     this.expanded = false;
     this.hooks.fold(cx);
@@ -2382,7 +2402,7 @@ export class Composer {
 
   // ── The pane that grows out of the top ─────────────────────────────────────────────────────
 
-  /** A row in the spaces pane: a click switches to it here; its end button opens it in a new window. */
+  /** A row in the spaces pane: a click switches to it here; its end buttons open or close it. */
   spaceRow(c, s, i, total, current) {
     return clickable(
       h_flex().h(ROW).px(SPACE[3]).gap(SPACE[3]).items_center().rounded(SIZE.nested)
@@ -2395,7 +2415,8 @@ export class Composer {
         .when(Boolean(s.branch), (el) => el.child(div().text_size(TYPE.sm).text_color(c.faint).truncate().child(s.branch)))
         .child(div().flex_1())
         .when(Boolean(s.status), (el) => el.child(div().text_size(TYPE.xs).text_color(c.muted).child(s.status === "blocked" ? "needs you" : s.status)))
-        .child(this.spaceNewWindowButton(c, s)),
+        .child(this.spaceNewWindowButton(c, s))
+        .child(this.spaceCloseButton(c, s)),
       c,
       this.id(`bc-sp-${s.id}`),
     );
@@ -2405,6 +2426,40 @@ export class Composer {
   switchSpace(s, cx) {
     hold();
     run("space.select", { id: s.id });
+    this.disarmClose();
+    this.pane = null;
+    this.input.focus();
+    cx.notify();
+  }
+
+  /** Clears an armed Close Project button; returns whether one was armed. */
+  disarmClose() {
+    if (this.closeArm === null) return false;
+    this.closeArm = null;
+    return true;
+  }
+
+  /** A space row's Close Project button: the first click arms it, the second closes that space. */
+  spaceCloseButton(c, s) {
+    const armed = this.closeArm === s.id;
+    const label = armed ? "Confirm close" : "Close Project";
+    return actionButton(c, this.id(`bc-sp-close-${s.id}`), label, (_e, cx) => {
+      cx.stop_propagation();
+      this.closeSpace(s, cx);
+    }, { tone: armed ? "danger" : "secondary" })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  }
+
+  /** Closes the armed space and the pane; it never switches this window's space. */
+  closeSpace(s, cx) {
+    if (this.closeArm !== s.id) {
+      this.closeArm = s.id;
+      cx.notify();
+      return;
+    }
+    this.disarmClose();
+    hold();
+    run("space.close", { id: s.id });
     this.pane = null;
     this.input.focus();
     cx.notify();
@@ -2477,6 +2532,7 @@ export class Composer {
         .child(h_flex().h(ROW).px(SPACE[3]).items_center().text_size(TYPE.xs).text_color(c.muted).child("Or drop files on the composer"));
     } else {
       const list = this.allSpaces();
+      if (!list.some((s) => s.id === this.closeArm)) this.closeArm = null;
       const current = this.space()?.id;
       const shown = list.slice(0, 7);
       size = { w: 420, h: 12 + (shown.length + 1) * ROW };
@@ -2945,5 +3001,6 @@ export function resetComposer(comp) {
   comp.files = [];
   comp.input.set_value("");
   comp.text = "";
+  comp.disarmClose();
   comp.pane = null;
 }
