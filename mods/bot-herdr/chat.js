@@ -197,7 +197,7 @@ export class Chat {
     this.flagsAt = 0;
     this.mainN = load("mainN", 0); // the last turn of Main's conversation read for launch cards
     this.threadN = load("threadN", {}); // thread id → the last conversation turn mirrored
-    this.threadLeads = load("threadLeads", {}); // thread id → its lead's name, so only the lead's reply-log lines are left to readThreads
+    this.threadLeads = load("threadLeads", {}); // thread id → its lead's reply-log key, so only the lead's reply-log lines are left to readThreads
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
     this.lastPage = null;
     this.reading = false;
@@ -519,6 +519,7 @@ export class Chat {
         const now = Date.now();
         this.composer.adopt();
         const live = this.live();
+        const threadTasks = await this.learnThreadLeads();
         // Every turn in every agent's reply log first, live or not: an agent killed right after
         // its turn still said what it said.
         const logged = await this.readLogs(live, cx);
@@ -543,7 +544,7 @@ export class Chat {
         // never triggers a bogus "finished without writing a reply" note.
         await this.readQuestions(cx);
         await this.readMain(cx);
-        await this.readThreads(cx);
+        await this.readThreads(cx, threadTasks);
         await this.readFlags(now, cx);
         for (const [address, wait] of Object.entries(this.waits)) {
           const agent = live.find((a) => a.address === address);
@@ -633,34 +634,55 @@ export class Chat {
   }
 
   /**
-   * Threads the user wrote to from a thread composer: their user turns and lead replies,
-   * mirrored in Main Chat labelled with the thread's title and lead.
+   * Reads every tracked thread's task.json before readLogs: records its lead's reply-log key for
+   * addLogged, and returns the tasks for readThreads.
    */
-  async readThreads(cx) {
-    for (const [id, since] of Object.entries(shared(CHAT_THREADS) ?? {})) {
-      let text = "";
+  async learnThreadLeads() {
+    const tasks = {};
+    for (const id of Object.keys(shared(CHAT_THREADS) ?? {})) {
       let task = null;
       try {
-        text = (await readTextFile(`${projectDir()}/.bot-herdr/threads/${id}/conversation.jsonl`)) ?? "";
         task = JSON.parse((await readTextFile(`${projectDir()}/.bot-herdr/tasks/${id}/task.json`)) ?? "{}");
       } catch {
-        continue; // no conversation or task for this thread yet
+        continue; // no task for this thread yet
       }
-      const title = task?.title ?? id;
-      const lead = task?.lead?.name ?? "Lead";
-      const nextLead = task?.lead?.name ?? null;
+      tasks[id] = task;
+      const nextLead = task?.lead?.address ? fileKey(task.lead.address) : null;
       if (this.threadLeads[id] !== nextLead) {
         this.threadLeads[id] = nextLead;
         save("threadLeads", this.threadLeads);
       }
+    }
+    return tasks;
+  }
+
+  /** One tracked thread's conversation text, or null when its file cannot be read yet. */
+  async readThreadText(id) {
+    try {
+      return (await readTextFile(`${projectDir()}/.bot-herdr/threads/${id}/conversation.jsonl`)) ?? "";
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Threads the user wrote to from a thread composer: their user turns and lead replies,
+   * mirrored in Main Chat labelled with the thread's title and lead.
+   */
+  async readThreads(cx, tasks = {}) {
+    for (const [id, since] of Object.entries(shared(CHAT_THREADS) ?? {})) {
+      const task = tasks[id];
+      if (!task) continue;
+      const text = await this.readThreadText(id);
+      if (text === null) continue;
+      const title = task.title ?? id;
+      const lead = task.lead?.name ?? "Lead";
       const { items, n } = threadItems(text, { id, since: this.threadN[id] ?? 0, floor: since, title, lead });
       if (n !== (this.threadN[id] ?? 0)) {
         this.threadN[id] = n;
         save("threadN", this.threadN);
       }
-      for (const item of items) {
-        if (!this.entries.some((e) => e.id === item.id)) this.add(item, cx);
-      }
+      for (const item of items) if (!this.entries.some((e) => e.id === item.id)) this.add(item, cx);
     }
   }
 
@@ -681,7 +703,7 @@ export class Chat {
     clearWait(this.waits, address, key);
     if (line.kind === "asked") return;
     const trackedLead = this.threadLeads?.[line.thread];
-    if (line.thread && line.thread !== "main" && shared(CHAT_THREADS)?.[line.thread] && trackedLead && line.name === trackedLead) return;
+    if (line.thread && line.thread !== "main" && shared(CHAT_THREADS)?.[line.thread] && trackedLead && key === trackedLead) return;
     const text = replyBody(String(line.text ?? ""));
     if (!text || isHandled(text)) return;
     const prior = seenFor(this.seen, this.seenAt, address, key);

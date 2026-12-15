@@ -748,7 +748,7 @@ function liveLead(task, terminals) {
  * `bh thread wake`: a live lead gets `message` (when given) by `hc send`; a lead that is gone is
  * started afresh from a rotation handover (a cycle for a Goal) with `message` at its end.
  */
-export function wakeThread(root, id, { message = "", kind = null, hc = team.hc } = {}) {
+export function wakeThread(root, id, { message = "", kind = null, logUser = false, hc = team.hc } = {}) {
   const task = T.loadTask(root, id);
   const probe = probeTerminals(hc);
   if (!probe.ok && task.lead) {
@@ -762,8 +762,8 @@ export function wakeThread(root, id, { message = "", kind = null, hc = team.hc }
   }
   const handover = buildHandover(root, { threadId: id, kind: kind ?? (isGoalThread(task) ? "cycle" : "rotation") });
   const prompt = message ? `${handover}\n\n## Message\n${message}` : handover;
-  if (message) appendTurn(root, id, { role: "user", from: "You", text: message });
   const lead = startLead(root, task, prompt, { hc });
+  if (logUser && message) appendTurn(root, id, { role: "user", from: "You", text: message });
   cleanupThreadHandovers(root, id);
   return { id, woke: true, sent: Boolean(message), lead };
 }
@@ -816,10 +816,10 @@ export function runThreadCli({ root, sub, args, flags, out }) {
     return out(flags, forked, (x) => `Forked ${x.forkOf} into ${x.id}.`);
   }
   if (command === "wake") {
-    const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--json]');
+    const id = need(args[0], 'bh thread wake <id> [--message "<text>"] [--log-user] [--json]');
     const message = typeof flags.message === "string" ? flags.message : "";
     cancelQuotaRetry(root, id);
-    const woke = wakeThread(root, id, { message });
+    const woke = wakeThread(root, id, { message, logUser: flags["log-user"] === true });
     return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
   }
   if (command === "show" || command === "peek") {

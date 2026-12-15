@@ -117,7 +117,7 @@ Redesign foundation (nav and Threads are real; approvals and review land with M6
                                   plan, changes, and the one-line live summary (peek: output,
                                   question, reply target)
   bh thread fork <id> "<what to carry>" [--title T] [--json]
-  bh thread wake <id> [--message "<text>"] [--json]   message the thread's live lead, or start a fresh one from a handover
+  bh thread wake <id> [--message "<text>"] [--log-user] [--json]   message the thread's live lead, or start a fresh one from a handover
   bh say <thread> "<text>" [--json]         log the user's message in a thread's conversation (prints its turn number)
   bh handover <thread> [--kind kickoff|rotation|cycle] [--source <thread>] [--since-turn N] [--next "<text>"] [--json]
                                   fork a thread into a new task carrying the given context
@@ -369,7 +369,7 @@ function freeBrief(flags, text) {
 async function wakeCli(root, id, flags) {
   cancelQuotaRetry(root, id);
   const { wakeThread } = await import("./lib/thread.mjs");
-  const woke = wakeThread(root, id, { message: typeof flags.message === "string" ? flags.message : "" });
+  const woke = wakeThread(root, id, { message: typeof flags.message === "string" ? flags.message : "", logUser: flags["log-user"] === true });
   return out(flags, woke, (x) => (x.woke ? `Started ${x.lead.name} for ${x.id} from a handover.` : `${x.lead.name} is live${x.sent ? ": message sent" : ""}.`));
 }
 
@@ -1880,7 +1880,7 @@ async function main(argv) {
   const { flags, rest } = parseArgs(
     argv.slice(1),
     ["option", "kinds", "skill", "issue", "source", "allow-outside", "milestone", "image", "image-label"],
-    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "no-auto-ship", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay"]
+    [...BOOLEANS, "lead", "no-lead", "allow-empty-guards", "all-comments", "fresh", "refresh", "peek", "board", "shared", "drop", "list", "dry-run", "no-install", "no-rollback", "no-auto-ship", "branch", "worktree", "no-git", "no-revert", "goal", "ready", "post-comment", "close", "draft-pr", "no-close", "open", "unread", "sync", "no-push", "no-task", "finite", "perpetual", "continuous", "no-pause-on-ambiguity", "once", "current", "eval", "replay", "log-user"]
       // `bh goal new --on git-push,…` and `bh improve apply|eval --branch <ref>` take values; elsewhere they stay bare switches.
       .filter((name) => !(cmd === "goal" && name === "on") && !(cmd === "improve" && name === "branch"))
   );

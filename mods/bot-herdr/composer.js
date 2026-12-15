@@ -1595,8 +1595,8 @@ export class Composer {
   }
 
   /**
-   * A message to a thread whose lead is stopped or asleep: `bh thread wake` logs it and delivers
-   * it when the lead boots, so nothing races a terminal that is not there yet.
+   * A message to a thread whose lead is stopped or asleep: `bh thread wake --log-user` logs it and
+   * delivers it when the lead boots, so nothing races a terminal that is not there yet.
    */
   wakeThread(content, keptFiles, { fromInput = false } = {}, cx) {
     const payload = messageText(String(content?.text ?? "").trim(), keptFiles.map((f) => f.path));
@@ -1607,7 +1607,7 @@ export class Composer {
     cx.notify();
     cx.spawn(async (cx) => {
       markChatThread(this.threadKey);
-      const r = await bh(["thread", "wake", this.threadKey, "--message", payload], { cwd: projectDir() });
+      const r = await bh(["thread", "wake", this.threadKey, "--message", payload, "--log-user"], { cwd: projectDir() });
       this.sending = false;
       if (r.code === 0) {
         if (id) this.hooks.acked?.(id, {}, cx);

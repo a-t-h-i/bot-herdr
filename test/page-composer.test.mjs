@@ -161,7 +161,7 @@ test("a message to a thread's lead is logged with bh say and tagged; a sleeping 
   const c = src("composer.js");
   assert.match(c, /bh\(\["say", this\.threadKey, text, "--json"\]/);
   assert.match(c, /`\[bh-turn:\$\{n\}\] `/);
-  assert.match(c, /bh\(\["thread", "wake", this\.threadKey, "--message", payload\]/);
+  assert.match(c, /bh\(\["thread", "wake", this\.threadKey, "--message", payload, "--log-user"\]/);
   assert.match(c, /if \(this\.sleeping\(target\) && /);
   const chat = src("chat.js");
   assert.match(chat, /this\.composer = openComposer\("main", cx, \{/);

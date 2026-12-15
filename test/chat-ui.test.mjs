@@ -196,14 +196,19 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.match(modSrc("knowledge.js"), /if \(viewShown\("knowledge"\)\) this\.reload\(cx\)/);
 });
 
-test("thread mirror: addLogged skips only the tracked thread's own lead replies, not its workers'", () => {
+test("thread mirror: addLogged skips only the tracked thread's own lead replies by reply-log key, not its workers'", () => {
   const chatSrc = modSrc("chat.js");
-  assert.match(chatSrc, /this\.threadLeads = load\("threadLeads", \{\}\); \/\/ thread id → its lead's name, so only the lead's reply-log lines are left to readThreads/);
-  const readThreads = chatSrc.slice(chatSrc.indexOf("  async readThreads(cx) {"), chatSrc.indexOf("  /** One reply log's text"));
-  assert.match(readThreads, /if \(this\.threadLeads\[id\] !== nextLead\) \{\s*this\.threadLeads\[id\] = nextLead;\s*save\("threadLeads", this\.threadLeads\);/);
+  assert.match(chatSrc, /this\.threadLeads = load\("threadLeads", \{\}\); \/\/ thread id → its lead's reply-log key, so only the lead's reply-log lines are left to readThreads/);
+  const learn = chatSrc.slice(chatSrc.indexOf("  async learnThreadLeads() {"), chatSrc.indexOf("  /** One tracked thread's conversation text"));
+  assert.match(learn, /fileKey\(task\.lead\.address\)/);
+  assert.match(learn, /if \(this\.threadLeads\[id\] !== nextLead\) \{\s*this\.threadLeads\[id\] = nextLead;\s*save\("threadLeads", this\.threadLeads\);/);
+  const poll = chatSrc.slice(chatSrc.indexOf("  poll(cx) {"), chatSrc.indexOf("  /**\n   * Every turn in every reply log"));
+  assert.ok(poll.indexOf("this.learnThreadLeads(") > 0);
+  assert.ok(poll.indexOf("this.learnThreadLeads(") < poll.indexOf("this.readLogs("));
   const addLogged = chatSrc.slice(chatSrc.indexOf("  addLogged(key, line, live, cx) {"), chatSrc.indexOf("  /** The working line moves"));
   assert.match(addLogged, /const trackedLead = this\.threadLeads\?\.\[line\.thread\];/);
-  assert.match(addLogged, /shared\(CHAT_THREADS\)\?\.\[line\.thread\] && trackedLead && line\.name === trackedLead\) return;/);
+  assert.match(addLogged, /shared\(CHAT_THREADS\)\?\.\[line\.thread\] && trackedLead && key === trackedLead\) return;/);
+  assert.doesNotMatch(addLogged, /line\.name === trackedLead/);
 });
 
 test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of its agents", () => {
