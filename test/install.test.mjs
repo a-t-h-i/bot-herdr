@@ -100,8 +100,8 @@ const oldLayout = {
   ],
 };
 
-/** The redesign's layout: Chat, Tasks, Goals, Library and Settings, with Usage inside Settings. */
-const PAGES = ["chat", "tasks", "goals", "library", "settings"];
+/** The redesign's layout: Chat, Tasks, Plans, Goals, Library and Settings, with Usage inside Settings. */
+const PAGES = ["chat", "tasks", "plans", "goals", "library", "settings"];
 const newLayout = {
   id: "root",
   type: "row",
@@ -134,10 +134,10 @@ const newLayout = {
 const findNode = (node, id) => (node?.id === id ? node : (node?.children ?? []).map((child) => findNode(child, id)).find(Boolean) ?? null);
 const pageIds = (layout) => findNode(layout, "pages").children.map((child) => child.id);
 
-test("migrateLayout: the eleven destinations become the redesign's five, and a page of the user's own stays", () => {
+test("migrateLayout: the eleven destinations become the redesign's six, and a page of the user's own stays", () => {
   const migrated = migrateLayout(oldLayout, newLayout);
   assert.deepEqual(pageIds(migrated), [...PAGES, "my-own-tool"]);
-  for (const gone of ["plans", "issues", "knowledge", "learning", "metrics"]) {
+  for (const gone of ["issues", "knowledge", "learning", "metrics"]) {
     assert.ok(!pageIds(migrated).includes(gone), `${gone} is replaced by the redesign's pages`);
   }
   assert.equal(findNode(migrated, "tabs"), null, "the redesign's own top bar is what ships");
@@ -206,7 +206,7 @@ test("backupLayout keeps the layout beside itself with a timestamp, never twice 
 
 // ── Shipping the layout: installLayout over an installed file ────────────────────────────────
 
-test("the shipped layout's pages are Chat, Tasks, Goals, Library and Settings, opening on the chat", () => {
+test("the shipped layout's pages are Chat, Tasks, Plans, Goals, Library and Settings, opening on the chat", () => {
   const shipped = JSON.parse(readFileSync(shippedLayout, "utf8"));
   assert.deepEqual(pageIds(shipped), PAGES);
   assert.equal(findNode(shipped, "pages").active, "chat");
@@ -230,7 +230,7 @@ test("installLayout: an installed layout (with metrics) becomes the shipped one,
 
   const written = JSON.parse(readFileSync(file, "utf8"));
   const shipped = JSON.parse(readFileSync(shippedLayout, "utf8"));
-  assert.deepEqual(pageIds(written), [...PAGES, "my-own-tool"], "the five destinations, plus a page of the user's own");
+  assert.deepEqual(pageIds(written), [...PAGES, "my-own-tool"], "the six destinations, plus a page of the user's own");
   assert.equal(findNode(written, "pages").active, "chat", "the old page (metrics) is gone, so the shipped page (the chat) opens");
   assert.ok(findNode(written, "nav"), "the sidebar is bot-herdr's own");
   assert.deepEqual(findNode(written, "sidebar").children.map((c) => c.id), ["brand", "nav", "sidebar-agents", "nav-foot"]);
@@ -250,6 +250,30 @@ test("installLayout: an installed layout (with metrics) becomes the shipped one,
   assert.equal(installLayout({ file: join(dir, "fresh", "bot-herdr.json"), target: shippedLayout }).action, "created", "no installed layout: written as it ships");
   assert.equal(installLayout({ file, target: join(dir, "missing.json") }).action, "kept", "an unreadable shipped layout keeps the installed one");
   assert.equal(installLayout({ file, target: shippedLayout, force: true }).action, "replaced", "--force replaces the structure, still backing up");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("installLayout: an installed layout without Plans gains it and keeps the user's settings", () => {
+  const dir = mkdtempSync(join(tmp, "install-plans-"));
+  const file = join(dir, "layouts", "bot-herdr.json");
+  mkdirSync(dirname(file), { recursive: true });
+  const installed = JSON.parse(readFileSync(shippedLayout, "utf8"));
+  installed.theme = { light: "my-light", dark: "my-dark" };
+  findNode(installed, "sidebar").size = { px: 320 };
+  const pages = findNode(installed, "pages");
+  pages.children = pages.children.filter((c) => c.id !== "plans");
+  pages.children.push({ id: "my-own-tool", type: "block" });
+  writeFileSync(file, JSON.stringify(installed, null, 2) + "\n");
+
+  const res = installLayout({ file, target: shippedLayout });
+  assert.equal(res.action, "migrated");
+  const written = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(pageIds(written), [...PAGES, "my-own-tool"], "the missing Plans page is added between Tasks and Goals");
+  assert.deepEqual(findNode(written, "pages").children.find((c) => c.id === "plans").content, { mod: "bot-herdr", props: { view: "plans" } });
+  assert.deepEqual(findNode(written, "sidebar").size, { px: 320 }, "the person's rail width is kept");
+  assert.deepEqual(written.theme, { light: "my-light", dark: "my-dark" }, "and their theme");
+  assert.ok(!pageIds(JSON.parse(readFileSync(res.backup, "utf8"))).includes("plans"), "the backup is the layout without Plans");
+  assert.equal(installLayout({ file, target: shippedLayout }).action, "kept", "a repeat install writes nothing");
   rmSync(dir, { recursive: true, force: true });
 });
 

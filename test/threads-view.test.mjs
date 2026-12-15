@@ -42,16 +42,22 @@ test("search and the one state filter narrow the list; counts leave zeros out", 
   assert.deepEqual(TV.stateCounts(rows), { done: 1, working: 1, needsYou: 1, idle: 1 });
 });
 
-test("a thread's tabs: Plan only while planning, Milestones in place of Steps on a Goal, Agents last", () => {
-  assert.deepEqual(TV.SUB_TABS.map((t) => t.label), ["Plan", "Conversation", "Steps", "Changes", "Agents"]);
-  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "build" }).map((t) => t.label), ["Conversation", "Steps", "Changes", "Agents"]);
-  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "planning" }).map((t) => t.id), ["plan", "conversation", "steps", "changes", "agents"]);
-  assert.deepEqual(TV.threadTabs({ kind: "goal", stage: "build" }).map((t) => t.label), ["Conversation", "Milestones", "Changes", "Agents"]);
-  assert.deepEqual(TV.threadTabs(null).map((t) => t.id), ["conversation", "steps", "changes", "agents"]);
-  assert.deepEqual(TV.breadcrumb("Quiet pass", "plan"), ["Threads", "Quiet pass", "Plan"]);
+test("a thread's tabs are Steps and Changes, with Milestones in place of Steps on a Goal", () => {
+  assert.deepEqual(TV.SUB_TABS.map((t) => t.label), ["Steps", "Changes"]);
+  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "build" }).map((t) => t.label), ["Steps", "Changes"]);
+  assert.deepEqual(TV.threadTabs({ kind: "task", stage: "planning" }).map((t) => t.id), ["steps", "changes"]);
+  assert.deepEqual(TV.threadTabs({ kind: "goal", stage: "build" }).map((t) => t.label), ["Milestones", "Changes"]);
+  assert.deepEqual(TV.threadTabs(null).map((t) => t.id), ["steps", "changes"]);
+  assert.deepEqual(TV.breadcrumb("Quiet pass", "steps"), ["Threads", "Quiet pass", "Steps"]);
   assert.deepEqual(TV.breadcrumb("Orchestrator", null), ["Threads", "Orchestrator"]);
-  assert.equal(TV.subOrDefault("board"), "conversation");
-  assert.equal(TV.subOrDefault("agents"), "agents");
+  assert.equal(TV.subOrDefault("board"), "steps");
+});
+
+test("stale saved sub-tab ids fall back to steps", () => {
+  assert.equal(TV.subOrDefault("conversation"), "steps");
+  assert.equal(TV.subOrDefault("plan"), "steps");
+  assert.equal(TV.subOrDefault("agents"), "steps");
+  assert.equal(TV.subOrDefault("changes"), "changes");
 });
 
 test("a sleeping goal groups between Working and Paused, and each row says where it stands", () => {

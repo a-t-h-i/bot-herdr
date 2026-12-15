@@ -98,7 +98,9 @@ test("GPUI static guards: no forbidden APIs, zero global top banners, Settings 2
   const chatSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "chat.js"), "utf8");
   assert.doesNotMatch(paneSrc, /statusstrip\.js|StatusStrip/, "threadpane.js must have zero global top status banners");
   assert.doesNotMatch(chatSrc, /statusstrip\.js|StatusStrip/, "chat.js must have zero global top status banners");
-  assert.match(paneSrc, /goalCriteriaStrip/);
+  assert.match(paneSrc, /goalControls\(c, t\)/);
+  assert.doesNotMatch(paneSrc, /goalCriteriaStrip|criterionRow/);
+  assert.doesNotMatch(paneSrc, /Done when|DONE criteria/);
   assert.match(paneSrc, /this\.iterations\(c, t\)/);
   assert.match(paneSrc, /approve-amend/);
   assert.match(paneSrc, /reject-amend/);
@@ -115,9 +117,13 @@ test("GPUI static guards: no forbidden APIs, zero global top banners, Settings 2
   assert.match(settingsSrc, /bh-resilience-grid/);
   assert.match(settingsSrc, /settingsGridColumns/);
 
-  const planDocSrc = readFileSync(join(ROOT, "mods", "bot-herdr", "plandoc.js"), "utf8");
+  const planDocSrc = readFileSync(join(ROOT, "mods/bot-herdr/plandoc.js"), "utf8");
   assert.match(planDocSrc, /startMenuTrigger/);
   assert.match(planDocSrc, /startMenuPanel/);
   assert.match(planDocSrc, /issueChips/);
   assert.match(planDocSrc, /doneSection/);
+  // Comment actions are buttons on the work pages, while commentRow keeps its link look by default.
+  assert.match(planDocSrc, /commentRow\(c, comment, actions, \{ link = TYPE\.xs, danger = false, buttons = false \} = \{\}\)/);
+  assert.match(planDocSrc, /actionButton\(c, `\$\{actions\.key\}-\$\{name\}`, label/);
+  assert.match(paneSrc, /commentRow\(c, x, actions, \{ \.\.\.COMMENT_LINKS, buttons: true \}\)/);
 });

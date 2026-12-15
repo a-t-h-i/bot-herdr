@@ -158,12 +158,24 @@ function commentLink(c, id, size, label, run, tone) {
 /**
  * A comment of yours: a quiet line with the accent at its edge, then its links (Resolve, Edit,
  * Delete; Reopen and Delete once resolved). `actions.key` makes the links' ids; each link is
- * `(cx) => void`. `link` is the links' text size; `danger` puts Delete in the danger tone. Shared
- * by the work pages, the chat and the plan sheet.
+ * `(cx) => void`. `link` is the links' text size; `danger` puts Delete in the danger tone.
+ * `buttons` draws them as always-visible action buttons instead. Shared by the work pages, the
+ * chat and the plan sheet.
  */
-export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false } = {}) {
+export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false, buttons = false } = {}) {
   const open = comment.open !== false;
-  const at = (name, label, run, tone = c.faint) => commentLink(c, `${actions.key}-${name}`, link, label, run, tone);
+  const at = (name, label, run, color = c.faint, tone = "secondary") => (
+    buttons
+      ? actionButton(c, `${actions.key}-${name}`, label, (_e, cx) => {
+          cx.stop_propagation();
+          run(cx);
+        }, { tone })
+      : commentLink(c, `${actions.key}-${name}`, link, label, run, color)
+  );
+  const links = (el) => el
+    .when(open, (row) => row.child(at("resolve", "Resolve", actions.resolve)).child(at("edit", "Edit", actions.edit)))
+    .when(!open && Boolean(actions.reopen), (row) => row.child(at("reopen", "Reopen", actions.reopen)))
+    .child(at("delete", "Delete", actions.delete, danger ? c.danger : c.faint, "danger"));
   return h_flex()
     .flex_none()
     .gap(SPACE[3])
@@ -171,9 +183,8 @@ export function commentRow(c, comment, actions, { link = TYPE.xs, danger = false
     .when(!open, (el) => el.opacity(0.55))
     .child(div().flex_none().w(SPACE[1]).h_full().min_h(SPACE[5]).rounded(PIP).bg(c.accent))
     .child(div().flex_1().min_w(0).text_size(TYPE.sm).line_height(`${LINE.sm}px`).text_color(c.muted).when(!open, (el) => el.line_through()).child(comment.text))
-    .when(open, (el) => el.child(at("resolve", "Resolve", actions.resolve)).child(at("edit", "Edit", actions.edit)))
-    .when(!open && Boolean(actions.reopen), (el) => el.child(at("reopen", "Reopen", actions.reopen)))
-    .child(at("delete", "Delete", actions.delete, danger ? c.danger : c.faint));
+    .when(buttons, (el) => el.child(links(h_flex().flex_none().gap(SPACE[2]).items_center())))
+    .when(!buttons, (el) => links(el));
 }
 
 /**

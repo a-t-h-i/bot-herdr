@@ -134,7 +134,7 @@ export class WorkPage {
   selectFirst(cx) {
     if (this.selected || this.narrow()) return;
     const first = this.order()[0];
-    if (first) this.select(first.id, cx, "conversation", { focus: false });
+    if (first) this.select(first.id, cx, "steps", { focus: false });
   }
 
   /** Tracks newly arrived needs-you threads (one-shot pulse) and newly finished threads (2 s highlight). */
@@ -170,9 +170,9 @@ export class WorkPage {
     });
   }
 
-  /** This page's own threads (the list asks for one kind; a goal never shows on Tasks). */
+  /** This page's own threads (the list asks for one kind; a goal never shows on Tasks; planning threads leave it). */
   rows() {
-    return threadRows(this.data).filter((r) => (r.kind === "goal") === (this.view === "goals"));
+    return threadRows(this.data).filter((r) => (r.kind === "goal") === (this.view === "goals") && r.stage !== "planning");
   }
 
   groups() {
@@ -192,7 +192,7 @@ export class WorkPage {
    * Shows a thread on the right with its own composer, and names it the focus target so its box
    * takes the keyboard a tick later. Called from a click, a key or a timer; never from render.
    */
-  select(id, cx, sub = "conversation", { focus = true } = {}) {
+  select(id, cx, sub = "steps", { focus = true } = {}) {
     if (!id) return;
     this.peek.close(cx);
     this.selected = id;
@@ -407,7 +407,7 @@ export class WorkPage {
       : v_flex().size_full().items_center().justify_center().child(stateView(c, {
         id: `bh-${this.view}-pick`,
         title: this.view === "goals" ? "Pick a goal" : "Pick a task",
-        line: "Its conversation, steps, changes and agents show here.",
+        line: "Its steps and changes show here.",
       }));
     return div().flex_1().min_w(0).h_full().relative().when(this.peek.isOpen(), (el) => el.pr(PEEK_WIDTH)).child(body);
   }

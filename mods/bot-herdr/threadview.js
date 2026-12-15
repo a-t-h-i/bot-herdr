@@ -20,13 +20,10 @@ export const GROUP_LABELS = {
   idle: "Idle",
 };
 
-/** A thread's tabs, in order (threadTabs drops Plan outside planning and names Steps Milestones on a Goal). */
+/** A thread's tabs, in order (threadTabs names Steps Milestones on a Goal). */
 export const SUB_TABS = [
-  { id: "plan", label: "Plan" },
-  { id: "conversation", label: "Conversation" },
   { id: "steps", label: "Steps" },
   { id: "changes", label: "Changes" },
-  { id: "agents", label: "Agents" },
 ];
 
 /** The Orchestrator's chat, pinned at the top of the thread list. */
@@ -152,12 +149,10 @@ export function rowMeta(row) {
   return [steps ? `${steps} steps` : "", word].filter(Boolean).join(" · ");
 }
 
-/** The tabs a thread shows: Plan only while it is being planned, Milestones in place of Steps on a Goal. */
+/** The tabs a thread shows: Milestones in place of Steps on a Goal. */
 export function threadTabs(row) {
   const goal = get(row, "kind") === "goal";
-  const planning = text(get(row, "stage")) === "planning";
   return SUB_TABS
-    .filter((t) => t.id !== "plan" || planning)
     .map((t) => (t.id === "steps" && goal ? { id: "steps", label: "Milestones" } : t));
 }
 
@@ -204,8 +199,8 @@ export function groupThreads(rows, { query = "", state = null } = {}) {
 /** The rows in the order they are drawn: what J and K walk through. */
 export const drawnOrder = (groups) => list(groups).flatMap((g) => list(g?.rows));
 
-/** A sub-tab id the thread view knows, else Conversation. */
-export const subOrDefault = (sub) => (SUB_TABS.some((t) => t.id === sub) ? sub : "conversation");
+/** A sub-tab id the thread view knows, else Steps. */
+export const subOrDefault = (sub) => (SUB_TABS.some((t) => t.id === sub) ? sub : "steps");
 
 /** The one-line breadcrumb: Threads › <title> › <sub-tab>. */
 export function breadcrumb(title, sub) {
