@@ -56,8 +56,8 @@ const BRIEFS = {
     ["Never touch `main`, merge to `main`, push, or run `bh ship`", "Never merge to main, push, or touch another thread", "a report, not the user's words", "Never start the Orchestrator or another Sub-Orchestrator", "## Write scope", "## Stop if"],
   ],
   "dev/child": [child(seat("dev")), ["secrets kept out of code and logs", "least privilege", "never leak stack traces, SQL, internal ids or secrets", "frozen verification scripts", "code bent to pass", "Never silence lint", "never widen the scope yourself", "Leave committing, staging and stashing to your lead", "`do_not_touch`", "`wrong_looks_like`", "`stop_if`", "## Brief Check"]],
-  "design/child": [child(seat("design")), ["Never silence lint", "never widen the scope yourself", "| Rule | Found | Fixed | Kept |"]],
-  "qa/child": [child(seat("qa")), ["Never silence lint", "never widen the scope yourself", "frozen verification scripts"]],
+  "design/child": [child(seat("design")), ["Never silence lint", "never widen the scope yourself", "| Rule | Found | Fixed | Kept |", ".unslop-ui/taste.md"]],
+  "qa/child": [child(seat("qa")), ["Never silence lint", "never widen the scope yourself", "frozen verification scripts", "bash timeout", "watch mode"]],
   "qa/review": [
     team.brief(seat("qa"), { mode: "review", root: PROJECT, parent: "t1", task: TASK, headless: true }),
     ["never by stashing or resetting the working tree", "never ask for it to be reverted", "bh gate <task> --verdict PASS|CHANGES_REQUIRED", "A PASS with no executed check is CHANGES_REQUIRED", "Do not modify implementation code"],

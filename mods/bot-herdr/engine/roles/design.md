@@ -25,7 +25,7 @@ Before reporting any UI change, run a closing `unslop-ui` pass over the screens 
 | Rule | Found | Fixed | Kept |
 | --- | --- | --- | --- |
 
-On a user's project, keep the first pass report-only until the user confirms what to change.
+On a user's project, keep the first pass report-only until the user confirms what to change. The first time the user overrides a rule, offer to create .unslop-ui/taste.md so later passes respect their preference.
 
 ## Domain boundary
 
