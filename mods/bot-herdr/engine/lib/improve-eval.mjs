@@ -98,7 +98,8 @@ export function loadEvalSet(file = DEFAULT_EVAL_SET) {
 
 function runDefaultCheck(cwd, base, bhPath) {
   const started = Date.now();
-  const args = [bhPath, "check", "--json", ...(base ? ["--base", base] : [])];
+  // --no-task keeps check in the replay worktree and out of the live task's receipts.
+  const args = [bhPath, "check", "--json", "--no-task", ...(base ? ["--base", base] : [])];
   const r = spawnSync(process.execPath, args, {
     cwd,
     shell: false,

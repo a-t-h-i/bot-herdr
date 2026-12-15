@@ -21,6 +21,7 @@ const BH = fileURLToPath(new URL("../mods/bot-herdr/engine/bh.mjs", import.meta.
 const lib = (name) => import(new URL(`../mods/bot-herdr/engine/${name}`, import.meta.url));
 const IE = await lib("lib/improve-eval.mjs");
 const IM = await lib("lib/improve.mjs");
+const T = await lib("lib/tasks.mjs");
 
 const ENV = (extra = {}) => ({
   ...process.env,
@@ -425,6 +426,41 @@ test("criterion command env strips BH_PARENT, BH_ROLE, BH_SPAWN_DEPTH, HC_TERMIN
   assert.equal(applied.ok, true, applied.experiment?.reason);
   assert.equal(seenReplay.length, 2);
   assert.equal(seenReplay.every((s) => s.replay === true), true, `expected replay: true on both eval calls, got ${JSON.stringify(seenReplay)}`);
+});
+
+test("eval check criteria run in the replay worktree and do not write receipts to the active task", () => {
+  const dir = makeRepo();
+  const baseCommit = gitOut(dir, "rev-parse", "HEAD");
+  const task = T.newTask(dir, { request: "active eval owner", title: "Active", steps: ["one"] });
+  const evilWt = join(dir, ".bot-herdr", "worktrees", "evil-wt");
+  assert.equal(git(dir, "worktree", "add", "-q", "-b", "active-wt", evilWt, "HEAD").status, 0);
+  write(evilWt, "src/a.mjs", "export const value = 2;\n");
+  assert.equal(git(evilWt, "add", "--", "src/a.mjs").status, 0);
+  assert.equal(git(evilWt, "commit", "-q", "-m", "active worktree change").status, 0);
+  T.updateTask(dir, task.id, (t) => { t.git = { mode: "worktree", path: evilWt, branch: "active-wt" }; });
+
+  const evalSet = {
+    version: 1,
+    tasks: [
+      {
+        id: "eval-check-cwd",
+        title: "Check runs in replay worktree",
+        base: baseCommit,
+        request: "Replay a check criterion",
+        criteria: [{ id: "c1", kind: "check", text: "bh check passes against base" }],
+      },
+    ],
+  };
+  const res = IE.runImproveEval({
+    root: dir,
+    candidateRef: "HEAD",
+    evalSet,
+    runTask: ({ cwd }) => writeFileSync(join(cwd, "src/a.mjs"), "export const value = 1;\n// replayed\n"),
+  });
+  assert.equal(res.tasks[0].criteria[0].ok, true, res.tasks[0].criteria[0].detail);
+  assert.equal(res.passed, 1);
+  assert.equal(existsSync(join(dir, ".bot-herdr", "tasks", task.id, "checks.jsonl")), false);
+  assert.equal(T.checks(dir, task.id).length, 0);
 });
 
 test("cleanup", () => {
