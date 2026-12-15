@@ -9,7 +9,8 @@ export const PRESET_NAMES = ["graphite", "ink", "moss", "paper", "bot-herdr-ligh
 
 /** What each Fix-table counter must reach. A higher counter is not always worse (destinations). */
 export const TARGETS = {
-  topLevelDestinations: { max: 5 },
+  // Plans came back as its own destination: Chat, Tasks, Plans, Goals, Library, Settings.
+  topLevelDestinations: { max: 6 },
   zeroCountChips: { max: 0 },
   repeatedDefaultStrings: { max: 0 },
   statsPerCard: { max: 1 },
@@ -637,7 +638,6 @@ export const FEATURES = [
   { id: "peek", label: "Peek, inline reply, number-key answers", markers: [/^bh-peek/, /^bh-answer-card/] },
   { id: "approvalCard", label: "Three-choice approval card", markers: [/^bh-approval/] },
   { id: "diffReview", label: "Diff review with inline comments", markers: [/^bh-diff/, /^bh-review/] },
-  { id: "viewModes", label: "Summary / Normal / Verbose views", markers: [/^bh-view-mode/] },
 ];
 
 /** Which P1 features any audited page draws, as { id, label, present }. */

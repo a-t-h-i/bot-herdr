@@ -259,6 +259,8 @@ export const REPLACES = {
   "thread-steps": ["tasks"],
   // Changes was herdr's own Changes panel (no spec tree of ours); the task page held its git state.
   "thread-changes": ["tasks"],
+  // The Goals milestone tab draws the goal progress the Tasks page held.
+  "goal-milestones": ["tasks"],
   // The peek drawer opens over the thread list, so it is that page plus the drawer.
   peek: ["tasks", "plans"],
   // Library shows one sub-tab at a time, so each is compared with the one page it replaces.

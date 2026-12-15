@@ -294,7 +294,19 @@ const THREAD_SHOW = {
   ...THREAD_ROW,
   command: "thread",
   sub: "show",
-  goal: { status: "running", passed: 2, total: 6, iteration: 1, maxSpendUsd: 40, awaitingQa: false },
+  goal: {
+    status: "running",
+    passed: 2,
+    total: 6,
+    iteration: 1,
+    maxSpendUsd: 40,
+    awaitingQa: false,
+    milestones: [
+      { n: 1, title: "Quiet rows", status: "done", shippedAt: "2026-11-21T18:00:00.000Z" },
+      { n: 2, title: "Status pills", status: "active" },
+      { n: 3, title: "Audit passes", status: "planned" },
+    ],
+  },
   plan: { id: PLAN.id, title: PLAN.title, status: "task", round: 2, task: TASK_ONE.id, markdown: PLAN.markdown },
   steps: { done: 2, total: 6, items: [{ n: 1, title: "Audit tooling (bh ui-audit)", status: "active", agent: "dev-m1", report: null }] },
   conversation: {
@@ -448,6 +460,7 @@ export const AUDIT_PAGES = [
   { id: "threads", props: { view: "tasks" } },
   { id: "thread-steps", props: { view: "tasks" } },
   { id: "thread-changes", props: { view: "tasks" } },
+  { id: "goal-milestones", props: { view: "goals" } },
   { id: "peek", props: { view: "tasks" } },
   { id: "library-knowledge", props: { view: "library", sub: "knowledge" } },
   { id: "library-learning", props: { view: "library", sub: "learning" } },
@@ -492,6 +505,15 @@ const SEEDS = {
   page.pane.reviewComments = DATA.reviewComments.comments;
   page.pane.expandedDiffs = new Set([Object.keys(DATA.reviewDiffs)[0]]);
   page.pane.diffs = new Map([[Object.keys(DATA.reviewDiffs)[0], diffModel(DATA.reviewDiffs[Object.keys(DATA.reviewDiffs)[0]])]]);`,
+  "goal-milestones": `page.data = DATA.threads;
+  page.failed = false;
+  page.selected = DATA.threadShow.id;
+  page.pane.threadId = DATA.threadShow.id;
+  page.pane.sub = "milestones";
+  page.pane.detail = { ...DATA.threadShow, kind: "goal" };
+  page.pane.detailId = DATA.threadShow.id;
+  page.pane.task = DATA.detail;
+  page.pane.approvals = DATA.approvals.approvals.filter((a) => a.task === DATA.threadShow.id);`,
   peek: `page.data = DATA.threads;
   page.failed = false;
   page.pick = 1;
