@@ -9,11 +9,13 @@ test("leadName derives a kebab-case name from the task title", () => {
   assert.equal(TH.leadName(title), "ui-and-ux-refinement-for-lead");
   assert.equal(TH.leadName({ id: "t-1-x", title: "Supercalifragilisticexpialidocious-word" }), "supercalifragilisticexpiali-lead");
   assert.equal(TH.leadName({ id: "t-20261215-tosz", title: "!!!" }), "lead-tosz");
+  assert.equal(TH.leadName({ id: "t-20261215-tosz", title: "!!!" }, ["lead-tosz"]), "lead-tosz-2");
   assert.equal(TH.leadName({ id: "t-20261215-tosz", title: "Fix login" }, ["fix-login-lead"]), "fix-login-tosz-lead");
   const cases = [
     [title, []],
     [{ id: "t-1-x", title: "Supercalifragilisticexpialidocious-word" }, []],
     [{ id: "t-20261215-tosz", title: "!!!" }, []],
+    [{ id: "t-20261215-tosz", title: "!!!" }, ["lead-tosz"]],
     [{ id: "t-20261215-tosz", title: "Fix login" }, ["fix-login-lead"]],
   ];
   for (const [task, taken] of cases) {

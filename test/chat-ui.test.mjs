@@ -196,6 +196,16 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.match(modSrc("knowledge.js"), /if \(viewShown\("knowledge"\)\) this\.reload\(cx\)/);
 });
 
+test("thread mirror: addLogged skips only the tracked thread's own lead replies, not its workers'", () => {
+  const chatSrc = modSrc("chat.js");
+  assert.match(chatSrc, /this\.threadLeads = load\("threadLeads", \{\}\); \/\/ thread id → its lead's name, so only the lead's reply-log lines are left to readThreads/);
+  const readThreads = chatSrc.slice(chatSrc.indexOf("  async readThreads(cx) {"), chatSrc.indexOf("  /** One reply log's text"));
+  assert.match(readThreads, /if \(this\.threadLeads\[id\] !== nextLead\) \{\s*this\.threadLeads\[id\] = nextLead;\s*save\("threadLeads", this\.threadLeads\);/);
+  const addLogged = chatSrc.slice(chatSrc.indexOf("  addLogged(key, line, live, cx) {"), chatSrc.indexOf("  /** The working line moves"));
+  assert.match(addLogged, /const trackedLead = this\.threadLeads\?\.\[line\.thread\];/);
+  assert.match(addLogged, /shared\(CHAT_THREADS\)\?\.\[line\.thread\] && trackedLead && line\.name === trackedLead\) return;/);
+});
+
 test("wake daemon: chat boots `bh wake start` once and keeps the daemon out of its agents", () => {
   const chatSrc = modSrc("chat.js");
   assert.match(chatSrc, /^let wakeBooted = false;/m);

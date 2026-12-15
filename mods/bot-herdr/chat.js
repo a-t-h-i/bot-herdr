@@ -197,6 +197,7 @@ export class Chat {
     this.flagsAt = 0;
     this.mainN = load("mainN", 0); // the last turn of Main's conversation read for launch cards
     this.threadN = load("threadN", {}); // thread id → the last conversation turn mirrored
+    this.threadLeads = load("threadLeads", {}); // thread id → its lead's name, so only the lead's reply-log lines are left to readThreads
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
     this.lastPage = null;
     this.reading = false;
@@ -647,6 +648,11 @@ export class Chat {
       }
       const title = task?.title ?? id;
       const lead = task?.lead?.name ?? "Lead";
+      const nextLead = task?.lead?.name ?? null;
+      if (this.threadLeads[id] !== nextLead) {
+        this.threadLeads[id] = nextLead;
+        save("threadLeads", this.threadLeads);
+      }
       const { items, n } = threadItems(text, { id, since: this.threadN[id] ?? 0, floor: since, title, lead });
       if (n !== (this.threadN[id] ?? 0)) {
         this.threadN[id] = n;
@@ -674,7 +680,8 @@ export class Chat {
     const wait = findWait(this.waits, address, key);
     clearWait(this.waits, address, key);
     if (line.kind === "asked") return;
-    if (line.thread && line.thread !== "main" && shared(CHAT_THREADS)?.[line.thread]) return;
+    const trackedLead = this.threadLeads?.[line.thread];
+    if (line.thread && line.thread !== "main" && shared(CHAT_THREADS)?.[line.thread] && trackedLead && line.name === trackedLead) return;
     const text = replyBody(String(line.text ?? ""));
     if (!text || isHandled(text)) return;
     const prior = seenFor(this.seen, this.seenAt, address, key);
