@@ -315,8 +315,9 @@ test("child threads open to their whole replies: Markdown, links, mockups and th
   assert.match(body, /this\.kidReport\(c, k, width - SPACE\[4\]\)/);
 });
 
-test("Main Chat's drawer shows Main's questions only; the sidebar still counts them all", () => {
+test("Main Chat's drawer holds every open question; the sidebar still counts them all", () => {
   const src = chatSrc();
-  assert.match(src, /this\.composer\.questions = this\.open\.list\.filter\(\(q\) => q\.thread == null \|\| q\.thread === "main"\);/);
+  assert.match(src, /this\.composer\.questions = this\.open\.list;/);
+  assert.match(src, /Main Chat's drawer holds every open question, a thread's too; answering either place goes through bh answer to its asker\./);
   assert.match(src, /publishCounts\(this\.open\.list\);/);
 });

@@ -42,6 +42,7 @@ export const SUB = "bot-herdr.sub";
 export const HOLD = "bot-herdr.hold";
 /** A message another page wants sent the chat's way ({ text, at }): the composer sends it. */
 export const OUTGOING = "bot-herdr.outgoing";
+export const CHAT_THREADS = "bot-herdr.chat-threads"; // thread id → ISO time the user first wrote to its lead from a thread composer
 /** A task to show open on its thread: { id, at } (the chat's task widget sets it). */
 export const OPEN_TASK = "bot-herdr.open-task";
 /** The task or goal Tasks or Goals should open: { kind: "task" | "goal", id, at }; a null id is the list. */

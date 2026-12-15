@@ -180,6 +180,15 @@ test("structural invariants: no this.page shadowing, no render-time adopt/workin
   assert.doesNotMatch(sendTextBlock, /this\.input\.set_value/);
 
   const paneSrc = modSrc("threadpane.js");
+  // Child groups default open up to six replies; a click remembers the toggle by group id.
+  assert.doesNotMatch(chatSrc, /this\.kidsOpen\b/);
+  assert.match(chatSrc, /this\.kidsToggled = load\("kids", \{\}\);/);
+  assert.match(chatSrc, /const open = this\.kidsToggled\[e\.id\] \?\? kidsOpenByDefault\(e\.children\.length\);/);
+  assert.match(chatSrc, /this\.openKids\(e\.id, open, cx\)/);
+  const openKids = chatSrc.slice(chatSrc.indexOf("  openKids(id, open, cx) {"), chatSrc.indexOf("  /**\n   * One child's reply in an opened group"));
+  assert.match(openKids, /this\.kidsToggled\[id\] = !open;/);
+  assert.match(openKids, /save\("kids", this\.kidsToggled\);/);
+  assert.match(openKids, /cx\.notify\(\);/);
   // Polling only while a thread is shown on the page on screen (viewShown resolves its destination).
   assert.match(paneSrc, /cx\.timer\.every\(QUESTIONS_MS,\s*\(cx\)\s*=>\s*\{\s*if\s*\(this\.threadId && viewShown\(/);
   assert.match(paneSrc, /import \{[^}]*viewShown[^}]*\} from "\.\/pages\.js"/);

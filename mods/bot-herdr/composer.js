@@ -27,7 +27,7 @@ import {
   agents as reported, panes, terminals, spaces, focused, settings, run, hc, knownAgents, pickFolder, exec, window as herdrWindow,
   shared, setShared, appHome,
 } from "herdr";
-import { showSettings, hold } from "./pages.js";
+import { showSettings, hold, CHAT_THREADS } from "./pages.js";
 import { SIZE, MOTION, ICON, TYPE, TYPE_SCALE, LINE, SPACE, ROW, CHIP, CONTROL, TARGET, RADIUS, MARK, DOT, PIP, HAIR, GLYPH, CLEAR, tint, readable, textWidth, rowsFor, baseName, upFrom, filterEntries, togglePick, sizeText, clickable, pressable, focusable, spinning, springing, timed } from "./look.js";
 import { composerSendMode, composerPlaceholder } from "./signals.js";
 import { actionButton } from "./button.js";
@@ -187,6 +187,12 @@ function askedName(stdout) {
 /** Whether the composer should fold to a slim bar given its state flags. */
 export function composerIsFolded({ expanded = false, pane = null, paneNow = null, filesCount = 0, queuedCount = 0 } = {}) {
   return Boolean(!expanded && !pane && paneNow !== "ask" && !(filesCount > 0) && !(queuedCount > 0));
+}
+
+/** Records the first time the user writes to a thread's lead from its thread composer. */
+export function markChatThread(id) {
+  if (!id || id === "main" || shared(CHAT_THREADS)?.[id]) return;
+  setShared(CHAT_THREADS, { ...(shared(CHAT_THREADS) ?? {}), [id]: new Date().toISOString() });
 }
 
 /** A model pane row: `{ heading }` for a harness's name, `{ value, label, harness, note }` for a model.
@@ -1580,6 +1586,7 @@ export class Composer {
     const id = this.hooks.sent?.({ text: payload, files: keptFiles.map((f) => f.name), paths: keptFiles.map((f) => f.path), to: [{ address: null, name: "lead" }], pending: true }, cx);
     cx.notify();
     cx.spawn(async (cx) => {
+      markChatThread(this.threadKey);
       const r = await bh(["thread", "wake", this.threadKey, "--message", payload], { cwd: projectDir() });
       this.sending = false;
       if (r.code === 0) {
@@ -1606,6 +1613,7 @@ export class Composer {
    * that starts what is sent, so the lead does not log it twice; "" when it could not be logged.
    */
   async turnTag(text) {
+    markChatThread(this.threadKey);
     try {
       const r = await bh(["say", this.threadKey, text, "--json"], { cwd: projectDir() });
       const n = r.code === 0 ? JSON.parse(r.stdout)?.n : null;

@@ -18,12 +18,12 @@ import { outboxDir, liveAgents } from "./composer.js";
 import { openComposer } from "./composers.js";
 import { focusTarget, mayFocus, setFocusTarget } from "./focus.js";
 import { isQuiet, quietStatus, findWait, clearWait, isWakeDaemon, filterWake } from "./live.js";
-import { OUTGOING, activePage, openTerminal, openThread } from "./pages.js";
+import { OUTGOING, CHAT_THREADS, activePage, openTerminal, openThread } from "./pages.js";
 import { collectNewFlagToasts } from "./threadview.js";
 import {
   replyFile, replyBody, push, shown, scrollBy, clampScroll, scrollOnAdd, resolveSpace, workerSignature,
   shouldSuppressSilent, isDuplicateMd, isNew, isHandled, outcome, clock, segments, fold, linkFiles, linkTasks,
-  taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName, mainItems, launchTitle,
+  taskTarget, addComment, editComment, resolveComment, deleteComment, fileKey, logNew, groupChildren, entryName, mainItems, threadItems, kidsOpenByDefault, launchTitle,
 } from "./feed.js";
 import { openFile, openLink } from "./viewer.js";
 import { bh, bhJson, projectDir } from "./bh.js";
@@ -184,7 +184,7 @@ export class Chat {
     this.logSeen = load("logSeen", {}); // a reply log's key → { at, ids } cursor (or legacy ISO string)
     this.logFloor = load("logFloor", null) ?? new Date().toISOString(); // turns before it are history
     save("logFloor", this.logFloor);
-    this.kidsOpen = new Set(); // child groups opened in place (item ids)
+    this.kidsToggled = load("kids", {}); // group id → open, set only by a click
     this.kidsHeights = new Map(); // `${group.id}:${group.children.length}` → its drawn height
     this.waits = {}; // address → { name, space, worked, stopped, blocked, at }: agents we wrote to
     this.back = 0; // whole entries scrolled up from the newest
@@ -196,6 +196,7 @@ export class Chat {
     this.seenFlags = null; // `${task}:${n}` of flags already toasted; null until the first read seeds it
     this.flagsAt = 0;
     this.mainN = load("mainN", 0); // the last turn of Main's conversation read for launch cards
+    this.threadN = load("threadN", {}); // thread id → the last conversation turn mirrored
     this.outAt = /** @type {{ at?: number } | null} */ (shared(OUTGOING))?.at ?? 0; // the last message another page asked us to send
     this.lastPage = null;
     this.reading = false;
@@ -541,6 +542,7 @@ export class Chat {
         // never triggers a bogus "finished without writing a reply" note.
         await this.readQuestions(cx);
         await this.readMain(cx);
+        await this.readThreads(cx);
         await this.readFlags(now, cx);
         for (const [address, wait] of Object.entries(this.waits)) {
           const agent = live.find((a) => a.address === address);
@@ -629,6 +631,33 @@ export class Chat {
     for (const item of items) this.add(item, cx);
   }
 
+  /**
+   * Threads the user wrote to from a thread composer: their user turns and lead replies,
+   * mirrored in Main Chat labelled with the thread's title and lead.
+   */
+  async readThreads(cx) {
+    for (const [id, since] of Object.entries(shared(CHAT_THREADS) ?? {})) {
+      let text = "";
+      let task = null;
+      try {
+        text = (await readTextFile(`${projectDir()}/.bot-herdr/threads/${id}/conversation.jsonl`)) ?? "";
+        task = JSON.parse((await readTextFile(`${projectDir()}/.bot-herdr/tasks/${id}/task.json`)) ?? "{}");
+      } catch {
+        continue; // no conversation or task for this thread yet
+      }
+      const title = task?.title ?? id;
+      const lead = task?.lead?.name ?? "Lead";
+      const { items, n } = threadItems(text, { id, since: this.threadN[id] ?? 0, floor: since, title, lead });
+      if (n !== (this.threadN[id] ?? 0)) {
+        this.threadN[id] = n;
+        save("threadN", this.threadN);
+      }
+      for (const item of items) {
+        if (!this.entries.some((e) => e.id === item.id)) this.add(item, cx);
+      }
+    }
+  }
+
   /** One reply log's text, or "" when it cannot be read. */
   async logText(key) {
     try {
@@ -645,6 +674,7 @@ export class Chat {
     const wait = findWait(this.waits, address, key);
     clearWait(this.waits, address, key);
     if (line.kind === "asked") return;
+    if (line.thread && line.thread !== "main" && shared(CHAT_THREADS)?.[line.thread]) return;
     const text = replyBody(String(line.text ?? ""));
     if (!text || isHandled(text)) return;
     const prior = seenFor(this.seen, this.seenAt, address, key);
@@ -806,9 +836,8 @@ export class Chat {
     const up = this.back > 0 || this.px > 0;
     const working = this.workers(space, team);
     if (!working.length) this.drawnFx = null;
-    // Main Chat's drawer holds Main's questions; a thread's are answered in its own pane. The
-    // sidebar's counts (readQuestions → publishCounts) still take them all.
-    this.composer.questions = this.open.list.filter((q) => q.thread == null || q.thread === "main");
+    // Main Chat's drawer holds every open question, a thread's too; answering either place goes through bh answer to its asker.
+    this.composer.questions = this.open.list;
     // A pane with nothing to draw (a suggestion list that matches nothing) dims nothing either.
     const pane = this.composer.paneShown() ? this.composer.paneNow() : null;
 
@@ -950,6 +979,7 @@ export class Chat {
 
   /** Whether an entry is a child's reply: an agent's that is not the Orchestrator's, gone or not. */
   childEntry(e, byAddress) {
+    if (e.label) return false;
     if (e.kind !== "agent" || !e.from?.address) return false;
     const entry = byAddress.get(e.from.address) ?? null;
     return !(entry ? entry.lead : e.from.name === "Orchestrator");
@@ -1000,6 +1030,16 @@ export class Chat {
       });
   }
 
+  /** A mirrored thread message's label ("<title> - <lead>") above it. */
+  labelLine(c, e) {
+    return div()
+      .id(`bh-label-${e.id}`)
+      .text_size(TYPE.xs)
+      .text_color(c.muted)
+      .truncate()
+      .child(String(e.label));
+  }
+
   mine(c, e, width, team = this.composer.roster(), toneFor = null) {
     // A long message folds, with Show more; both text measures stay near 75 characters.
     const room = Math.min(600, Math.round(width * 0.82));
@@ -1018,6 +1058,7 @@ export class Chat {
       .flex_none()
       .items_end()
       .gap(SPACE[2])
+      .when(Boolean(e.label), (el) => el.child(this.labelLine(c, e)))
       .child(
         v_flex()
           .max_w(room)
@@ -1098,6 +1139,7 @@ export class Chat {
           cx.notify();
         }
       })
+      .when(Boolean(e.label), (el) => el.child(this.labelLine(c, e)))
       .child(
         h_flex()
           .gap(SPACE[3])
@@ -1232,7 +1274,7 @@ export class Chat {
 
   /** A run of child replies folded into one row: whose they were, how many, and a click that opens them. */
   kids(c, e, width = SIZE.maxWidth) {
-    const open = this.kidsOpen.has(e.id);
+    const open = this.kidsToggled[e.id] ?? kidsOpenByDefault(e.children.length);
     return v_flex()
       .id(`bh-e-${e.id}`)
       .flex_none()
@@ -1252,7 +1294,7 @@ export class Chat {
         .px(SPACE[3])
         .py(SPACE[2])
         .rounded(SIZE.radius)
-        .on_click((_ev, cx) => this.openKids(e.id, cx))
+        .on_click((_ev, cx) => this.openKids(e.id, open, cx))
         .children(e.children.slice(0, KID_BADGES).map((k) => agentBadge(c, k.from?.name ?? "Agent", CHIP)))
         .when(n > KID_BADGES, (el) => el.child(div().text_size(TYPE.xs).text_color(c.faint).child(`+${n - KID_BADGES}`)))
         .child(div().flex_none().text_size(TYPE.sm).font_medium().text_color(c.ink).child(`${n} child thread${n === 1 ? "" : "s"}`))
@@ -1288,9 +1330,9 @@ export class Chat {
     cx.notify();
   }
 
-  openKids(id, cx) {
-    if (this.kidsOpen.has(id)) this.kidsOpen.delete(id);
-    else this.kidsOpen.add(id);
+  openKids(id, open, cx) {
+    this.kidsToggled[id] = !open;
+    save("kids", this.kidsToggled);
     cx.notify();
   }
 
