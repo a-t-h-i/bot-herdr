@@ -1741,7 +1741,8 @@ function assertGoalContractPass(root, task, cwd) {
   const det = loaded.contract.criteria.filter((c) => c.kind !== "qa" && c.required !== false);
   const receipts = [...T.criterionReceipts(root, task.id)].reverse();
   const passed = (c) => receipts.some((r) => r.criterion === c.id && r.ok === true && r.verdict === "PASS" && r.diff === tree.diff && (!tree.head || r.head === tree.head));
-  if (det.length && !det.every(passed)) {
+  const receiptsOk = !det.length || det.every(passed);
+  if (!receiptsOk && !G.tamperOnlyBlock(root, task, cwd, loaded.contract)) {
     throw new Error(`Goal ${task.id}: frozen deterministic DONE criteria must all have fresh PASS receipts on the current tree before recording a QA PASS gate.`);
   }
 }
@@ -2057,13 +2058,15 @@ async function main(argv) {
       const goalContract = WT.isGoalThread(task) && hasGoalContract(task);
       if (WT.isGoalThread(task) && verdict === "PASS") assertGoalGatePass(root, task, cwd, from, { milestone });
       const tree = goalContract ? G.goalChangeHash(cwd) : { head: git(cwd, ["rev-parse", "HEAD"]).out.trim() || null, diff: null };
+      const loadedContract = goalContract ? G.loadFrozenContract(id) : null;
+      const scriptHashes = verdict === "PASS" && loadedContract?.ok ? G.frozenScriptHashes(cwd, root, loadedContract.contract) : null;
       // Who gated: the resolve gate takes a PASS from role qa. Only a person may name the role.
       const named = !process.env.BH_AGENT && typeof flags.role === "string" ? flags.role : null;
       // An agent's role comes from its environment only: its --from is self-declared.
       const agentRun = Boolean(process.env.BH_AGENT || process.env.BH_ROLE);
       const agentRole = process.env.BH_ROLE === "review" || G.isIndependentQaName(process.env.BH_AGENT) ? "qa" : process.env.BH_ROLE || null;
       const gateRole = named ?? (agentRun ? agentRole : G.isIndependentQaName(from) ? "qa" : null);
-      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null, milestone });
+      const gate = T.recordGate(root, id, { verdict, round: null, file, summary, from, role: gateRole, head: tree.head || null, diff: tree.diff || null, milestone, scriptHashes });
       completeNonWorktreeChild(root, id, from);
       // The QA rounds are a guardrail: past the limit, a person decides how to go on.
       const maxQaRounds = RZ.resilienceConfig().guardrails.maxQaRounds;

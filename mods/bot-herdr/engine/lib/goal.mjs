@@ -333,7 +333,9 @@ function goalProtectedRules(file) {
  * - Blocks test sabotage patterns (`process.exit`, `process.kill`, `.skip(`, `.todo(`) in added test lines
  * - Allows updating existing project tests during normal refactoring
  */
-export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd } = {}) {
+const isPinnedScript = (pins, rel, actual) => Boolean(actual) && Boolean(pins?.get(normPath(rel))?.has(actual));
+
+export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd, pins = new Map() } = {}) {
   const violations = [];
   const seen = new Set();
   const add = (rule, file, detail) => {
@@ -343,20 +345,24 @@ export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd 
       violations.push({ rule, file, detail });
     }
   };
-
-  // 1. Verify frozen script SHA-256 hashes directly on disk (both root & worktree for .bot-herdr/scripts/*)
-  for (const [rel, expectedHash] of Object.entries(contract?.scriptHashes ?? {})) {
-    const abs = resolveScriptPath(cwd, root, rel);
-    const actual = hashFile(abs);
-    if (!actual) add("goal_script_tampered", rel, "referenced Goal verification script is missing");
-    else if (actual !== expectedHash) add("goal_script_tampered", rel, "referenced Goal verification script was modified (SHA-256 mismatch)");
-    if (normPath(rel).startsWith(".bot-herdr/scripts/")) {
-      const inCwd = resolve(cwd, rel);
-      if (inCwd !== abs && existsSync(inCwd) && hashFile(inCwd) !== expectedHash) {
-        add("goal_script_tampered", rel, "worktree copy of referenced Goal verification script was modified (SHA-256 mismatch)");
+  const frozenHashes = Object.entries(contract?.scriptHashes ?? {});
+  const addFrozenHashViolations = () => {
+    for (const [rel, expectedHash] of frozenHashes) {
+      const abs = resolveScriptPath(cwd, root, rel);
+      const actual = hashFile(abs);
+      if (!actual) add("goal_script_tampered", rel, "referenced Goal verification script is missing");
+      else if (actual !== expectedHash && !isPinnedScript(pins, rel, actual)) add("goal_script_tampered", rel, "referenced Goal verification script was modified (SHA-256 mismatch)");
+      if (normPath(rel).startsWith(".bot-herdr/scripts/")) {
+        const inCwd = resolve(cwd, rel);
+        const copyHash = inCwd !== abs && existsSync(inCwd) ? hashFile(inCwd) : null;
+        if (copyHash && copyHash !== expectedHash && !isPinnedScript(pins, rel, copyHash)) {
+          add("goal_script_tampered", rel, "worktree copy of referenced Goal verification script was modified (SHA-256 mismatch)");
+        }
       }
     }
-  }
+  };
+  // 1. Verify frozen script SHA-256 hashes directly on disk (both root & worktree for .bot-herdr/scripts/*)
+  addFrozenHashViolations();
 
   // Defense-in-depth: check runner preload configs directly on disk even if gitignored (e.g. repoHistory off)
   for (const cfg of [".npmrc", ".yarnrc", ".yarnrc.yml", ".yarnrc.yaml", ".pnpmrc", ".pnpmfile.cjs", "bunfig.toml"]) {
@@ -370,13 +376,18 @@ export function auditGoalTree(cwd, base, contract, { git = W.runGit, root = cwd 
     if (!trackedAtBase) add("protected_test_weakening", cfg, "untracked/gitignored runner config added in Goal tree");
   }
 
-  const frozenScripts = new Set(Object.keys(contract?.scriptHashes ?? {}).map((p) => normPath(p).toLowerCase()));
+  const frozenScripts = new Map(frozenHashes.map(([rel, hash]) => [normPath(rel).toLowerCase(), { rel: normPath(rel), hash }]));
+  const checkFrozenPath = (path) => {
+    const entry = frozenScripts.get(path.toLowerCase());
+    if (!entry) return;
+    const actual = hashFile(resolveScriptPath(cwd, root, entry.rel));
+    if (actual && (actual === entry.hash || isPinnedScript(pins, entry.rel, actual))) return;
+    add("goal_script_tampered", path, "referenced Goal verification script must not be modified or deleted");
+  };
   const checkPath = (p, status = "M", from = null) => {
     const path = normPath(p);
     if (!path || isInternalPath(path)) return;
-    if (frozenScripts.has(path.toLowerCase())) {
-      add("goal_script_tampered", path, "referenced Goal verification script must not be modified or deleted");
-    }
+    checkFrozenPath(path);
     if (from && from !== path && frozenScripts.has(normPath(from).toLowerCase())) {
       add("goal_script_tampered", normPath(from), `referenced Goal verification script was ${status === "C" ? "copied" : "renamed"} to ${path}`);
     }
@@ -695,6 +706,43 @@ export function isIndependentQaGate(gate, { allowEmpty = true } = {}) {
   return isIndependentQaName(from);
 }
 
+const isPinGate = (g) => Boolean(g) && g.verdict === "PASS" && isIndependentQaGate(g) && Boolean(g.scriptHashes);
+
+/** Script content hashes pinned by independent QA PASS gates on this Goal. */
+export function qaScriptPins(task) {
+  const pins = new Map();
+  for (const g of (task?.gates ?? []).filter(isPinGate)) {
+    for (const [rel, hash] of Object.entries(g.scriptHashes)) {
+      if (!hash) continue;
+      const key = normPath(rel);
+      const set = pins.get(key) ?? new Set();
+      set.add(String(hash));
+      pins.set(key, set);
+    }
+  }
+  return pins;
+}
+
+/** Current SHA-256 of every frozen script (null when missing). */
+export function frozenScriptHashes(cwd, root, contract) {
+  const hashes = {};
+  for (const rel of Object.keys(contract?.scriptHashes ?? {})) {
+    hashes[normPath(rel)] = hashFile(resolveScriptPath(cwd, root, rel));
+  }
+  return hashes;
+}
+
+/** True when the latest verify on this exact tree was blocked only by goal_script_tampered and every frozen script still exists. */
+export function tamperOnlyBlock(root, task, cwd, contract) {
+  const latest = T.iterations(root, task.id, { limit: 1 }).at(-1);
+  const violations = latest?.tamperViolations;
+  if (!Array.isArray(violations) || !violations.length) return false;
+  if (!violations.every((v) => v?.rule === "goal_script_tampered")) return false;
+  const tree = goalChangeHash(cwd);
+  if (latest.head !== tree.head || latest.diff !== tree.diff) return false;
+  return Object.values(frozenScriptHashes(cwd, root, contract)).every((h) => h !== null);
+}
+
 function latestMatchingGate(task, head, diff) {
   const gates = task.gates ?? [];
   for (let i = gates.length - 1; i >= 0; i--) {
@@ -741,7 +789,7 @@ export function verifyGoal(root, taskId, {
   const { head, diff } = goalChangeHash(cwd, { git });
 
   // Step 1: Anti-tamper & script-hash integrity audit
-  const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root });
+  const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root, pins: qaScriptPins(task) });
   const results = [];
   const verifiedAt = now();
   const baseTestFailures = integrity.ok ? (runBaseTests(cwd, contract.base ?? task.base, { git, timeoutMs }) ?? []) : [];
@@ -1270,7 +1318,7 @@ export function assertGoalDone(root, task, { git = W.runGit } = {}) {
     return { ok: false, reason: `Goal ${task.id} is not reached yet (status: ${task.goal?.status ?? "unknown"}). Run \`bh goal verify ${task.id}\` until all DONE criteria pass.` };
   }
   const cwd = W.taskCwd(task, root);
-  const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root });
+  const integrity = auditGoalTree(cwd, contract.base ?? task.base, contract, { git, root, pins: qaScriptPins(task) });
   if (!integrity.ok) {
     return { ok: false, reason: `Goal ${task.id} failed integrity audit: ${integrity.violations.map((v) => `${v.file} (${v.rule})`).join(", ")}.` };
   }
