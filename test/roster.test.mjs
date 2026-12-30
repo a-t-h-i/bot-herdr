@@ -70,7 +70,7 @@ test("skills and MCP picks are trimmed, non-empty names, each once; empty when u
 });
 
 test("models and effort levels come from the harness, and for Claude Code from the model", () => {
-  assert.ok(modelsOf("claude").some((m) => m.id === "claude-opus-5-5" && m.current));
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) assert.ok(modelsOf("claude").some((m) => m.id === id && m.current));
   assert.deepEqual(modelsOf("aider"), []);
   assert.deepEqual(effortsOf("claude", "claude-opus-4-6"), ["low", "medium", "high", "max"]);
   assert.deepEqual(effortsOf("claude", "something-else"), ["low", "medium", "high", "xhigh", "max"]);

@@ -1,6 +1,14 @@
 {
-  "updated": "2026-11-20",
+  "updated": "2026-12-30",
   "models": {
+    "claude-opus-5-6": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 5,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "checked": "2026-12-30"
+    },
     "claude-opus-5-5": {
       "input": 4,
       "output": 20,
@@ -8,6 +16,14 @@
       "cacheWrite": 5,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "checked": "2026-11-20"
+    },
+    "claude-sonnet-5-6": {
+      "input": 2,
+      "output": 10,
+      "cacheRead": 0.1,
+      "cacheWrite": 2.5,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "checked": "2026-12-30"
     },
     "claude-sonnet-5-5": {
       "input": 2,

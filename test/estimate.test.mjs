@@ -100,7 +100,8 @@ test("cacheWrite null costs its tokens at the input price", () => {
 
 test("the shipped prices table has the models and default aliases", () => {
   const p = M.readPrices();
-  assert.equal(p.updated, "2026-11-20");
+  assert.equal(p.updated, "2026-12-30");
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) assert.ok(p.models[id]);
   assert.equal(p.models["gpt-6.2-sol"].cacheWrite, null);
   assert.equal(p.aliases["claude/default"], "claude-opus-5-5");
   assert.equal(p.aliases["codex/default"], "gpt-6.2-sol");
