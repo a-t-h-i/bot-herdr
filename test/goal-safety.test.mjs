@@ -83,18 +83,20 @@ test("tampering with frozen contract JSON fails SHA-256 digest verification", ()
   assert.equal(G.assertGoalDone(dir, T.loadTask(dir, task.id)).ok, false);
 });
 
-test("editing referenced Goal verification script is blocked and reverted by ratchet", () => {
+test("editing referenced Goal verification script is blocked, and verify keeps the tip when no verify passed the best ref", () => {
   const { dir, task, wt } = setupTamperGoal();
-  const origScript = readFileSync(join(wt, "scripts/verify.mjs"), "utf8");
 
   // Attacker neuters scripts/verify.mjs to exit 0 unconditionally
   put(wt, "scripts/verify.mjs", "process.exit(0);\n");
   put(wt, "ok.txt", "yes\n");
+  const tampered = readFileSync(join(wt, "scripts/verify.mjs"), "utf8");
   const res = G.verifyGoal(dir, task.id);
   assert.equal(res.verdict, "FAIL");
   assert.ok(res.tamperViolations.some((v) => v.rule === "goal_script_tampered"));
-  assert.equal(res.reverted, true);
-  assert.equal(readFileSync(join(wt, "scripts/verify.mjs"), "utf8"), origScript);
+  assert.equal(res.reverted, false);
+  assert.match(res.keptTip, /no verify passed the best ref/i);
+  assert.equal(res.attemptRef, G.iterRef(task.id, 1));
+  assert.equal(readFileSync(join(wt, "scripts/verify.mjs"), "utf8"), tampered);
 });
 
 test("untracked .npmrc preload and test sabotage are blocked while normal existing-test updates are allowed", () => {
